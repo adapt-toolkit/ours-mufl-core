@@ -20,12 +20,10 @@ export default withMermaid(defineConfig({
     sidebar: {
       '/how-it-works/': [{ text: 'How it works', items: [
         { text: 'Overview', link: '/how-it-works/overview' },
-        { text: 'Identity: roots & roles', link: '/how-it-works/identity' },
+        { text: 'Identity', link: '/how-it-works/identity' },
         { text: 'Invites & contacts', link: '/how-it-works/invites-and-contacts' },
         { text: 'Messaging', link: '/how-it-works/messaging' },
-        { text: 'Capabilities & control', link: '/how-it-works/capabilities-and-control' },
-        { text: 'Cluster', link: '/how-it-works/cluster' },
-        { text: 'Monitoring & config', link: '/how-it-works/monitoring-and-config' },
+        { text: 'Capabilities', link: '/how-it-works/capabilities-and-control' },
         { text: 'Versioning', link: '/how-it-works/versioning' }
       ]}],
       '/workflows/': [{ text: 'Transaction flows', items: [
@@ -33,10 +31,7 @@ export default withMermaid(defineConfig({
         { text: 'Contact exchange (invite)', link: '/workflows/contact-exchange' },
         { text: 'Send & receive messages', link: '/workflows/messaging' },
         { text: 'Contact restore', link: '/workflows/contact-restore' },
-        { text: 'Monitoring bind & copies', link: '/workflows/monitoring' },
-        { text: 'Control-plane verb calls', link: '/workflows/control-verbs' },
-        { text: 'Introductions (core.connect)', link: '/workflows/introductions' },
-        { text: 'Cluster lifecycle', link: '/workflows/cluster' }
+
       ]}],
       '/guide/': [{ text: 'Build your own app', items: [
         { text: 'Start here', link: '/guide/' },

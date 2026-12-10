@@ -100,8 +100,8 @@ async function main() {
   ok(!T(g('msg.bad_wire.ok')) && g('msg.bad_wire.code') === 'payload_shape_unrecognized', 'msg v10: non-string wire_id rejected');
   ok(!T(g('msg.bad_reply_wire.ok')) && g('msg.bad_reply_wire.code') === 'payload_shape_unrecognized', 'msg v10: malformed reply wire_id rejected');
   ok(!T(g('msg.bad_reply_sentence.ok')) && g('msg.bad_reply_sentence.code') === 'payload_shape_unrecognized', 'msg v10: malformed reply sentence rejected');
-  ok(T(g('contact_v10.local')) && T(g('contact_v10.sibling')) && T(g('contact_v10.descriptor')) && /\"ping\"/.test(g('contact_v10.catalog')),
-    'all actor-owned v10 contact branches narrow and preserve opaque catalog');
+  ok(/\"ping\"/.test(g('contact_v10.catalog')),
+    'v10 contact surface catalog is preserved opaque');
 
   console.log('=== corpus: registry e2e (v1 + floor + shape + M1 wrong-domain + future) ===');
   ok(T(g('e2e.pre.ok')) && g('e2e.pre.v') === '8' && g('e2e.pre.ot') === '0', 'e2e pre-key: ok, dispatched v8, $olm_type=0 round-trips');

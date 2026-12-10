@@ -5,11 +5,10 @@
 // per-transaction body SAFE-cast reduction; fixed by dropping the variant → 4 variants).
 //
 // This actor deliberately loads the HEAVY daemon-side libraries TOGETHER —
-//   a2a_messaging (the migration surface) + a2a_cluster + a2a_capabilities —
-// which is the composition the real ours-mcp daemon actor.mu uses (per its compile trace: it loads
-// a2a_messaging + a2a_cluster). It goes through the SAME __t_wrapper meta path at ~daemon
-// transaction-count scale that no other test unit exercised (mig/migapp/test/notif each load a
-// SUBSET, and none combine messaging+cluster). If the migration core ever re-inflates __t_wrapper's
+//   a2a_messaging + a2a_notifications + a2a_notification_integration + a2a_capabilities —
+// which is the composition the real ours-sdk daemon actor.mu uses. It goes through the SAME
+// __t_wrapper meta path at ~daemon transaction-count scale that no other test unit exercises
+// (test/notif each load a SUBSET). If the migration core ever re-inflates __t_wrapper's
 // per-transaction body SAFE-cast reduction past the ceiling, THIS compile fails — catching it in-repo
 // instead of at the daemon. It defines NO qa probes and runs no driver; producing a .muflo IS the
 // whole test (see run_fatcompile.sh). Keep it lean: it stresses type-level reduction, not runtime.
@@ -28,7 +27,8 @@ application actor loads libraries
     a2a_capabilities,
     a2a_protocol,
     a2a_messaging,
-    a2a_cluster,
+    a2a_notifications,
+    a2a_notification_integration,
     current_transaction_info,
     protocol_container,
     version

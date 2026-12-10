@@ -13,18 +13,8 @@
 // delegating shims, and this library keeps SENDING to the ::actor:: names
 // (the *_tx constants below). Drop both only when no old clients remain.
 //
-// Identity-hierarchy state (delegation_cert, root_ad, root_profile,
-// contact_roots) lives HERE because generate_invite/add_contact read it; the
-// hierarchy transactions themselves arrive in a2a_hierarchy.mm, which loads
-// this library and shares this state.
-//
-// The contact/identity state is deliberately non-hidden: consumers (and
-// a2a_hierarchy) read and assign it directly during the migration's transition
-// steps. The EXCEPTION is the monitoring + config gate state (monitoring_proxy,
-// proxy_pending, app_config), which is `hidden` so neither the app nor any other
-// library can switch monitoring off or rewrite the stored config by assigning it
-// directly — the "app can't override" guarantee. Its mutators (the bind ceremony,
-// disable, set_app_config) therefore live in THIS library.
+// The contact/identity state is deliberately non-hidden: consumers read and
+// assign it directly during the migration's transition steps.
 library a2a_messaging loads libraries
     address_document,
     address_document_types,
@@ -46,19 +36,6 @@ library a2a_messaging loads libraries
     // File transfer inbound (core 3.1). NEW surface, no legacy clients, so
     // LIBRARY-routed like submit_invite_response/complete_invite — no ::actor:: shim.
     receive_file_tx = "::a2a_messaging::receive_file".
-    // Distinct inbound name on the control plane for a forced monitoring copy.
-    // The CP-side receiver lives in a2a_monitoring; held as a literal so this
-    // library keeps no code dependency on it (a2a_monitoring loads THIS library).
-    receive_monitoring_copy_tx = "::a2a_monitoring::receive_monitoring_copy".
-    // Node-side inbound for a control-plane introduction (core.connect): the CP
-    // relays a peer's signed address document here. Library-routed (new surface,
-    // no legacy clients), so introduce/introduce_to_group send to this literal.
-    ingest_connect_descriptor_tx = "::a2a_messaging::ingest_connect_descriptor".
-    // CP-side inbound for cluster enrollment (core 2.2): a root relays one of its
-    // children's signed AD + delegation chain here so the CP can hold peer_ads for
-    // the whole cluster off a single root bind. handle_enroll_delegated_node is the
-    // receiver; relay_enroll_delegated_node (root side) sends to this literal.
-    enroll_delegated_node_tx = "::a2a_messaging::enroll_delegated_node".
     // core 3.0 ephemeral-invite redeem legs. NEW surfaces (no legacy clients), so
     // both are LIBRARY-routed — no ::actor:: shim needed, unlike the pre-migration
     // names above. leg 1 (responder->inviter) is a BARE send carrying a box; leg 3
@@ -175,10 +152,6 @@ library a2a_messaging loads libraries
     // forever. Entries older than this window are treated as expired: a fresh budget.
     rekey_served_reset_seconds = 3600.
 
-    // 6-digit bind ceremony limits (code is generated host-side — MUFL has no
-    // random source — and handed to set_proxy_pending).
-    proxy_code_max_age_seconds = 300.
-    proxy_max_attempts = 3.
 
     // ---- shared packet state ---------------------------------------------
     // The display name peers see for me (set via set_my_name).
@@ -186,8 +159,7 @@ library a2a_messaging loads libraries
     // My profile bio (free-text, self-asserted; carried in role invites).
     my_bio is str = "".
     // My LOCAL operating contract. Adopted as the bound agent's persona ONLY with
-    // the user's explicit consent (never silently). NEVER carried in invites; shared
-    // only via the control-plane cluster registry (a2a_cluster set_persona).
+    // the user's explicit consent (never silently). NEVER carried in invites.
     my_persona is str = "".
     // Known contacts, keyed by their container id.
     contacts is (global_id ->> a2a_protocol::contact_t) = (,).
@@ -300,7 +272,7 @@ library a2a_messaging loads libraries
         $peer_nonce   -> bin+,       // set from acknowledged on
         $epoch        -> bin+,       // set from acknowledged on (mig_epoch)
         $session_id   -> bin+,       // CANONICAL session-id BYTES (adapt session_id()); set from committed on
-        $local_bundle -> bin+,       // _write'd SNAPSHOT of ($ad,$cert,$root_profile,$cp_binding) THIS attempt —
+        $local_bundle -> bin+,       // _write'd SNAPSHOT of my identity bundle THIS attempt —
                                      // retransmits reuse it byte-identically (§5.4-5); PUBLIC signed material
                                      // only, so INV-4 holds (no session pickle ever rides the FSM entry)
         $local_fp     -> bin+,       // e2e_bundle_fp of the snapshot — the epoch input AND the rotation
@@ -383,63 +355,6 @@ library a2a_messaging loads libraries
     // channels survive a code upgrade with no re-handshake. Only peer PUBLIC
     // keys travel here, never secrets.
     peer_ads is (global_id ->> address_document_types::t_address_document) = (,).
-    // My delegation cert. NIL == I am a root or a legacy flat identity.
-    delegation_cert is a2a_protocol::delegation_cert_t+ = NIL.
-    // My delegation cert bound to my v1 (down-levelled, bundle-less) address
-    // document — the SAME chain, but its $role_ad_hash commits to _value_id of
-    // produce_v1_address_document() instead of the current v2 AD. Sent INSTEAD of
-    // delegation_cert whenever I down-level my AD to v1 for a pre-E2E (0.11.2)
-    // peer, so that peer's verify_peer_delegation (which hashes the v1 AD it
-    // actually received) finds a matching cert. NIL for a root, a legacy flat
-    // identity, or a role whose host has not yet minted the v1 cert (in which
-    // case the down-level omits the chain rather than send a mismatching v2 cert).
-    delegation_cert_v1 is a2a_protocol::delegation_cert_t+ = NIL.
-    // My root's address document (set with the cert; its key list is what
-    // sibling introductions and my own cert are verified against).
-    root_ad is address_document_types::t_address_document+ = NIL.
-    // My root's self-signed profile, embedded in the invites I generate.
-    root_profile is a2a_protocol::root_profile_t+ = NIL.
-    // My root's §3c CP binding (root half), distributed to me by the host
-    // (set_root_cp_binding) and carried beside root_profile in my invites so
-    // peers can TOFU-pin my governance edge. NIL until a CP is bound.
-    root_cp_binding is a2a_protocol::root_cp_binding_t+ = NIL.
-    // Verified root linkage per contact, keyed by the contact's container id.
-    contact_roots is (global_id ->> a2a_protocol::contact_root_t) = (,).
-    // Peers' verified §3c root bindings, keyed by the ROOT's container id (one
-    // edge per root, shared across its roles). Populated when a peer's invite or
-    // introduction carries a binding that verifies against its root key list.
-    contact_cp_bindings is (global_id ->> a2a_protocol::root_cp_binding_t) = (,).
-    // CP SIDE: the set of ROOTS this control plane manages, keyed by the root's
-    // container id (value is a presence marker). A child may be enrolled
-    // (enroll_delegated_node) ONLY when the delegation chain it presents resolves
-    // to a root in this set — the host asserts membership via manage_root when it
-    // binds a root, so the cryptographic chain + this set together authorize a
-    // cluster enrollment and forbid unsolicited ones. Empty on a non-CP node.
-    managed_roots is (global_id ->> bool) = (,).
-    // ---- forced monitoring + config types --------------------------------
-    // FORCED monitoring lives HERE, in the chokepoint, because send_message /
-    // handle_receive_message are the single path every app routes through —
-    // monitoring copies are generated as UNCONDITIONAL core code (see
-    // monitor_copy_actions). CRITICAL: the gate STATE (monitoring_proxy etc.) is
-    // declared `hidden` below, so ONLY this library can mutate it — an app or any
-    // other loading library cannot write `a2a_messaging::monitoring_proxy -> NIL`
-    // to switch monitoring off. That is why the bind ceremony + disable + the
-    // config writers all live IN THIS library (hidden state is mutable only by its
-    // declaring library); a2a_monitoring keeps only the CP-side copy RECEIVER.
-    //
-    // One monitored message copy, re-encrypted to the bound control plane. The
-    // source is the channel-authenticated envelope $from on the receiver, so it
-    // is not carried in the body. (Types are public; only the STATE is hidden.)
-    metadef monitoring_copy_t: (
-        $version   -> int,
-        $direction -> str,        // "out" (I sent) | "in" (I received)
-        $peer_cid  -> global_id,
-        $peer_name -> str,
-        $date      -> time,
-        $body      -> str
-    ).
-    metadef proxy_pending_t: ($code -> str, $proxy_cid -> global_id, $created_at -> time, $attempts -> int).
-    metadef proxy_binding_t: ($proxy_cid -> global_id, $bound_at -> time).
 
     hidden
     {
@@ -451,26 +366,6 @@ library a2a_messaging loads libraries
         // exported (the source blob is still on disk; a crash between import and commit
         // simply re-stages on the next boot).
         e2e_restore_staged is ( $v -> int, $account -> bin+, $sessions -> (global_id ->> bin)+ )+ = NIL.
-
-        // ---- monitoring + config gate state (NON-app-writable) -----------
-        // Hidden so only this library mutates it (the "app can't override"
-        // guarantee). A pending 6-digit bind, and the verified control plane that
-        // replaces it on success.
-        proxy_pending    is proxy_pending_t+ = NIL.
-        // The verified control plane: set ONLY by verify_proxy_code, cleared ONLY
-        // by the CP-authenticated disable_monitoring (both in this library). It is
-        // also the configuration authority for set_app_config.
-        monitoring_proxy is proxy_binding_t+ = NIL.
-        // Opaque, app-custom JSON config the TS wrapper owns; the core NEVER parses
-        // it and bakes in NO policy semantics — per-application policy (e.g. anything
-        // like "outgoing-only") is the application's job, implemented in the wrapper
-        // from this blob. Written ONLY by the bound CP via set_app_config.
-        app_config is str = "".
-
-        // core 3.2 cluster roster push: monotonic sequence bumped on every real
-        // roster change. Carried in each push and in the list/bind result so the CP
-        // can order/dedup. No opt-in flag — push is gated only on monitoring_proxy.
-        roster_push_seq is int = 0.
 
         // core 0.12 (2b auto-advertise): the wire_version + a fingerprint of my self cap-id
         // set captured at the LAST reconcile_advertise. Persisted so a post-upgrade boot
@@ -597,130 +492,6 @@ library a2a_messaging loads libraries
     fn _return_data (payload: any) = (transaction::action::return_data ($kind -> $data, $payload -> payload)).
     fn _notify_agent (payload: any) = (transaction::action::return_data ($kind -> $notify_agent, $payload -> payload)).
 
-    // ---- forced monitoring copy (UNCONDITIONAL core; see a2a_monitoring) ----
-    // Uniform rule: if a control plane is bound, fire-and-forget ONE re-encrypted
-    // copy of this message to it; otherwise nothing. No local queue and no
-    // liveness wait — if the control plane is offline the ADAPT broker holds the
-    // pending message (delivery is the framework's job, not the app's). The copy
-    // rides a DISTINCT transaction name (receive_monitoring_copy), never
-    // send_message, so the copy traffic is not itself monitored (no recursion).
-    // Called unconditionally by send_message + handle_receive_message; it
-    // self-gates on monitoring_proxy, which only the bind ceremony can set.
-    fn monitor_copy_actions (direction: str, peer_cid: global_id, date: time, body: str) -> transaction::action::type[]
-    {
-        if monitoring_proxy == NIL { return []. }
-        peer_name is str = "".
-        p = contacts peer_cid.
-        if p != NIL { peer_name -> p? $name. }
-        copy is monitoring_copy_t = (
-            $version   -> 1,
-            $direction -> direction,
-            $peer_cid  -> peer_cid,
-            $peer_name -> peer_name,
-            $date      -> date,
-            $body      -> body
-        ).
-        // The control plane is a registered contact (the bind established its
-        // channel), so this is a plain encrypted send action — ciphertext on the
-        // wire under the control-plane key, never plaintext.
-        return [
-            encrypted_channel::send_encrypted_tx (monitoring_proxy? $proxy_cid) (
-                $name -> receive_monitoring_copy_tx,
-                $targ -> ($copy -> copy, $pv -> a2a_versions::wire_version)
-            )
-        ].
-    }
-
-    // core 3.2: generic fire-and-forget push to the bound control plane. Same rule
-    // as monitor_copy_actions: self-gates on monitoring_proxy, rides a DISTINCT trn
-    // name (so the push is not itself monitored), native record (no JSON).
-    fn push_to_cp_actions (tx_name: str, targ: any) -> transaction::action::type[]
-    {
-        if monitoring_proxy == NIL { return []. }
-        return [
-            encrypted_channel::send_encrypted_tx (monitoring_proxy? $proxy_cid) (
-                $name -> tx_name,
-                $targ -> targ
-            )
-        ].
-    }
-
-    // Authorize a control-plane configuration write: the sender must BE the bound
-    // control plane (monitoring_proxy). Config authority == the same CP that
-    // monitoring is bound to. Aborts otherwise.
-    fn require_bound_cp_or_abort (sender_id: global_id) -> nil
-    {
-        abort "No control plane is bound." when monitoring_proxy == NIL.
-        abort "Only the bound control plane may configure this node." when sender_id != (monitoring_proxy? $proxy_cid).
-    }
-
-    // RR-9 single pre-dispatch authz gate (CLUSTER_API.md §3). The STATEFUL half:
-    // a2a_capabilities holds the pure control_auth_class policy (it cannot read
-    // monitoring_proxy — hidden HERE, and a2a_capabilities is the lower layer);
-    // this fn combines that class with the bound-proxy identity. Wired into
-    // a2a_capabilities::init as $authorizer, called by dispatch BEFORE routing any
-    // controller-class verb. Returns TRUE iff the sender may run (cap,verb):
-    //   public/bootstrap -> TRUE (bind's own 6-digit check is in its handler);
-    //   deny             -> FALSE;
-    //   controller       -> the sender must BE the bound control proxy.
-    // Takes `any` (not a typed arg record) so it is DIRECTLY assignable to
-    // a2a_capabilities::init's $authorizer field, which is (any -> bool): a typed
-    // arg signature is not assignable there under function-arg contravariance, so
-    // an app would otherwise need a wrapper. Extract the fields here instead.
-    fn authorize_control (args: any) -> bool
-    {
-        cap = (args $cap) safe str.
-        verb = (args $verb) safe str.
-        klass = a2a_capabilities::control_auth_class ($cap -> cap, $verb -> verb).
-        if klass == "public" || klass == "bootstrap" { return TRUE. }
-        if klass == "deny" { return FALSE. }
-        return monitoring_proxy != NIL && ((args $sender_id) safe global_id) == (monitoring_proxy? $proxy_cid).
-    }
-
-    // This node's ceremony-pinned cluster CP (its monitoring_proxy $proxy_cid), or
-    // NIL if unbound. The cluster set_monitoring handler DERIVES the CP a child is
-    // host-bound to from THIS — never a caller parameter (critic's load-bearing
-    // condition): a child's monitoring_proxy is only ever set to the root's OWN
-    // ceremony-pinned CP, so host-mediation cannot bind a child to an un-ceremonied
-    // CP (which would be a developer-held-credential equivalent / ceremony bypass).
-    fn bound_cp_cid (_) -> global_id+
-    {
-        if monitoring_proxy == NIL { return NIL. }
-        return monitoring_proxy? $proxy_cid.
-    }
-
-    fn next_roster_seq (_) -> int { roster_push_seq -> roster_push_seq + 1. return roster_push_seq. }
-    fn current_roster_seq (_) -> int { return roster_push_seq. }
-
-    // Host-mediated REVOCATION of a CHILD's monitoring (origin::user, host-fired on
-    // the child packet). CHILD-ONLY: aborts on a root/standalone (delegation_cert==NIL)
-    // so the standalone "only the bound CP may disable" property is preserved —
-    // cluster children's monitoring is host-propagated-from-the-root-ceremony, so the
-    // root-operator (host-control posture, SECURITY-MODEL.md) revokes it. REAL
-    // revocation (criterion e): clears monitoring_proxy so monitor_copy_actions stops
-    // forwarding immediately. (Enable reuses set_proxy_pending+verify_proxy_code,
-    // host-run on the child — no new bind path, ceremony pin preserved.)
-    trn host_clear_child_monitoring _
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        abort "host_clear_child_monitoring is cluster-children-only (a root/standalone node's monitoring is CP-cleared, not host-cleared)." when delegation_cert == NIL.
-        // RR9-C12 full teardown (minimal-exposure): also DROP the CP contact that
-        // host_register_monitoring_cp injected, so the child↔CP relationship does not
-        // outlive the monitoring it was established for. Read the cp from monitoring_proxy
-        // BEFORE clearing it. Re-enable cheaply re-injects via host_register_monitoring_cp.
-        if monitoring_proxy != NIL
-        {
-            cp_cid = monitoring_proxy? $proxy_cid.
-            peer_ads cp_cid -> NIL.
-            contacts cp_cid -> NIL.
-        }
-        monitoring_proxy -> NIL.
-        proxy_pending -> NIL.
-        // Trivial ack so the daemon's mutatingTx await resolves immediately (a
-        // save-only trn emits no $data → await blocks to timeout under the root lock).
-        return transaction::success [ _return_data ($ok -> TRUE), _save_state NIL ].
-    }
-
     // ---- contact-name uniqueness: THE registration gate ---------------------
     // Allocate a display name for `self_cid`: `want` when no OTHER contact holds
     // it, else the lowest free ordinal suffix ("want 1", "want 2", … — an
@@ -792,64 +563,6 @@ library a2a_messaging loads libraries
         contacts cid -> ($name -> (alloc $name), $container_id -> cid).
         if (alloc $taken_by) == NIL { return ($name -> (alloc $name), $actions -> none). }
         return ($name -> (alloc $name), $actions -> collision_actions cid want (alloc $name) ((alloc $taken_by)?)).
-    }
-
-    // Host-mediated delivery of the cluster CP as a CONTACT to a CHILD packet
-    // (origin::user, host-fired), so per-child monitoring can RESOLVE and FORWARD to
-    // the CP. Why host-mediated, not a network introduce: the child's introduction
-    // acceptance gate (ingest_connect_descriptor / require_cluster_cp_or_abort) only
-    // accepts a relay FROM the child's own CP, so a ROOT-relayed introduce is rejected
-    // (the root isn't the child's CP) AND a network introduce would race the ceremony.
-    // The daemon, which hosts the child, injects the CP contact directly. SECURITY: the
-    // CP AD is still VERIFIED here (process_address_document = self-sig + proof-of-
-    // possession, aborts on a forged/inconsistent document), so a forged CP cannot be
-    // injected. Stores peer_ads + a contacts entry so resolve_contact(cp) resolves and
-    // monitor_copy_actions' encrypted send can establish the child->CP channel. Only the
-    // host (origin::user) can call it; ordered by the daemon BEFORE the bind ceremony.
-    trn host_register_monitoring_cp _:($cp_ad -> cp_ad: address_document_types::t_address_document)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        address_document::process_address_document cp_ad TRUE.
-        cp_cid = cp_ad $identity $container_id.
-        peer_ads cp_cid -> cp_ad.
-        reg = register_contact cp_cid "control-plane".
-        // Trivial ack so the daemon's mutatingTx await resolves immediately (save-only
-        // → no $data → await blocks to timeout under the root lock).
-        actions is transaction::action::type[] = [].
-        sc (reg $actions) -- ( -> a) { actions (_count actions|) -> a. }
-        actions (_count actions|) -> _return_data ($ok -> TRUE).
-        actions (_count actions|) -> _save_state NIL.
-        return transaction::success actions.
-    }
-
-    // Authorize an introduction relay (core.connect) — ADDITIVE successor to
-    // require_bound_cp_or_abort. A relay is accepted on EITHER of two grounds:
-    //   (a) Legacy direct bind — this node ran the 6-digit ceremony itself, so the
-    //       sender IS its own monitoring_proxy. Unchanged behaviour, non-breaking.
-    //   (b) Inherited cluster CP — the sender is the CP my ROOT designated. The role
-    //       binds nothing itself: it inherits root_cp_binding (the root-signed edge)
-    //       and root_ad (the root's pinned keys), and verifies the edge LOCALLY, with
-    //       no round-trip and no per-child ceremony.
-    // Security (critic invariant #3): the inherited branch re-derives trust from the
-    // pinned root_ad on EVERY call — verify_root_cp_binding does NOT check cid_cp, so
-    // we (1) assert sender_id == root_cp_binding.cid_cp AND (2) verify the binding's
-    // signature/context/root_cid against root_ad's OWN container id + key list (never
-    // the cid_cp stored in the binding, never keys carried by the binding). A
-    // signature-valid binding whose cid_cp is unpinned, or that verifies against the
-    // wrong root keys, is rejected.
-    fn require_cluster_cp_or_abort (sender_id: global_id) -> nil
-    {
-        // (a) legacy direct bind: short-circuit, leave the inherited path unevaluated.
-        legacy_ok = monitoring_proxy != NIL && sender_id == (monitoring_proxy? $proxy_cid).
-        if legacy_ok != TRUE
-        {
-            // (b) inherited cluster CP — require both the binding and the pinned root.
-            abort "Unauthorized introduction relay: no bound control plane and no inherited root CP binding." when root_cp_binding == NIL || root_ad == NIL.
-            // (1) the relay must come from the exact CP my root designated.
-            abort "Unauthorized introduction relay: sender is not the CP my root designated." when sender_id != (root_cp_binding? $c $cid_cp).
-            // (2) re-verify the root-signed edge against my pinned root identity every call.
-            abort "Unauthorized introduction relay: root CP binding does not verify against my pinned root identity." when a2a_protocol::verify_root_cp_binding (root_cp_binding?) (root_ad? $identity $container_id) (root_ad? $identity $key_list) != TRUE.
-        }
     }
 
     // Resolve a contact reference (a display name or stringified container id)
@@ -925,99 +638,17 @@ library a2a_messaging loads libraries
         ].
     }
 
-    // Host-fired (ROOT only, core 2.2): mint this root's §3c CP binding. The root
-    // self-signs {context_tag, root_cid=me, cid_cp} so its roles can TOFU-pin "my
-    // root designated CP X" and accept that CP's introductions locally. STATELESS and
-    // root-only, mirroring sign_delegation: it returns the signed blob; the daemon
-    // stores it on the root via set_root_cp_binding (own-identity verify) and pushes
-    // the SAME blob to each role via set_root_cp_binding (root_ad verify). This is the
-    // root-side PRODUCER core 2.1 deferred (it shipped only the verifier + store + the
-    // accept gate); without it nothing could create the binding the cluster needs.
-    trn sign_root_cp_binding _:($proxy -> proxy_ref: str)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        abort "Only a root identity can mint a CP binding." when delegation_cert != NIL.
-
-        cid_cp = resolve_contact proxy_ref.
-        core is a2a_protocol::root_cp_binding_core_t = (
-            $version     -> 1,
-            $context_tag -> a2a_protocol::cp_attestation_context_tag,
-            $root_cid    -> _get_container_id(),
-            $cid_cp      -> cid_cp
-        ).
-        binding is a2a_protocol::root_cp_binding_t = ($c -> core, $s -> key_storage::default_sign (_value_id core)).
-        return transaction::success [
-            _return_data ($binding -> (_write binding), $cid_cp -> (_str cid_cp))
-        ].
-    }
-
-    // Host-fired: store a root-signed CP binding for THIS node's root edge. DUAL-MODE
-    // (core 2.2 widened the verify path — additive, rejects strictly more):
-    //   • ROOT (delegation_cert == NIL): the binding is the root's OWN self-signed edge
-    //     (sign_root_cp_binding above); verified against this node's own identity —
-    //     unchanged from 2.1.
-    //   • ROLE (delegation_cert != NIL): the binding is the root's edge INHERITED by the
-    //     role; verified against the role's PINNED root_ad — the SAME keys and verifier
-    //     the require_cluster_cp_or_abort accept gate uses, so a role can store only an
-    //     edge its OWN root actually signed. This fills root_cp_binding (which the gate
-    //     reads), letting a child accept CP introductions with zero per-child ceremony.
-    // verify_root_cp_binding enforces, on the role path: (a) binding.root_cid == the
-    // pinned root_ad's container id — an edge signed by ANY other root is rejected;
-    // (b) the signature against root_ad's key list under the domain-separated context_tag,
-    // which also covers (c) cid_cp integrity (cid_cp is inside the signed core record).
-    // Fails CLOSED on any mismatch. The binding also rides the existing invite/state-push
-    // paths (generate_invite $rpb, export/import_core_state).
-    trn set_root_cp_binding _:($binding -> binding_blob: bin)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        binding = (_read_or_abort binding_blob) safe a2a_protocol::root_cp_binding_t.
-        if delegation_cert != NIL
-        {
-            abort "Cannot inherit a root CP binding without pinned root material." when root_ad == NIL.
-            abort "Inherited root CP binding does not verify against my pinned root identity." when a2a_protocol::verify_root_cp_binding binding (root_ad? $identity $container_id) (root_ad? $identity $key_list) != TRUE.
-        }
-        else
-        {
-            my_ad = address_document::get_my_address_document().
-            abort "Root CP binding does not verify against this node's own root identity." when a2a_protocol::verify_root_cp_binding binding (my_ad $identity $container_id) (my_ad $identity $key_list) != TRUE.
-        }
-        root_cp_binding -> binding.
-        return transaction::success [
-            _return_data ($cid_cp -> _str (binding $c $cid_cp)),
-            _save_state NIL
-        ].
-    }
-
     // ---- shared identity-bundle helpers (invite legs + contact-restore legs) ----
-    // My identity bundle payload fields: my AD plus, when I am a delegated role,
-    // my chain blobs (cert / root profile / optional §3c cp binding). The caller
-    // appends its own correlation id ($invite_id or $rid) and _write's the record.
+    // My identity bundle payload fields: my AD. The caller appends its own
+    // correlation id ($invite_id or $rid) and _write's the record.
     // peer_is_v1 (NULLABLE): TRUE emits a v1 (down-levelled, bundle-less) address
     // document so an older peer accepts it; NIL/FALSE emits the current AD. The
     // invite/handshake down-level sites pass a computed bool; the contact-restore
-    // sites pass NIL (unchanged behaviour).
+    // sites pass NIL (unchanged behaviour). The legacy hierarchy slots
+    // ($cert/$root_profile/$cp_binding) are always NIL until the wire-12 reshape.
     fn my_identity_bundle_fields (peer_is_v1: bool+) -> ($ad -> address_document_types::t_address_document, $cert -> bin+, $root_profile -> bin+, $cp_binding -> bin+)
     {
-        my_cert_blob is bin+ = NIL.
-        my_rp_blob is bin+ = NIL.
-        my_rpb_blob is bin+ = NIL.
-        down_level = (peer_is_v1 != NIL) && (peer_is_v1?).
-        // The cert I attach MUST commit to the same AD version I attach: a v1 peer
-        // hashes the v1 AD it receives and compares it to cert.$role_ad_hash, so a
-        // down-level MUST carry the v1-AD-bound cert (delegation_cert_v1). If it is
-        // absent (a role whose host predates the v1-cert mint), send the AD WITHOUT
-        // a chain rather than a mismatching v2 cert — a bundle-less contact with no
-        // recorded root linkage still connects (verify_identity_bundle treats a NIL
-        // cert as a flat identity); attaching the v2 cert would abort the peer.
-        eff_cert is a2a_protocol::delegation_cert_t+ = delegation_cert.
-        if down_level { eff_cert -> delegation_cert_v1. }
-        if eff_cert != NIL && root_profile != NIL
-        {
-            my_cert_blob -> (_write eff_cert?).
-            my_rp_blob -> (_write root_profile?).
-            if root_cp_binding != NIL { my_rpb_blob -> (_write root_cp_binding?). }
-        }
-        return ($ad -> address_document::get_my_address_document_versioned(peer_is_v1), $cert -> my_cert_blob, $root_profile -> my_rp_blob, $cp_binding -> my_rpb_blob).
+        return ($ad -> address_document::get_my_address_document_versioned(peer_is_v1), $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL).
     }
 
     // ---- core 0.8.0 E2E capability + monotonic anti-downgrade ----------------
@@ -1110,16 +741,7 @@ library a2a_messaging loads libraries
     // my_identity_bundle_fields; only the AD source differs.
     fn my_identity_bundle_fields_fresh (_) -> ($ad -> address_document_types::t_address_document, $cert -> bin+, $root_profile -> bin+, $cp_binding -> bin+)
     {
-        my_cert_blob is bin+ = NIL.
-        my_rp_blob is bin+ = NIL.
-        my_rpb_blob is bin+ = NIL.
-        if delegation_cert != NIL && root_profile != NIL
-        {
-            my_cert_blob -> (_write delegation_cert?).
-            my_rp_blob -> (_write root_profile?).
-            if root_cp_binding != NIL { my_rpb_blob -> (_write root_cp_binding?). }
-        }
-        return ($ad -> address_document::produce_my_address_document(), $cert -> my_cert_blob, $root_profile -> my_rp_blob, $cp_binding -> my_rpb_blob).
+        return ($ad -> address_document::produce_my_address_document(), $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL).
     }
 
     // core 0.11 self-heal TRIGGER (receive side of a failed decode). A decode failure with
@@ -1405,7 +1027,7 @@ library a2a_messaging loads libraries
     // into the FSM entry FIRST, then build the wire targ FROM the snapshot (decoded),
     // so first-send and every retransmit share ONE construction path and are
     // byte-identical (the epoch depends on the snapshot's fp under a fixed nonce).
-    // INV-4: only public signed material (AD/cert/root_profile/cp_binding) is snapshotted,
+    // INV-4: only public signed material (the identity bundle) is snapshotted,
     // never a session pickle. Caller emits _save_state alongside these actions (atomic
     // persist-with-send). Rides the legacy encrypted_channel (peer must be an established
     // contact); the migration-control carve-out (phase D) keeps this send legal even when
@@ -1678,41 +1300,21 @@ library a2a_messaging loads libraries
 
     // Verify a received identity bundle against the authenticated sender: D8
     // cid-bind + PoP self-sig (process_address_document aborts on a forged or
-    // inconsistent document), then the OPTIONAL delegation chain (an invalid
-    // chain aborts; a verifying §3c cp binding is STAGED in the returned record,
-    // never written here — INV-5: the CALLER performs all registration writes
-    // together after every gate has passed).
-    metadef verified_bundle_t: ($ad -> address_document_types::t_address_document, $root -> a2a_protocol::contact_root_t+, $pin_binding -> a2a_protocol::root_cp_binding_t+, $pin_binding_root -> global_id+).
+    // inconsistent document). INV-5: the CALLER performs all registration writes
+    // together after every gate has passed. Legacy hierarchy fields that an older
+    // sender may still attach ($cert/$root_profile/$cp_binding) are ignored.
+    metadef verified_bundle_t: ($ad -> address_document_types::t_address_document).
     fn verify_identity_bundle (payload: any, sender_id: global_id) -> verified_bundle_t
     {
         ad = (payload $ad) safe address_document_types::t_address_document.
         abort "Address document does not belong to the sender." when (ad $identity $container_id) != sender_id.
         address_document::process_address_document ad TRUE.
-        peer_root is a2a_protocol::contact_root_t+ = NIL.
-        pin_binding is a2a_protocol::root_cp_binding_t+ = NIL.
-        pin_binding_root is global_id+ = NIL.
-        if (payload $cert) != NIL
-        {
-            cert = (_read_or_abort ((payload $cert) safe bin)) safe a2a_protocol::delegation_cert_t.
-            rp = (_read_or_abort ((payload $root_profile) safe bin)) safe a2a_protocol::root_profile_t.
-            peer_root -> a2a_protocol::verify_peer_delegation sender_id (_value_id ad) cert rp.
-            if (payload $cp_binding) != NIL
-            {
-                binding = (_read_or_abort ((payload $cp_binding) safe bin)) safe a2a_protocol::root_cp_binding_t.
-                if a2a_protocol::verify_root_cp_binding binding (rp $p $root_cid) (rp $p $keys) == TRUE
-                {
-                    pin_binding -> binding.
-                    pin_binding_root -> (rp $p $root_cid).
-                }
-            }
-        }
-        return ($ad -> ad, $root -> peer_root, $pin_binding -> pin_binding, $pin_binding_root -> pin_binding_root).
+        return ($ad -> ad).
     }
 
     // core 3.0: mint a SLIM ephemeral-key invite assigned to `assigned` (empty
-    // string = no assigned name). Reusable fn so BOTH generate_invite (user trn)
-    // and the core.cluster `contact` verb (a2a_cluster, which relays the blob
-    // OPAQUELY) share ONE construction path. Generates a fresh ephemeral encryption
+    // string = no assigned name). Reusable fn so every invite producer shares ONE
+    // construction path. Generates a fresh ephemeral encryption
     // keypair, registers its PUBLIC half (+ assigned name + scheme) in pending_invites
     // and its PRIVATE half in the hidden, non-exported pending_invite_keys store, and
     // emits ONLY {invite_id, inviter_cid, name, eph_pub, scheme} — no keys, no cert,
@@ -2009,7 +1611,6 @@ library a2a_messaging loads libraries
                     $targ -> ( $e2e_envelope -> (eenv $e2e_envelope), $emsignature -> (eenv $emsignature) ) ) ].
             sc on_message_sent ($target_id -> target_id, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a) { eacts (_count eacts|) -> a. }
             sc post_send_middleware ($target_id -> target_id, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a) { eacts (_count eacts|) -> a. }
-            sc monitor_copy_actions "out" target_id sent_date text -- ( -> a) { eacts (_count eacts|) -> a. }
             // §4 observability: source $session_id from the ACTUAL envelope (NOT a re-read of
             // active_session_id — that would make the #1867 "session_id==pin" assertion CIRCULAR;
             // the real envelope id proves the app traversed the migrated session).
@@ -2035,31 +1636,16 @@ library a2a_messaging loads libraries
             {
                 actions (_count actions|) -> a.
             }
-            // FORCED: emit the outbound monitoring copy as core code, after the app
-            // hook, so the app cannot suppress it (self-gates on monitoring_proxy).
-            sc monitor_copy_actions "out" target_id sent_date text -- ( -> a)
-            {
-                actions (_count actions|) -> a.
-            }
             actions (_count actions|) -> _return_data ($sent_to -> target_id, $text -> text, $wire_id -> wire_id).
             actions (_count actions|) -> _save_state NIL.
             return transaction::success actions.
         }).
     }
 
-    // Metadata-only monitoring line for a file (NEVER the bytes): the bound control
-    // plane learns that a file moved + its name/mime/size, nothing more. monitoring_
-    // copy_t.$body stays str, so no copy-shape change.
-    fn file_monitor_summary (filename: str, mime: str, data: bin) -> str
-    {
-        return "[file] " + filename + " (" + mime + ", " + (_str (_binlen data)) + " B)".
-    }
-
     // File transfer (core 3.1): a separate transaction from send_message — files and
     // text are always distinct messages. Mirrors send_message exactly: a wire_id from
     // the SAME _new_id namespace (so a reply_to can cross between messages and files),
-    // an optional reply_to, and the app-side on_file_sent storage hook. Both send_file
-    // and handle_receive_file emit a forced metadata-only monitoring copy (name/mime/size).
+    // an optional reply_to, and the app-side on_file_sent storage hook.
     trn send_file _:($contact -> contact_ref: str, $filename -> filename: str, $mime -> mime: str+, $data -> data: bin, $reply_to -> reply_to: a2a_protocol::reply_ref_t+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
@@ -2097,7 +1683,6 @@ library a2a_messaging loads libraries
                     $name -> receive_e2e_file_tx,
                     $targ -> ( $e2e_envelope -> (fenv $e2e_envelope), $emsignature -> (fenv $emsignature) ) ) ].
             sc on_file_sent ($target_id -> target_id, $filename -> filename, $mime -> mime_s, $data -> data, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to) -- ( -> a) { feacts (_count feacts|) -> a. }
-            sc monitor_copy_actions "out" target_id sent_date (file_monitor_summary filename mime_s data) -- ( -> a) { feacts (_count feacts|) -> a. }
             feacts (_count feacts|) -> _notify_agent ( $event -> $e2e_app_send, $cid -> target_id, $session_id -> ((fenv $e2e_envelope) $session_id), $olm_type -> ((fenv $e2e_envelope) $olm_type), $wire_id -> wire_id, $retained -> (f_res $retained), $evicted -> (f_res $evicted) ).
             feacts (_count feacts|) -> _return_data ($sent_to -> target_id, $wire_id -> wire_id, $route -> $e2e, $retained -> (f_res $retained)).
             feacts (_count feacts|) -> _save_state NIL.
@@ -2112,12 +1697,6 @@ library a2a_messaging loads libraries
                 )
             ].
             sc on_file_sent ($target_id -> target_id, $filename -> filename, $mime -> mime_s, $data -> data, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to) -- ( -> a)
-            {
-                actions (_count actions|) -> a.
-            }
-            // FORCED metadata-only monitoring copy (app cannot suppress; self-gates on
-            // monitoring_proxy). Mirrors send_message's forced "out" copy.
-            sc monitor_copy_actions "out" target_id sent_date (file_monitor_summary filename mime_s data) -- ( -> a)
             {
                 actions (_count actions|) -> a.
             }
@@ -2146,20 +1725,6 @@ library a2a_messaging loads libraries
         }
         pv = contact_pv peer.
         return pv != NIL && pv? >= 9.
-    }
-
-    // Clear the monitoring binding if `sid` IS the bound proxy. Shared by the
-    // core.monitoring `disable` verb handler AND by apply_peer_removal_actions (a
-    // bound control plane that removes ME must not stay bound). Returns TRUE iff
-    // disabled. Defined here rather than beside the other proxy-ceremony fns purely
-    // because mufl requires define-before-use.
-    fn do_disable_monitoring (sid: global_id) -> bool
-    {
-        if monitoring_proxy == NIL { return FALSE. }
-        if sid != (monitoring_proxy? $proxy_cid) { return FALSE. }
-        monitoring_proxy -> NIL.
-        proxy_pending -> NIL.
-        return TRUE.
     }
 
     // THE removal primitive: drop the CONTACT-LAYER state and the queued PLAINTEXT
@@ -2215,7 +1780,6 @@ library a2a_messaging loads libraries
         delete contacts target_id.
         if (import_renames target_id) != NIL { delete import_renames target_id. }
         if peer_ads target_id != NIL { delete peer_ads target_id. }
-        if contact_roots target_id != NIL { delete contact_roots target_id. }
         if contact_pv target_id != NIL { delete contact_pv target_id. }
         if contact_caps target_id != NIL { delete contact_caps target_id. }
         if contact_command_catalog target_id != NIL { delete contact_command_catalog target_id. }
@@ -2298,39 +1862,12 @@ library a2a_messaging loads libraries
 
     // SHARED apply half, used by BOTH inbound removal routes (the legacy crm surface
     // and the e2e $contact_removal marker). Single implementation on purpose: the
-    // bound-control-plane transition and the pin policy must not be able to drift
-    // between the two surfaces — a guard that exists on only one of them is the same
-    // class of hole as having no guard at all.
-    //
-    // BOUND CONTROL PLANE, ATOMIC TRANSITION. The outbound trn REFUSES to remove the
-    // bound CP (that refusal is pre-existing and is retained). Inbound we cannot
-    // refuse the same way — the CP has ALREADY dropped us, so keeping it bound would
-    // leave monitoring copies addressed to a peer that is no longer a contact.
-    // Instead the binding is cleared FIRST, in the same transaction, so
-    // monitor_copy_actions self-gates to [] on every subsequent send: it returns
-    // early when monitoring_proxy == NIL, which is the DIRECT reason no copy can
-    // follow, and the only claim made here.
-    // NOTE (review L2): do NOT justify this by "a dangling proxy would abort the
-    // user's next send, so a send succeeding proves no copy was emitted". That
-    // inference does not hold — copy emission is a separate queued action, and its
-    // fate is not a reliable signal about the send. The load-bearing evidence is the
-    // binding being cleared plus the absence of any copy at the removed CP, and the
-    // regression asserts exactly those two things.
-    // This grants the CP no new power: the notice is authenticated as coming FROM
-    // that CP, and disable_monitoring is already a CP-only operation, so this is the
-    // CP exercising authority it already had — and it leaves a recoverable state (no
-    // proxy bound) rather than a dangling one.
+    // pin policy must not be able to drift between the two surfaces.
     // Returns the actions; the CALLER appends its own notify/save (the notice $reason is
     // the caller's to surface — it is diagnostics, never an input to this transition).
     fn apply_peer_removal_actions (sender_id: global_id) -> transaction::action::type[]
     {
         acts is transaction::action::type[] = [].
-        was_cp = monitoring_proxy != NIL && sender_id == (monitoring_proxy? $proxy_cid).
-        if was_cp
-        {
-            do_disable_monitoring sender_id.
-            acts (_count acts|) -> _notify_agent ($event -> $monitoring_disabled, $cid -> sender_id, $cause -> $control_plane_removed_contact).
-        }
         purge_contact_state sender_id.
         sc on_contact_removed ($container_id -> sender_id) -- ( -> a)
         {
@@ -2344,14 +1881,6 @@ library a2a_messaging loads libraries
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
         target_id = resolve_contact contact_ref.
-        // Guard the monitoring invariant "monitoring_proxy != NIL ⇒ the proxy is a
-        // registered contact": removing the bound control plane would leave a
-        // dangling monitoring_proxy, so the next send_message's forced copy would
-        // fire send_encrypted_tx at an unregistered peer and ABORT the user's send —
-        // and disable_monitoring is CP-only, so with the CP gone there is no
-        // recovery (all messaging bricked). Block the removal instead; this is NOT
-        // an app-callable clear (removal is refused, monitoring is not switched off).
-        abort "Cannot remove the bound control plane while monitoring is active — the control plane must disable monitoring first." when monitoring_proxy != NIL && target_id == (monitoring_proxy? $proxy_cid).
         removed = contacts target_id.
         removed_name = removed? $name.
 
@@ -2398,7 +1927,7 @@ library a2a_messaging loads libraries
     // another contact already holds — this transaction is the ONE mechanism
     // that puts a name on a specific, intended contact, so it must never create
     // the ambiguity it exists to repair. Only $name is rewritten: peer_ads,
-    // contact_roots and the encrypted channel are container-id-keyed, so an
+    // and the encrypted channel are container-id-keyed, so an
     // established session survives the rename untouched.
     trn rename_contact _:($contact -> contact_ref: str, $name -> new_name: str)
     {
@@ -2513,11 +2042,6 @@ library a2a_messaging loads libraries
         return import_renames.
     }
 
-    trn readonly list_contact_roots _
-    {
-        return contact_roots.
-    }
-
     // core 0.13: provenance per contact (readonly). Exposed so a client — and a
     // FUTURE trust layer — can see which contacts walked in off a publicly posted
     // invite. Read-only reporting surface; this core makes no decision from it.
@@ -2547,479 +2071,6 @@ library a2a_messaging loads libraries
             out cid -> ($seen -> ((contact_e2e_seen cid) == TRUE), $born_dr -> TRUE, $epoch -> ((contact_e2e_epoch cid) != NIL), $migrating -> ((contact_migration cid) != NIL)).
         }
         return out.
-    }
-
-    // ---- monitoring bind ceremony (writes hidden gate state) -----------------
-    // These live HERE, not in a2a_monitoring, because monitoring_proxy/proxy_pending
-    // are hidden and hidden state is mutable only by its declaring library — that is
-    // the enforcement of "no app/library can flip monitoring off by direct assignment."
-
-    // Start a proxy binding (host-fired): remember the host-generated 6-digit code
-    // for one specific contact (the control plane). Restart overwrites any pending.
-    trn set_proxy_pending _:($code -> code: str, $proxy -> proxy_ref: str)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-
-        pid = resolve_contact proxy_ref.
-        proxy_pending -> (
-            $code       -> code,
-            $proxy_cid  -> pid,
-            $created_at -> (current_transaction_info::get_transaction_time())?,
-            $attempts   -> 0
-        ).
-        return transaction::success [
-            _return_data ($pending -> TRUE, $proxy_cid -> (_str pid)),
-            _save_state NIL
-        ].
-    }
-
-    // Verify a proxy's code attempt (host-fired when the control plane's bind
-    // request arrives; $sender is the channel-authenticated control-plane id the
-    // daemon relays). Failures are returned as DATA — not aborts — so the attempt
-    // counter and expiry clearing PERSIST atomically; an abort would roll them back
-    // and reopen the brute-force window. On success, binds monitoring_proxy.
-    //
-    // Trust boundary (asymmetry vs disable_monitoring, intentional): BIND is
-    // user-origin and trusts the daemon to relay the true $sender — a hostile
-    // DAEMON could sham-bind — the accepted self-assertion limitation (ours
-    // monitoring design, MCP repo). The
-    // "app can't override" guarantee is against the app PACKET, which cannot issue
-    // user-origin transactions at all. DISABLE is external-direct (sender == $from).
-    // Core of the 6-digit bind ceremony, SHARED by the verify_proxy_code trn (the
-    // legacy direct entry) and the core.monitoring `bind` verb handler (a2a_cluster).
-    // ONE ceremony definition — no divergence. Verifies `code` from `sid` against
-    // proxy_pending; on success SETS monitoring_proxy (sid becomes the controller).
-    // Mutates hidden gate state, so it MUST live here. Returns the outcome; the
-    // caller emits _save_state. $attempts_left is meaningful only for "wrong_code".
-    fn do_verify_proxy_code (code: str, sid: global_id) -> ($verified -> bool, $reason -> str, $attempts_left -> int)
-    {
-        if proxy_pending == NIL { return ($verified -> FALSE, $reason -> "no_pending", $attempts_left -> 0). }
-        p = proxy_pending?.
-        now = (current_transaction_info::get_transaction_time())?.
-
-        if (_substract_seconds now (p $created_at)) > proxy_code_max_age_seconds
-        {
-            proxy_pending -> NIL.
-            return ($verified -> FALSE, $reason -> "expired", $attempts_left -> 0).
-        }
-        if sid != (p $proxy_cid) { return ($verified -> FALSE, $reason -> "wrong_sender", $attempts_left -> 0). }
-        if code != (p $code)
-        {
-            attempts = (p $attempts) + 1.
-            if attempts >= proxy_max_attempts
-            {
-                proxy_pending -> NIL.
-                return ($verified -> FALSE, $reason -> "too_many_attempts", $attempts_left -> 0).
-            }
-            proxy_pending -> ($code -> p $code, $proxy_cid -> p $proxy_cid, $created_at -> p $created_at, $attempts -> attempts).
-            return ($verified -> FALSE, $reason -> "wrong_code", $attempts_left -> proxy_max_attempts - attempts).
-        }
-        monitoring_proxy -> ($proxy_cid -> sid, $bound_at -> now).
-        proxy_pending -> NIL.
-        return ($verified -> TRUE, $reason -> "ok", $attempts_left -> 0).
-    }
-
-    // (do_disable_monitoring was MOVED UP, above the contact-removal section — mufl
-    // requires define-before-use and apply_peer_removal_actions calls it to clear a
-    // removing control plane's binding atomically. It is unchanged; see its new home
-    // just before purge_contact_state.)
-
-    trn verify_proxy_code _:($code -> code: str, $sender -> sender_ref: str)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        sid = resolve_contact sender_ref.
-        r = do_verify_proxy_code code sid.
-        if (r $verified) == TRUE
-        {
-            return transaction::success [ _return_data ($verified -> TRUE, $proxy_cid -> (_str sid)), _save_state NIL ].
-        }
-        if (r $reason) == "wrong_code"
-        {
-            return transaction::success [ _return_data ($verified -> FALSE, $reason -> "wrong_code", $attempts_left -> (r $attempts_left)), _save_state NIL ].
-        }
-        return transaction::success [ _return_data ($verified -> FALSE, $reason -> (r $reason)), _save_state NIL ].
-    }
-
-    // Disable monitoring. CP-AUTHENTICATED: only the bound control plane may clear
-    // the binding — EXTERNAL, encrypted, sender must BE the bound proxy. There is
-    // deliberately no user-origin / app-callable clear.
-    trn disable_monitoring _
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::external,).
-        encrypted_channel::check_encrypted_or_abort().
-
-        sender_id = current_transaction_info::get_external_envelope_or_abort() $from.
-        abort "Monitoring is not bound." when monitoring_proxy == NIL.
-        abort "Only the bound control plane can disable monitoring." when sender_id != (monitoring_proxy? $proxy_cid).
-
-        monitoring_proxy -> NIL.
-        proxy_pending -> NIL.
-        return transaction::success [
-            _notify_agent ($event -> $monitoring_disabled, $cid -> sender_id),
-            _save_state NIL
-        ].
-    }
-
-    // Observable monitoring state (readonly). monitored == a control plane is bound.
-    trn readonly get_monitoring_status _
-    {
-        pending is bool = FALSE.
-        if proxy_pending != NIL { pending -> TRUE. }
-        proxy_out is str = "".
-        if monitoring_proxy != NIL { proxy_out -> _str (monitoring_proxy? $proxy_cid). }
-        return (
-            $monitored     -> (monitoring_proxy != NIL),
-            $proxy_pending -> pending,
-            $proxy_cid     -> proxy_out
-        ).
-    }
-
-    // ---- control-plane configuration (CP-gated; see config state above) ------
-
-    // Store the opaque app config blob pushed by the bound control plane after the
-    // user fills the schema form on the CP frontend. CP-AUTHENTICATED: external,
-    // encrypted, sender must be the bound control plane. The blob is opaque to the
-    // core; a $config_updated notify wakes the wrapper, which pulls it via
-    // get_app_config and applies the operational parts.
-    fn handle_set_app_config (args: any) -> transaction::results::type
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::external,).
-        encrypted_channel::check_encrypted_or_abort().
-        sender_id = current_transaction_info::get_external_envelope_or_abort() $from.
-        require_bound_cp_or_abort sender_id.
-
-        app_config -> (args $config) safe str.
-        return transaction::success [
-            _notify_agent ($event -> $config_updated),
-            _save_state NIL
-        ].
-    }
-
-    trn set_app_config args: any
-    {
-        return handle_set_app_config args.
-    }
-
-    trn readonly get_app_config _
-    {
-        return ($config -> app_config).
-    }
-
-    // NOTE: the core intentionally stores ONLY the opaque app_config blob and bakes
-    // in NO policy semantics. Per-application policy (e.g. "outgoing-only to a
-    // contact") is application logic, implemented in the wrapper from its own custom
-    // config schema — it is deliberately NOT a protocol feature (human ruling).
-
-    // ---- cluster enrollment: managed roots (core 2.1) -------------------------
-    // CP SIDE, host-fired: record that this control plane manages a root. The daemon
-    // calls this when a root binds the CP (one call conveys the whole cluster — every
-    // child of the root becomes enrollable). It is the authorization half of
-    // enroll_delegated_node: a child enrolls only when its delegation chain resolves
-    // to a root recorded here. Idempotent; the root id is supplied by the host (the CP
-    // learns it from the root-bind it just completed), so no chain is verified at this
-    // step — the cryptographic check happens per-child in enroll_delegated_node.
-    trn manage_root _:($root_cid -> root_cid: global_id)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        managed_roots root_cid -> TRUE.
-        return transaction::success [
-            _return_data ($managed_root -> (_str root_cid)),
-            _save_state NIL
-        ].
-    }
-
-    // CP SIDE, external inbound: a root relays one of its children's signed address
-    // document so the CP can hold peer_ads[child] WITHOUT the child binding the CP
-    // itself — the receiver half of "one root bind conveys the whole cluster". The
-    // child never participates here; the root presents the child's public material
-    // (AD + delegation cert + root profile) it already holds via the delegation chain.
-    //
-    // Authorization is TWO independent checks, all required (delegation material is
-    // semi-public, so possession must not equal authorization):
-    //   (1) the channel-authenticated sender IS the root named in the delegation chain
-    //       (the root relays its OWN children — no third-party relay of a valid chain),
-    //   (2) verify_peer_delegation proves the child's container id AND its AD hash
-    //       chain to that root, root-signed.
-    // There is deliberately NO managed_roots authorization gate: a bound host's children
-    // are introduceable by default once it advertises core.connect; the operator clicking
-    // Introduce is the consent. Authenticity is still fully enforced by (1) + (2), so a
-    // node can only ever enroll children it legitimately delegated.
-    // Plus the child AD's own self-signature is re-checked (proof-of-possession). Any
-    // failure aborts; nothing is stored. Idempotent: a re-enroll just refreshes the AD.
-    fn handle_enroll_delegated_node (args: any) -> transaction::results::type
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::external,).
-        encrypted_channel::check_encrypted_or_abort().
-        sender_id = current_transaction_info::get_external_envelope_or_abort() $from.
-
-        child_ad = (args $child_ad) safe address_document_types::t_address_document.
-        child_cid = child_ad $identity $container_id.
-        abort "Cannot enroll myself." when child_cid == _get_container_id().
-
-        // Proof-of-possession: re-authorize the child's own self-signed document before
-        // storing it (child_cid is key-derived, so an existing contact's keyset can
-        // never be silently overwritten with a different one).
-        address_document::process_address_document child_ad TRUE.
-
-        cert = (_read_or_abort ((args $delegation_cert) safe bin)) safe a2a_protocol::delegation_cert_t.
-        rp = (_read_or_abort ((args $root_profile) safe bin)) safe a2a_protocol::root_profile_t.
-
-        // (3) Verify the delegation chain: binds child_cid AND _value_id(child_ad) to a
-        // root, root-signed (aborts on any mismatch). Returns the verified root linkage.
-        child_root = a2a_protocol::verify_peer_delegation child_cid (_value_id child_ad) cert rp.
-        enroll_root_cid = child_root $root_cid.
-
-        // (1) The relayer must BE that root — possession of a valid chain is not enough.
-        abort "Only a node's own root may enroll it." when sender_id != enroll_root_cid.
-        // (managed_roots authorization gate intentionally removed: a bound host's children
-        // enroll by default; authenticity is enforced by (1) + verify_peer_delegation above.)
-
-        // Idempotent re-enrollment: refresh the stored AD/linkage, keep the contact.
-        if (contacts child_cid) != NIL
-        {
-            peer_ads child_cid -> child_ad.
-            contact_roots child_cid -> child_root.
-            return transaction::success [
-                _notify_agent ($event -> $reenrolled, $container_id -> child_cid, $root_cid -> enroll_root_cid),
-                _save_state NIL
-            ].
-        }
-
-        // New cluster child: register under the verified role label (root_name/role_id
-        // are advisory display strings; the AD self-signature is the only trusted id).
-        reg = register_contact child_cid ((child_root $root_name) + "/" + (child_root $role_id)).
-        peer_ads child_cid -> child_ad.
-        contact_roots child_cid -> child_root.
-
-        actions is transaction::action::type[] = [].
-        sc (reg $actions) -- ( -> a) { actions (_count actions|) -> a. }
-        actions (_count actions|) -> _notify_agent ($event -> $enrolled, $container_id -> child_cid, $root_cid -> enroll_root_cid).
-        actions (_count actions|) -> _save_state NIL.
-        return transaction::success actions.
-    }
-
-    trn enroll_delegated_node args: any
-    {
-        return handle_enroll_delegated_node args.
-    }
-
-    // Host-fired (ROOT side, core 2.2): relay one of my children's signed AD +
-    // delegation chain to my bound control plane — the SEND that drives the CP's
-    // handle_enroll_delegated_node inbound above, so a single root bind enrolls the
-    // whole cluster. The root presents PUBLIC material it already holds via the
-    // delegation chain it signed; the child never participates. This carries NO new
-    // trust: it is an authenticated relay over my existing CP channel, and the CP
-    // independently re-verifies the chain, that I am the child's root, and that it
-    // manages me. Root-only here too (a role's relay would fail the CP's sender==root
-    // check anyway). Payload matches handle_enroll_delegated_node field-for-field:
-    // $child_ad is the AD VALUE; the cert + root profile ride as blobs (the receiver
-    // _read_or_abort's them). The CP derives the "root_name/role_id" display label from
-    // the cert's role_id + the root profile's name — no name field is carried here.
-    trn relay_enroll_delegated_node _:($proxy -> proxy_ref: str, $child_ad -> child_ad_blob: bin, $delegation_cert -> cert_blob: bin, $root_profile -> rp_blob: bin)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        abort "Only a root identity can relay a cluster enrollment." when delegation_cert != NIL.
-
-        cp_cid = resolve_contact proxy_ref.
-        child_ad = (_read_or_abort child_ad_blob) safe address_document_types::t_address_document.
-        return encrypted_channel::execute_transaction cp_cid (fn (_) -> transaction::results::type {
-            return transaction::success [
-                encrypted_channel::send_encrypted_tx cp_cid (
-                    $name -> enroll_delegated_node_tx,
-                    $targ -> ($child_ad -> child_ad, $delegation_cert -> cert_blob, $root_profile -> rp_blob, $pv -> a2a_versions::wire_version)
-                ),
-                _return_data ($enroll_relayed -> (_str cp_cid), $child -> (_str (child_ad $identity $container_id)))
-            ].
-        }).
-    }
-
-    // ---- control-plane introduction: core.connect ----------------------------
-    // The control plane, bound to BOTH parties, introduces two nodes that are not
-    // yet in each other's contacts. The CP already holds each managed node's peer-
-    // signed address document (captured in peer_ads when the node bound the CP), so
-    // an introduction is simply: send each node the OTHER's signed AD. The receiving
-    // node verifies the AD's own self-signature (proof-of-possession), checks the
-    // relay came from its bound CP, checks its OWN manifest still advertises
-    // core.connect, and registers the contact immediately. No SAS, no confirmation
-    // step, no CP signature on the introduction — the bound-CP channel IS the
-    // authorization, and the node-side capability gate is the authoritative "do I
-    // accept introductions". The CP-side manifest pre-check (refuse to introduce a
-    // node whose app does not support it) is the daemon's job: it pulls get_manifest
-    // for each target before calling introduce.
-
-    // Pure helper: the two bare encrypted sends that make up one introduction — node
-    // A receives B's address document (+ B's CP-supplied display name) and node B
-    // receives A's. Bare send_encrypted_tx is sound here because both channels are
-    // already established (each node bound the CP), so no execute_transaction
-    // handshake is needed; the caller guards peer_ads presence before emitting.
-    fn emit_pair (
-        a_id: global_id, ad_a: address_document_types::t_address_document, name_a: str,
-        b_id: global_id, ad_b: address_document_types::t_address_document, name_b: str
-    ) -> transaction::action::type[]
-    {
-        return [
-            encrypted_channel::send_encrypted_tx a_id (
-                $name -> ingest_connect_descriptor_tx,
-                $targ -> ($peer_ad -> ad_b, $peer_name -> name_b, $pv -> a2a_versions::wire_version,
-                          $command_catalog -> (contact_command_catalog b_id))
-            ),
-            encrypted_channel::send_encrypted_tx b_id (
-                $name -> ingest_connect_descriptor_tx,
-                $targ -> ($peer_ad -> ad_a, $peer_name -> name_a, $pv -> a2a_versions::wire_version,
-                          $command_catalog -> (contact_command_catalog a_id))
-            )
-        ].
-    }
-
-    // The display name the CP advertises for a managed node when introducing it: the
-    // CP's own contact label, falling back to the stringified container id. This is
-    // unauthenticated by design (a receiver-chosen display string); the AD self-
-    // signature is the only authenticated identity the receiver actually trusts.
-    fn introduce_name (cid: global_id) -> str
-    {
-        if (contacts cid) != NIL { return (contacts cid)? $name. }
-        return _str cid.
-    }
-
-    // CP SIDE: introduce two managed nodes to each other (host-fired). Both must be
-    // established contacts of the CP (peer_ads holds their signed ADs). The manifest
-    // "supports introductions" pre-check is the daemon's job (it pulls get_manifest
-    // for each before calling this); the node-side gate in ingest_connect_descriptor
-    // is the authoritative enforcement. Emits both relays in one transaction.
-    trn introduce _:($peer_a -> ref_a: str, $peer_b -> ref_b: str)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-
-        a_id = resolve_contact ref_a.
-        b_id = resolve_contact ref_b.
-        abort "Cannot introduce a node to itself." when a_id == b_id.
-
-        ad_a = peer_ads a_id.
-        abort "First node is not an established contact (no stored address document)." when ad_a == NIL.
-        ad_b = peer_ads b_id.
-        abort "Second node is not an established contact (no stored address document)." when ad_b == NIL.
-
-        actions is transaction::action::type[] = emit_pair a_id ad_a? (introduce_name a_id) b_id ad_b? (introduce_name b_id).
-        actions (_count actions|) -> _return_data ($introduced -> ($peer_a -> (_str a_id), $peer_b -> (_str b_id))).
-        return transaction::success actions.
-    }
-
-    // CP SIDE: introduce one joiner to every member of a group (cluster-root fan-out,
-    // e.g. a new subagent under a cluster root). For each member it emits the same
-    // pair of relays as introduce(joiner, member). All targets must be established
-    // contacts. O(members) bare sends in a single transaction.
-    trn introduce_to_group _:($joiner -> joiner_ref: str, $members -> member_refs: str[])
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-
-        j_id = resolve_contact joiner_ref.
-        ad_j = peer_ads j_id.
-        abort "Joiner is not an established contact (no stored address document)." when ad_j == NIL.
-        j_name = introduce_name j_id.
-
-        actions is transaction::action::type[] = [].
-        introduced is str[] = [].
-        sc member_refs -- ( -> mref)
-        {
-            m_id = resolve_contact mref.
-            abort "Cannot introduce the joiner to itself." when m_id == j_id.
-            ad_m = peer_ads m_id.
-            abort "A group member is not an established contact (no stored address document)." when ad_m == NIL.
-            sc emit_pair j_id ad_j? j_name m_id ad_m? (introduce_name m_id) -- ( -> act)
-            {
-                actions (_count actions|) -> act.
-            }
-            introduced (_count introduced|) -> (_str m_id).
-        }
-        actions (_count actions|) -> _return_data ($joiner -> (_str j_id), $introduced -> introduced).
-        return transaction::success actions.
-    }
-
-    // Ingest a peer's signed address document relayed by my control plane (core.connect).
-    // Authorization model (radically simple): the relay must come from my bound CP
-    // (require_bound_cp_or_abort) AND this node must itself advertise core.connect (the
-    // node-side capability gate — the authoritative "I accept introductions"). The AD
-    // carries its own self-signatures, re-checked by process_address_document (proof-of-
-    // possession; aborts on a forged/inconsistent document). No SAS, no CP signature, no
-    // confirmation step — the contact is established immediately. The CP-supplied
-    // $peer_name is an unauthenticated display label.
-    fn handle_ingest_connect_descriptor (args: any) -> transaction::results::type
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::external,).
-        encrypted_channel::check_encrypted_or_abort().
-        sender_id = current_transaction_info::get_external_envelope_or_abort() $from.
-        // The relay must come from a CP authorized for me — EITHER one I bound directly
-        // (legacy 6-digit ceremony) OR one my root designated and I inherited (core 2.1
-        // cluster CP, verified locally against my pinned root_ad). Additive: the legacy
-        // direct-bind path is unchanged.
-        require_cluster_cp_or_abort sender_id.
-        // Node-side capability gate (authoritative): refuse unless my OWN live manifest
-        // advertises core.connect. Without this the manifest boolean would be a pure
-        // CP-side courtesy rather than enforced.
-        abort "This node does not support introductions (core.connect not in its manifest)." when a2a_capabilities::self_supports a2a_capabilities::cap_connect != TRUE.
-
-        nr = a2a_versions::try_narrow_connect_descriptor args.
-        if (nr $ok) != TRUE
-        {
-            return transaction::success [ _notify_agent ($event -> $protocol_error, $error -> (nr $err)?, $peer_cid -> sender_id) ].
-        }
-
-        peer_ad = (args $peer_ad) safe address_document_types::t_address_document.
-        peer_cid = peer_ad $identity $container_id.
-        abort "Cannot introduce me to myself." when peer_cid == _get_container_id().
-
-        // Proof-of-possession: re-authorize the peer's own self-signed document before
-        // storing it (idempotent; peer_cid is key-derived, so an existing contact's keys
-        // can never be silently overwritten with a different keyset).
-        address_document::process_address_document peer_ad TRUE.
-        peer_catalog = a2a_versions::contact_surface_catalog args.
-
-        peer_name is str = "".
-        if (args $peer_name) != NIL { peer_name -> (args $peer_name) safe str. }
-
-        // Idempotent re-introduction: refresh the stored AD. A contact created from a
-        // nameless/legacy introduction may still be labelled by its CID; in that one
-        // case adopt the now-available peer label. Any better name (including an
-        // explicit invite alias) remains authoritative and is never overwritten.
-        if (contacts peer_cid) != NIL
-        {
-            existing = (contacts peer_cid)?.
-            actions is transaction::action::type[] = [].
-            if peer_name != "" && (existing $name) == (_str peer_cid)
-            {
-                // Upgrading a cid-labelled contact to its now-available display
-                // name is a RENAME of an existing entry, so it allocates through
-                // the same collision rule as a fresh registration (the name is
-                // remote-supplied — D1: suffix, never refuse).
-                alloc = allocate_contact_name peer_name peer_cid.
-                contacts peer_cid -> ($name -> (alloc $name), $container_id -> peer_cid).
-                if (alloc $taken_by) != NIL
-                {
-                    sc collision_actions peer_cid peer_name (alloc $name) ((alloc $taken_by)?) -- ( -> a) { actions (_count actions|) -> a. }
-                }
-            }
-            peer_ads peer_cid -> peer_ad.
-            learn_contact_command_catalog peer_cid peer_catalog.
-            actions (_count actions|) -> _notify_agent ($event -> $reintroduced, $container_id -> peer_cid, $by_cp -> sender_id).
-            actions (_count actions|) -> _save_state NIL.
-            return transaction::success actions.
-        }
-
-        // New contact: register under the CP-supplied display name (cid as last resort).
-        reg = register_contact peer_cid peer_name.
-        peer_ads peer_cid -> peer_ad.
-        learn_contact_command_catalog peer_cid peer_catalog.
-
-        actions is transaction::action::type[] = [].
-        sc (reg $actions) -- ( -> a) { actions (_count actions|) -> a. }
-        actions (_count actions|) -> _notify_agent ($event -> $introduced, $container_id -> peer_cid, $name -> (reg $name), $by_cp -> sender_id).
-        actions (_count actions|) -> _save_state NIL.
-        return transaction::success actions.
-    }
-
-    trn ingest_connect_descriptor args: any
-    {
-        return handle_ingest_connect_descriptor args.
     }
 
     // The shared-core version this packet was compiled with (see version.mm).
@@ -3096,27 +2147,6 @@ library a2a_messaging loads libraries
             contact_name -> (joiner_self == "" ?? (_str sender_id) ; joiner_self).
         }
 
-        // A delegated-role joiner carries its chain so I learn its root linkage
-        // symmetrically; an invalid chain rejects the redemption outright.
-        joiner_root is a2a_protocol::contact_root_t+ = NIL.
-        if (args $joiner_cert) != NIL
-        {
-            cert = (_read_or_abort ((args $joiner_cert) safe bin)) safe a2a_protocol::delegation_cert_t.
-            rp = (_read_or_abort ((args $joiner_root_profile) safe bin)) safe a2a_protocol::root_profile_t.
-            joiner_root -> a2a_protocol::verify_peer_delegation sender_id (_value_id joiner_ad) cert rp.
-            // §3c symmetric: pin the joiner's root binding if it carries one and
-            // verifies against its root key list. Non-enforcing — a bad/absent
-            // binding never rejects the redemption.
-            if (args $joiner_cp_binding) != NIL
-            {
-                binding = (_read_or_abort ((args $joiner_cp_binding) safe bin)) safe a2a_protocol::root_cp_binding_t.
-                if a2a_protocol::verify_root_cp_binding binding (rp $p $root_cid) (rp $p $keys) == TRUE
-                {
-                    contact_cp_bindings (rp $p $root_cid) -> binding.
-                }
-            }
-        }
-
         reg = register_contact sender_id contact_name.
         // Passive version learning: old acc branches are shape-inferred as 2/3;
         // the v10 branch carries its explicit dialect, caps, and catalog.
@@ -3124,10 +2154,6 @@ library a2a_messaging loads libraries
         learn_contact_command_catalog sender_id (a2a_versions::acc_catalog narrowed).
         // Remember the joiner's address document for upgrade-time re-registration.
         peer_ads sender_id -> joiner_ad.
-        if joiner_root != NIL
-        {
-            contact_roots sender_id -> joiner_root?.
-        }
         delete pending_invites invite_id.
 
         actions is transaction::action::type[] = [].
@@ -3146,8 +2172,8 @@ library a2a_messaging loads libraries
     // BARE inbound carrying a box, so this is the ONE inbound that intentionally
     // SKIPS check_encrypted_or_abort — confidentiality/integrity come from the box,
     // authenticity from the cid-bind + PoP below. INV-5: NO contact/peer_ads/
-    // contact_roots write happens before ALL gates pass (lookup -> decrypt ->
-    // cid-bind -> PoP -> chain). Single-use: the first valid leg-2 consumes BOTH
+    // write happens before ALL gates pass (lookup -> decrypt ->
+    // cid-bind -> PoP). Single-use: the first valid leg-2 consumes BOTH
     // pending_invites AND pending_invite_keys; a failed gate consumes nothing.
     fn handle_submit_invite_response (args: any) -> transaction::results::type
     {
@@ -3197,8 +2223,8 @@ library a2a_messaging loads libraries
         // Identity verification takes the RAW payload: narrow() rebuilds the
         // record to the registered fields, and verify must keep seeing exactly
         // what was sent (also future-proof for fields newer than we know).
-        // D8 cid-bind + PoP self-sig, then the optional delegation chain — an
-        // invalid chain or forged/inconsistent AD aborts before any write.
+        // D8 cid-bind + PoP self-sig — a forged/inconsistent AD aborts before
+        // any write.
         vb = verify_identity_bundle payload sender_id.
 
         // --- all gates passed: register + single-use consume (INV-5) ---
@@ -3220,8 +2246,6 @@ library a2a_messaging loads libraries
         peer_ads sender_id -> (vb $ad).
         // Born-on-DR iff the peer presented a v2 (bundle-carrying) AD at first contact.
         if (peer_has_e2e_bundle sender_id) { contact_born_dr sender_id -> TRUE. }
-        if (vb $root) != NIL { contact_roots sender_id -> (vb $root)?. }
-        if (vb $pin_binding) != NIL { contact_cp_bindings ((vb $pin_binding_root)?) -> (vb $pin_binding)?. }
 
         // ---- core 0.13: consume iff ONE-TIME -------------------------------
         // The mode is read from MY OWN pending_invites record, never from anything
@@ -3360,8 +2384,8 @@ library a2a_messaging loads libraries
         }
         narrowed = (nr $payload)?.
 
-        // D8 cid-bind + PoP self-sig, then the optional delegation chain — an
-        // invalid chain or forged/inconsistent AD aborts before any write.
+        // D8 cid-bind + PoP self-sig — a forged/inconsistent AD aborts before
+        // any write.
         vb = verify_identity_bundle payload sender_id.
 
         // --- all gates passed: register + clear the pending redemption ---
@@ -3376,8 +2400,6 @@ library a2a_messaging loads libraries
         peer_ads sender_id -> (vb $ad).
         // Born-on-DR iff the peer presented a v2 (bundle-carrying) AD at first contact.
         if (peer_has_e2e_bundle sender_id) { contact_born_dr sender_id -> TRUE. }
-        if (vb $root) != NIL { contact_roots sender_id -> (vb $root)?. }
-        if (vb $pin_binding) != NIL { contact_cp_bindings ((vb $pin_binding_root)?) -> (vb $pin_binding)?. }
         // Symmetric provenance (core 0.13): record that I got in by redeeming THEIR
         // invite. $via is origin_invite_redeemed regardless of the advertised mode,
         // because from THIS side the trust-relevant fact is "I chose to redeem
@@ -3524,8 +2546,6 @@ library a2a_messaging loads libraries
         learn_contact_version sender_id (a2a_versions::rst_version_of payload) (a2a_versions::rst_caps narrowed).
         learn_contact_command_catalog sender_id (a2a_versions::rst_catalog narrowed).
         peer_ads sender_id -> (vb $ad).
-        if (vb $root) != NIL { contact_roots sender_id -> (vb $root)?. }
-        if (vb $pin_binding) != NIL { contact_cp_bindings ((vb $pin_binding_root)?) -> (vb $pin_binding)?. }
         delete pending_restores sender_id.
         delete pending_restore_keys sender_id.
 
@@ -3603,8 +2623,6 @@ library a2a_messaging loads libraries
         learn_contact_version sender_id (a2a_versions::rst_version_of payload) (a2a_versions::rst_caps narrowed).
         learn_contact_command_catalog sender_id (a2a_versions::rst_catalog narrowed).
         peer_ads sender_id -> (vb $ad).
-        if (vb $root) != NIL { contact_roots sender_id -> (vb $root)?. }
-        if (vb $pin_binding) != NIL { contact_cp_bindings ((vb $pin_binding_root)?) -> (vb $pin_binding)?. }
         delete pending_restore_replies sender_id.
         delete pending_restore_reply_keys sender_id.
 
@@ -3719,10 +2737,6 @@ library a2a_messaging loads libraries
                 {
                     actions (_count actions|) -> a.
                 }
-                sc monitor_copy_actions "out" target_id (m $date) (m $text) -- ( -> a)
-                {
-                    actions (_count actions|) -> a.
-                }
             }
             n = _count q?|.
             delete deferred_msgs target_id.
@@ -3787,9 +2801,7 @@ library a2a_messaging loads libraries
         if pv_seen != 0 { learn_contact_version sender_id pv_seen []. }
 
         // The app hook owns storage; it may abort (unknown sender rejected) — in
-        // which case nothing is delivered and no copy is emitted. When it accepts,
-        // we append the FORCED inbound monitoring copy as core code (after the hook,
-        // self-gating on monitoring_proxy) so the app cannot suppress it.
+        // which case nothing is delivered.
         actions is transaction::action::type[] = [].
         // NOTE (core 0.9.0): the §5.5 implicit-confirm evidence RELOCATED to handle_receive_e2e_
         // message — under Option B a responder's post-active app arrives on the DISTINCT e2e box,
@@ -3805,10 +2817,6 @@ library a2a_messaging loads libraries
             $reply_to    -> reply_to,
             $message_kind -> message_kind
         ) -- ( -> a)
-        {
-            actions (_count actions|) -> a.
-        }
-        sc monitor_copy_actions "in" sender_id msg_date text -- ( -> a)
         {
             actions (_count actions|) -> a.
         }
@@ -3842,7 +2850,7 @@ library a2a_messaging loads libraries
     // File analogue of handle_receive_message: validate + resolve sender, then hand
     // the file to the app's on_file_received storage hook (the app owns storage; it
     // may abort an unknown sender). $mime/$wire_id/$reply_to are optional and default
-    // to ""/""/NIL so a looser sender is tolerated. Forced metadata-only monitoring copy is appended after the hook.
+    // to ""/""/NIL so a looser sender is tolerated.
     fn handle_receive_file (args: any) -> transaction::results::type
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::external,).
@@ -3886,10 +2894,6 @@ library a2a_messaging loads libraries
             $wire_id     -> wire_id,
             $reply_to    -> reply_to
         ) -- ( -> a)
-        {
-            actions (_count actions|) -> a.
-        }
-        sc monitor_copy_actions "in" sender_id file_date (file_monitor_summary filename mime data) -- ( -> a)
         {
             actions (_count actions|) -> a.
         }
@@ -4204,7 +3208,6 @@ library a2a_messaging loads libraries
             $reply_to    -> reply_to,
             $message_kind -> message_kind
         ) -- ( -> a) { actions (_count actions|) -> a. }
-        sc monitor_copy_actions "in" sender_id msg_date text -- ( -> a) { actions (_count actions|) -> a. }
         // core 0.11 self-heal: the decode REPLACED our live session (the peer's fresh pre-key
         // after ITS restart — the 0.8.0 establish path swapped m_sessions[cid]). Any sends we
         // retained re-encrypt on the fresh session NOW, so the pair converges without waiting
@@ -4323,7 +3326,6 @@ library a2a_messaging loads libraries
             $wire_id     -> wire_id,
             $reply_to    -> reply_to
         ) -- ( -> a) { actions (_count actions|) -> a. }
-        sc monitor_copy_actions "in" sender_id file_date (file_monitor_summary filename mime data) -- ( -> a) { actions (_count actions|) -> a. }
         // core 0.11 self-heal: session replaced by the peer's fresh pre-key → redrive unacked.
         post_sid is bin+ = e2e::active_session_id sender_id.
         if pre_sid != NIL && post_sid != NIL && (pre_sid?) != (post_sid?)
@@ -5407,17 +4409,6 @@ library a2a_messaging loads libraries
             $peer_ads        -> peer_ads,
             $my_bio          -> my_bio,
             $my_persona      -> my_persona,
-            $delegation_cert -> delegation_cert,
-            $delegation_cert_v1 -> delegation_cert_v1,
-            $root_ad         -> root_ad,
-            $root_profile    -> root_profile,
-            $root_cp_binding -> root_cp_binding,
-            $contact_roots   -> contact_roots,
-            $contact_cp_bindings -> contact_cp_bindings,
-            $managed_roots    -> managed_roots,
-            $proxy_pending    -> proxy_pending,
-            $monitoring_proxy -> monitoring_proxy,
-            $app_config       -> app_config,
             $format_version  -> core_format_version,
             $deferred_msgs   -> deferred_msgs,
             $contact_pv      -> contact_pv,
@@ -5469,7 +4460,7 @@ library a2a_messaging loads libraries
         // below. The stamp exists so a future BREAKING blob change dispatches on an
         // explicit key instead of shape-sniffing. CONTRACT (binding on every future
         // format bump): a migration from version N MUST carry forward `contacts`,
-        // `my_name`, `my_bio`, `my_persona` (and SHOULD carry contact_roots and the
+        // `my_name`, `my_bio`, `my_persona` (and SHOULD carry the
         // consumer app's inbox/files); `peer_ads` is BEST-EFFORT — when a crypto/AD
         // change makes old documents unusable, DROP them: each dropped peer becomes a
         // degraded contact (contacts entry, no peer_ads entry) and self-heals through
@@ -5583,58 +4574,6 @@ library a2a_messaging loads libraries
         if (data $my_persona) != NIL
         {
             my_persona -> (data $my_persona) safe str.
-        }
-        if (data $delegation_cert) != NIL
-        {
-            delegation_cert -> (data $delegation_cert) safe a2a_protocol::delegation_cert_t.
-        }
-        // Additive (absent in pre-fix exports → stays NIL; the host re-mints it on
-        // the next set_delegation, so an un-upgraded role degrades to omitting the
-        // chain on down-level rather than aborting the peer).
-        if (data $delegation_cert_v1) != NIL
-        {
-            delegation_cert_v1 -> (data $delegation_cert_v1) safe a2a_protocol::delegation_cert_t.
-        }
-        if (data $root_ad) != NIL
-        {
-            root_ad -> (data $root_ad) safe address_document_types::t_address_document.
-        }
-        if (data $root_profile) != NIL
-        {
-            root_profile -> (data $root_profile) safe a2a_protocol::root_profile_t.
-        }
-        if (data $root_cp_binding) != NIL
-        {
-            root_cp_binding -> (data $root_cp_binding) safe a2a_protocol::root_cp_binding_t.
-        }
-        if (data $contact_roots) != NIL
-        {
-            contact_roots -> (data $contact_roots) safe (global_id ->> a2a_protocol::contact_root_t).
-        }
-        if (data $contact_cp_bindings) != NIL
-        {
-            contact_cp_bindings -> (data $contact_cp_bindings) safe (global_id ->> a2a_protocol::root_cp_binding_t).
-        }
-        // CP-side managed roots (absent from pre-2.1 exports → stays empty, i.e. this
-        // node enrolls no cluster children until a root is registered via manage_root).
-        if (data $managed_roots) != NIL
-        {
-            managed_roots -> (data $managed_roots) safe (global_id ->> bool).
-        }
-        // Forced-monitoring state (absent from pre-monitoring exports → defaults
-        // stay NIL, i.e. unmonitored, until a control plane binds).
-        if (data $proxy_pending) != NIL
-        {
-            proxy_pending -> (data $proxy_pending) safe proxy_pending_t.
-        }
-        if (data $monitoring_proxy) != NIL
-        {
-            monitoring_proxy -> (data $monitoring_proxy) safe proxy_binding_t.
-        }
-        // Control-plane config state (absent from pre-config exports → defaults).
-        if (data $app_config) != NIL
-        {
-            app_config -> (data $app_config) safe str.
         }
         if (data $deferred_msgs) != NIL
         {

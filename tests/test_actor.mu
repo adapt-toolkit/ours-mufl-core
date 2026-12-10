@@ -5,8 +5,7 @@
 // source. It loads only the shared core libraries this suite exercises
 // (a2a_protocol + a2a_messaging + their stdlib deps) and provides the MINIMUM
 // host wiring a packet needs: the storage hooks a2a_messaging::init requires, a
-// tiny inbox, the identity-hierarchy helper trns (so the role scenario can mint
-// a delegation chain), export/import wrappers (migration scenario), and the
+// tiny inbox, export/import wrappers (migration scenario), and the
 // `qa_*` probe trns the driver uses to inject adversarial inputs and read state.
 //
 // It does NOT load a2a_notifications: the compiler bounds meta-stage type-level
@@ -18,11 +17,11 @@
 // keeps the COMBINED core+notify export/import round-trip). This unit keeps only
 // the core-half export/import round-trip.
 //
-// It does NOT load a2a_control / a2a_cluster / a2a_monitoring / a2a_capabilities-
-// init: the invite redeem flow, send_message, the hierarchy chain, and
-// export/import do not depend on them. The redeem transactions themselves
-// (generate_invite / add_contact / submit_invite_response / complete_invite) live
-// in a2a_messaging and are library-routed, so no ::actor:: shim is needed.
+// The invite redeem flow, send_message and export/import do not depend on
+// a2a_capabilities init; only the advertise/receipt probes wire it. The redeem
+// transactions themselves (generate_invite / add_contact /
+// submit_invite_response / complete_invite) live in a2a_messaging and are
+// library-routed, so no ::actor:: shim is needed.
 
 application actor loads libraries
     identity_proof_document,
@@ -118,85 +117,7 @@ application actor loads libraries
     trn readonly list_incoming_messages _ { return ($inbox -> inbox). }
     trn readonly list_incoming_files _ { return ($files -> files). }
 
-    // Exercises the metadata-only file monitoring summary directly (the loopback has
-    // no bound control plane, so the format + byte-secrecy are asserted on the helper).
-    trn qa_file_summary _:($filename -> f: str, $mime -> m: str, $data -> d: bin)
-    {
-        return transaction::success [ _return_data ($summary -> (a2a_messaging::file_monitor_summary f m d)) ].
-    }
     trn readonly export_address_document _ { return (_write address_document::get_my_address_document()). }
-
-    // Identity-hierarchy helpers (derived equivalents of the host's; used only by
-    // the role scenario). sign_delegation/export_root_profile are root-side;
-    // set_delegation is role-side.
-    trn sign_delegation _:($role_ad -> role_ad_blob: bin, $role_id -> role_id: str)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        abort "Only a root can sign delegation certs." when a2a_messaging::delegation_cert != NIL.
-        role_ad = (_read_or_abort role_ad_blob) safe address_document_types::t_address_document.
-        role_cid = role_ad $identity $container_id.
-        abort "Cannot delegate to myself." when role_cid == _get_container_id().
-        core is a2a_protocol::delegation_core_t = (
-            $version -> 1, $role_cid -> role_cid, $role_ad_hash -> (_value_id role_ad),
-            $role_id -> role_id, $root_cid -> _get_container_id(),
-            $issued_at -> (current_transaction_info::get_transaction_time())?
-        ).
-        cert is a2a_protocol::delegation_cert_t = ($c -> core, $s -> key_storage::default_sign (_value_id core)).
-        return transaction::success [ _return_data ($cert -> (_write cert)) ].
-    }
-
-    trn export_root_profile _
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        abort "Only a root can export a root profile." when a2a_messaging::delegation_cert != NIL.
-        my_ad = address_document::get_my_address_document().
-        core is a2a_protocol::root_profile_core_t = (
-            $version -> 1, $root_cid -> _get_container_id(),
-            $name -> a2a_messaging::my_name, $bio -> a2a_messaging::my_bio,
-            $keys -> my_ad $identity $key_list
-        ).
-        profile is a2a_protocol::root_profile_t = ($p -> core, $s -> key_storage::default_sign (_value_id core)).
-        return transaction::success [ _return_data ($profile -> (_write profile)) ].
-    }
-
-    // $cert_v1 (NULLABLE): the SAME chain minted over my v1 (bundle-less) AD, so a
-    // down-level to a pre-E2E peer carries a cert whose $role_ad_hash matches the v1
-    // AD that peer receives. Verified against _value_id(produce_v1_address_document()).
-    trn set_delegation _:($cert -> cert_blob: bin, $root_ad -> root_ad_blob: bin, $root_profile -> rp_blob: bin, $cert_v1 -> cert_v1_blob: bin+)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        cert = (_read_or_abort cert_blob) safe a2a_protocol::delegation_cert_t.
-        new_root_ad = (_read_or_abort root_ad_blob) safe address_document_types::t_address_document.
-        rp = (_read_or_abort rp_blob) safe a2a_protocol::root_profile_t.
-        abort "cert not for me." when (cert $c $role_cid) != _get_container_id().
-        my_ad = address_document::get_my_address_document().
-        abort "cert AD mismatch." when (cert $c $role_ad_hash) != (_value_id my_ad).
-        abort "root AD mismatch." when (new_root_ad $identity $container_id) != (cert $c $root_cid).
-        abort "cert not root-signed." when key_storage::check_signature_new_container (_value_id (cert $c)) (cert $s) (new_root_ad $identity $key_list) != TRUE.
-        abort "profile not root-signed." when key_storage::check_signature_new_container (_value_id (rp $p)) (rp $s) (new_root_ad $identity $key_list) != TRUE.
-        a2a_messaging::delegation_cert -> cert.
-        a2a_messaging::root_ad -> new_root_ad.
-        a2a_messaging::root_profile -> rp.
-        if cert_v1_blob != NIL
-        {
-            cert_v1 = (_read_or_abort cert_v1_blob?) safe a2a_protocol::delegation_cert_t.
-            v1_ad = address_document::get_my_address_document_versioned(TRUE).
-            abort "v1 cert not for me." when (cert_v1 $c $role_cid) != _get_container_id().
-            abort "v1 cert AD mismatch." when (cert_v1 $c $role_ad_hash) != (_value_id v1_ad).
-            abort "v1 cert root mismatch." when (cert_v1 $c $root_cid) != (cert $c $root_cid).
-            abort "v1 cert not root-signed." when key_storage::check_signature_new_container (_value_id (cert_v1 $c)) (cert_v1 $s) (new_root_ad $identity $key_list) != TRUE.
-            a2a_messaging::delegation_cert_v1 -> cert_v1.
-        }
-        return transaction::success [ _return_data ($delegated -> TRUE), _save_state NIL ].
-    }
-
-    // Expose my v1 (bundle-less) AD so the root can sign a v1-bound delegation cert
-    // (the daemon mints this by calling sign_delegation with this blob).
-    trn export_v1_address_document _
-    {
-        v1_ad = address_document::get_my_address_document_versioned(TRUE).
-        return transaction::success [ _return_data ($ad -> (_write v1_ad)) ].
-    }
 
     // export/import wrappers (migration scenario): the core state under $core, as a
     // host would compose it. (The app inbox is not part of this suite's migration
@@ -224,7 +145,6 @@ application actor loads libraries
             $n_peer_ads -> (_count a2a_messaging::peer_ads),
             $n_pending_invites -> (_count a2a_messaging::pending_invites),
             $n_pending_redemptions -> (_count a2a_messaging::pending_redemptions),
-            $n_contact_roots -> (_count a2a_messaging::contact_roots),
             $n_pending_restores -> (_count a2a_messaging::pending_restores),
             $n_restore_replies -> (_count a2a_messaging::pending_restore_replies),
             $n_deferred -> (_count a2a_messaging::deferred_msgs)
@@ -788,49 +708,6 @@ application actor loads libraries
         return transaction::success [ _return_data ($set -> TRUE) ].
     }
 
-    // Contact-naming regression plumbing: advertise core.connect on the receiver,
-    // then let its already-bound CP relay a real signed peer AD + display label.
-    trn qa_init_connect _
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        hs is (str ->> (any -> transaction::action::type[])) = (,).
-        hs a2a_capabilities::cap_connect -> fn (_: any) -> transaction::action::type[] { return []. }.
-        a2a_capabilities::init (
-            $describe -> fn (_: any) -> a2a_capabilities::app_manifest_t
-            {
-                caps is (str ->> a2a_capabilities::capability_t) = (,).
-                caps a2a_capabilities::cap_connect -> (
-                    $cap -> a2a_capabilities::cap_connect,
-                    $version -> 1,
-                    $params -> "",
-                    $secrets -> (,)
-                ).
-                return ($version -> 1, $app_id -> "test.actor", $name -> "actor",
-                        $description -> "", $monitoring_status -> "off", $capabilities -> caps).
-            },
-            $supported -> [a2a_capabilities::cap_connect],
-            $handlers -> hs,
-            $on_unknown -> fn (_: any) -> transaction::action::type[] { return []. },
-            $authorizer -> NIL,
-            $advertise -> []
-        ).
-        return transaction::success [ _return_data ($set -> TRUE) ].
-    }
-
-    trn qa_send_ingest_descriptor _:($target -> tgt: global_id, $peer_ad -> ad_blob: bin, $peer_name -> peer_name: str)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        ad = (_read_or_abort ad_blob) safe address_document_types::t_address_document.
-        return encrypted_channel::execute_transaction tgt (fn (_) -> transaction::results::type {
-            return transaction::success [
-                encrypted_channel::send_encrypted_tx tgt (
-                    $name -> "::a2a_messaging::ingest_connect_descriptor",
-                    $targ -> ($peer_ad -> ad, $peer_name -> peer_name, $pv -> a2a_versions::wire_version)
-                ),
-                _return_data ($sent -> TRUE)
-            ].
-        }).
-    }
     // Consumer read-path emission (the get/mark-read moment): appends the core
     // read_receipt_actions for ids just transitioned unread->read.
     trn qa_mark_read _:($contact -> cid: global_id, $wire_ids -> wids: str[])

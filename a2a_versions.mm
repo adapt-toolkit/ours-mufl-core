@@ -711,7 +711,7 @@ library a2a_versions loads library a2a_protocol
     // an ad-hoc read. Their handlers keep field-by-field tolerant reads (the
     // shapes are all-optional beyond the required core); the entries below are
     // the registry index + the $pv learning hook. Remaining envelope surfaces
-    // (invite/restore cleartext envelopes, enroll/ingest/control/monitoring,
+    // (invite/restore cleartext envelopes,
     // notify_*) are catalogued in COMPATIBILITY.md.
     // ========================================================================
 
@@ -780,83 +780,6 @@ library a2a_versions loads library a2a_protocol
         raw = input as any.
         if rmsg_version_of raw >= 10 { return (raw safe msg_payload_v10_t) $message_kind. }
         return a2a_protocol::message_kind_text.
-    }
-
-    // Actor-owned contact entry surfaces are registered here so their v10
-    // branches can be consumed without mutating the shipped shapes.
-    metadef local_intro_v9_t: (
-        $joiner_name -> str, $joiner_ad -> any, $intro -> bin,
-        $text -> str+, $wire_id -> str
-    ).
-    metadef local_intro_v10_t: (
-        $joiner_name -> str, $joiner_ad -> any, $intro -> bin,
-        $text -> str+, $wire_id -> str, $pv -> int,
-        $command_catalog -> str+
-    ).
-    // These actor-owned surfaces are narrowed before actor field reads. Keep
-    // the branch types and ordered registry here; the result carrier stays
-    // `any` to avoid duplicating the deep address-document union in every
-    // daemon unit's meta-stage type graph.
-    metadef local_intro_t: any.
-    metadef local_intro_versions_t: [local_intro_v9_t, local_intro_v10_t].
-    fn try_narrow_local_intro (raw: any) -> any
-    {
-        v = peer_pv raw.
-        if v == 0 { v -> 9. }
-        if v < min_wire_version { return ($ok -> FALSE, $payload -> NIL, $err -> too_old_error "local_intro" v 10). }
-        if is_str (raw $joiner_name) != TRUE || (raw $joiner_ad) == NIL
-            || (raw $intro) == NIL || (_typeof (raw $intro)) != "BINARY"
-            || is_str (raw $wire_id) != TRUE
-            || (v >= 10 && (is_int (raw $pv) != TRUE || ((raw $command_catalog) != NIL && is_str (raw $command_catalog) != TRUE)))
-        { return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "local_intro" v 10). }
-        if v >= 10 { return ($ok -> TRUE, $payload -> raw safe local_intro_v10_t, $err -> NIL). }
-        return ($ok -> TRUE, $payload -> raw safe local_intro_v9_t, $err -> NIL).
-    }
-
-    metadef sibling_intro_v9_t: (
-        $joiner_name -> str, $joiner_ad -> any, $cert -> bin+,
-        $text -> str+, $wire_id -> str
-    ).
-    metadef sibling_intro_v10_t: (
-        $joiner_name -> str, $joiner_ad -> any, $cert -> bin+,
-        $text -> str+, $wire_id -> str, $pv -> int,
-        $command_catalog -> str+
-    ).
-    metadef sibling_intro_t: any.
-    metadef sibling_intro_versions_t: [sibling_intro_v9_t, sibling_intro_v10_t].
-    fn try_narrow_sibling_intro (raw: any) -> any
-    {
-        v = peer_pv raw.
-        if v == 0 { v -> 9. }
-        if v < min_wire_version { return ($ok -> FALSE, $payload -> NIL, $err -> too_old_error "sibling_intro" v 10). }
-        if is_str (raw $joiner_name) != TRUE || (raw $joiner_ad) == NIL
-            || is_str (raw $wire_id) != TRUE
-            || (v >= 10 && (is_int (raw $pv) != TRUE || ((raw $command_catalog) != NIL && is_str (raw $command_catalog) != TRUE)))
-        { return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "sibling_intro" v 10). }
-        if v >= 10 { return ($ok -> TRUE, $payload -> raw safe sibling_intro_v10_t, $err -> NIL). }
-        return ($ok -> TRUE, $payload -> raw safe sibling_intro_v9_t, $err -> NIL).
-    }
-
-    metadef connect_descriptor_v9_t: (
-        $peer_ad -> any, $peer_name -> str, $pv -> int+
-    ).
-    metadef connect_descriptor_v10_t: (
-        $peer_ad -> any, $peer_name -> str, $pv -> int,
-        $command_catalog -> str+
-    ).
-    metadef connect_descriptor_t: any.
-    metadef connect_descriptor_versions_t: [connect_descriptor_v9_t, connect_descriptor_v10_t].
-    fn try_narrow_connect_descriptor (raw: any) -> any
-    {
-        v = peer_pv raw.
-        if v == 0 { v -> 9. }
-        if v < min_wire_version { return ($ok -> FALSE, $payload -> NIL, $err -> too_old_error "connect_descriptor" v 10). }
-        if (raw $peer_ad) == NIL || is_str (raw $peer_name) != TRUE
-            || ((raw $pv) != NIL && is_int (raw $pv) != TRUE)
-            || (v >= 10 && (is_int (raw $pv) != TRUE || ((raw $command_catalog) != NIL && is_str (raw $command_catalog) != TRUE)))
-        { return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "connect_descriptor" v 10). }
-        if v >= 10 { return ($ok -> TRUE, $payload -> raw safe connect_descriptor_v10_t, $err -> NIL). }
-        return ($ok -> TRUE, $payload -> raw safe connect_descriptor_v9_t, $err -> NIL).
     }
 
     fn contact_surface_catalog (raw: any) -> str+

@@ -7,7 +7,7 @@ import. `a2a_messaging.mm` is the single path for all send/receive operations.
 Source: [`a2a_messaging.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_messaging.mm).
 Module description: [`README.md`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/README.md)
 — "Contact and messaging transactions (generate invite, add/remove contact, send message, send
-file, inbound receive) and the introduction flow."
+file, inbound receive)."
 
 Sequence diagrams: [Send & receive messages](../workflows/messaging.md) and
 [Contact restore](../workflows/contact-restore.md).
@@ -51,5 +51,5 @@ address document. Once the peer's AD is re-established, queued messages flush au
 `send_file` to a degraded contact fails fast with an explicit error — binary payloads are not
 queued. `send_message` toward the same contact will queue and drive the restore.
 
-See [Identity: roots & roles](./identity.md) for the address document and key structure that
+See [Identity](./identity.md) for the address document and key structure that
 `encrypted_channel` depends on.

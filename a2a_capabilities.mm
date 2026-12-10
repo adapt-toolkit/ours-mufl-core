@@ -2,21 +2,18 @@
 //
 // Makes CAPABILITIES a first-class protocol property. Every node advertises an
 // app manifest (app_id + name + description + monitoring_status + a TYPED MAP
-// of capabilities), and capability VERBS multiplex over the existing
-// a2a_control transport via a {cap, verb, args, req_id} envelope. This library
-// owns envelope parsing + dispatch: it routes an inbound envelope to the
-// app-injected per-capability handler, so apps stop hand-parsing control JSON.
+// of capabilities), and capability VERBS use a {cap, verb, args, req_id}
+// envelope. This library owns envelope parsing + dispatch: it routes an inbound
+// envelope to the app-injected per-capability handler.
 // Adding a capability = a new $cap id string — no wire-shape change.
 //
-// Layering: app_id (the cheap "WHO", core 1.5) stays on the a2a_control
-// transport; the manifest is the richer pull (name/description live ONLY here,
-// no double-sourcing). The per-capability $params and verb $args remain opaque
-// JSON strings — that is what a dumb frontend renders (e.g. the config schema +
-// value for core.configuration) — while the ROUTING (cap/verb) is typed.
+// The per-capability $params and verb $args remain opaque JSON strings, while
+// the ROUTING (cap/verb) is typed. The control-plane transport was removed
+// with the identity hierarchy; control_auth_class denies every
+// (cap, verb) pair until a new verb is classified on purpose.
 //
 // Transport-agnostic by design: dispatch operates on an already-parsed envelope
-// RECORD. The consumer (or its daemon) adapts whatever a2a_control delivers
-// (opaque JSON string today) into that record before calling dispatch.
+// RECORD.
 library a2a_capabilities loads libraries
     current_transaction_info,
     version
@@ -24,62 +21,8 @@ library a2a_capabilities loads libraries
 {
     // ---- well-known capability ids ---------------------------------------
     // Open id space: "core.*" is reserved for protocol capabilities, apps use
-    // "app.*". A new capability is just a new id — no wire change. core.monitoring
-    // is governance-required and auto-present on every node (see a2a_monitoring).
-    cap_configuration = "core.configuration".
-    cap_monitoring    = "core.monitoring".
-    cap_connect       = "core.connect".
+    // "app.*". A new capability is just a new id — no wire change.
     cap_notifications = "core.notifications". // NaaS node surface (a2a_notifications.mm; NOTIFICATIONS_CONTRACT.md) — reserved id, no control verbs in v1.
-    // core.cluster (core 2.3): promotes cluster/subagent management from private
-    // a2a_messaging plumbing to a FIRST-CLASS, app-reusable capability. It owns
-    // child/subagent lifecycle, per-child monitoring authorization, the host-local
-    // contact book, and child<->contact + cross-cluster introductions, so ANY
-    // root-managing app (messenger today, telegram proxy later) exposes the same
-    // generic surface. Verbs stay convention (opaque $verb/$args, see
-    // control_envelope_t) — this id only RESERVES the namespace and the contract
-    // below blesses it; no wire/type/dispatch change. See CLUSTER_CONTRACT.md.
-    //
-    // VERB CONTRACT (verb -> reference handler / composition -> current wire alias).
-    // Wire aliases are KEPT as-is (no hard rename); core.cluster is the documented
-    // umbrella, "app.agents" remains a recognized alias for back-compat. NOTE:
-    // CamelCase handlers (provisionIdentity/delegateRole/deleteIdentityCompletely/
-    // setAgentMonitoring/connect_sibling/sign_monitoring_auth) are reference-host
-    // (ours-mcp) DAEMON composites, NOT single core trns; snake_case names are
-    // core a2a_messaging transactions. core.cluster blesses the VERB surface; the
-    // consuming app/daemon owns the composition. (Verified vs real handlers, R7.)
-    //   child.create   -> provisionIdentity + set_my_bio + delegateRole + best-effort enroll_delegated_node  (alias: create_agent)
-    //   child.list     -> list_contact_roots / list_contacts (cluster filter)                                (alias: list_agents)
-    //   child.set_bio  -> set_my_bio (child-scoped role label)                                               (alias: update_role)
-    //   child.remove   -> deleteIdentityCompletely — FULL teardown (packet/disk/contact-book/binding)        (alias: remove_agent)
-    //   child.set_monitoring -> setAgentMonitoring = connect_sibling + sign_monitoring_auth(root) + set_monitoring(role)  (alias: set_monitoring)
-    //   contact.list   -> list_contacts                                                                      (host-local book)
-    //   contact.add    -> generate_invite (returns an invite blob the caller redeems)                        (alias: contact_agent)
-    //   contact.remove -> remove_contact                                                                     (host-local book)
-    //   introduce.child_to_contact -> introduce                                                              (1:1 introduction)
-    //   introduce.cross_cluster    -> introduce_to_group                                                     (cluster fan-out)
-    //
-    // GUARDRAILS (critic R6-3 / R6-5 / R7): core.cluster promotes MECHANISMS, NOT
-    // POLICY. Policy knobs are APP PARAMS — stated as honest TARGETs, not as
-    // already-current behavior:
-    //   - local_auto_accept: RECOMMENDED safe default = false (introductions queue
-    //     for operator approval). The reference host ours-mcp currently defaults
-    //     TRUE (index.ts:1496,1541); flipping to false is a TRACKED OBLIGATION,
-    //     not yet implemented.
-    //   - child.set_monitoring child-visible notice: TARGET — authorizing per-child
-    //     monitoring SHOULD surface a child-visible notice. Current code stores the
-    //     root-signed monitoring_auth with NO notice; surfacing it is an obligation
-    //     on the consuming app.
-    //   - child.remove: DESTRUCTIVE — MUST be operator-confirmed. The reference
-    //     frontend (messenger AgentNode) implements a confirm() dialog.
-    // Tiered authz (observe < manage < create < destroy) is ROADMAP, not yet
-    // enforced in core; today the app gates verbs. See CLUSTER_CONTRACT.md.
-    // DISCOVERY: advertising core.cluster != having a manageable cluster.
-    // describe() is static/shared, so EVERY identity (incl. leaf children with no
-    // children) advertises it. A generic consumer (e.g. telegram-proxy) MUST
-    // confirm an actual cluster via child.list (empty = none) before offering
-    // child.create/child.remove. Benign for messenger (only bound roots show the
-    // Cluster tab); a false-positive for capability-presence-keyed UIs.
-    cap_cluster       = "core.cluster".
     // core 0.7.0 — message receipts (delivery + read), the emit/receive split
     // (COMPATIBILITY.md §receipts). PROTOCOL-surface ids with NO control verbs:
     // they gate receipt traffic (fail-CLOSED on absent caps — emitting to a
@@ -136,9 +79,8 @@ library a2a_capabilities loads libraries
     secret_set           = "$set".
     secret_unset         = "$unset".
     secret_needs_reentry = "$needs_reentry".
-    // Sentinel for a contact_ref field whose target is not yet a contact:
-    // selecting it triggers core.connect for that target (the config <-> connect
-    // hinge the telegram connector needs).
+    // Sentinel for a contact_ref field whose target is not yet a contact
+    // (shared constant; the core attaches no behaviour to it).
     contact_ref_connect  = "$connect".
 
     // ---- wire shapes ------------------------------------------------------
@@ -170,7 +112,7 @@ library a2a_capabilities loads libraries
         $monitoring_status -> str,
         $capabilities      -> (str ->> capability_t)
     ).
-    // Capability verb envelope, carried as the a2a_control payload. All fields
+    // Capability verb envelope. All fields
     // are plain strings so it round-trips as JSON or as a native record; the
     // per-verb $args stays opaque JSON for the handler to interpret.
     // $args is a NATIVE value (R1): the daemon adapts the inbound JSON payload into
@@ -178,7 +120,7 @@ library a2a_capabilities loads libraries
     // DECODER either, so a string $args would be unreadable by a handler. $cap/$verb/
     // $req_id stay plain strings (routing/correlation only).
     metadef control_envelope_t: ($cap -> str, $verb -> str, $args -> any, $req_id -> str).
-    // Response envelope, shipped back as the a2a_control payload and correlated by
+    // Response envelope, correlated by
     // the controller on (sender,$req_id). $result/$err are NATIVE values (records/
     // arrays/strings), not pre-stringified JSON: MUFL has no JSON encoder, so a
     // handler returns this as transaction return_data and the daemon performs the
@@ -314,8 +256,7 @@ library a2a_capabilities loads libraries
     }
 
     // The node's current live manifest (reads the app-injected describe hook).
-    // Public fn accessor so a handler library (e.g. a2a_cluster's bind handler,
-    // which returns {manifest,members,config}) can read it without the readonly
+    // Public fn accessor so a handler library can read it without the readonly
     // get_manifest trn (handlers run inside a trn and call fns, not trns).
     fn current_manifest (_) -> app_manifest_t
     {
@@ -323,10 +264,9 @@ library a2a_capabilities loads libraries
     }
 
     // Does THIS node's own live manifest advertise `cap`? Reads the app-injected
-    // describe() hook (live state at call time) so another library — e.g.
-    // a2a_messaging's ingest_connect_descriptor node-side gate — can enforce
-    // "I only accept introductions if I actually support core.connect" without
-    // reaching into the hidden describe field. describe is wired by init, which
+    // describe() hook (live state at call time) so another library can enforce
+    // "I only accept X if I actually advertise X" without reaching into the
+    // hidden describe field. describe is wired by init, which
     // every packet runs before serving, so it is set whenever this is reached.
     fn self_supports (cap: str) -> bool
     {
@@ -334,33 +274,15 @@ library a2a_capabilities loads libraries
     }
 
     // ---- authorization policy (pure) + response builder -------------------
-    // PURE policy table for the single pre-dispatch authz chokepoint
-    // (CLUSTER_API.md §3). Returns the auth CLASS a (cap,verb) requires; it reads
-    // NO state, so it lives here in the lowest layer. The STATEFUL gate
-    // a2a_messaging::authorize_control combines this with the bound-proxy identity
-    // (monitoring_proxy is hidden in a2a_messaging, which loads THIS library —
-    // the dependency runs that way, not the reverse). FAIL-CLOSED: anything not
-    // explicitly public/bootstrap returns "controller", so an unknown or typo'd
-    // cap/verb is denied to strangers at the chokepoint before dispatch.
-    //   "public"     — no auth; the get_manifest readonly trn only (no member data).
-    //   "bootstrap"  — core.monitoring.bind only; auth is 6-digit code possession.
-    //   "controller" — the bound control proxy; the explicit verbs below.
-    //   "deny"       — anything not listed (RR-6 deny-all): a new verb must be
-    //                  consciously classified here to become reachable.
+    // PURE policy table for the single pre-dispatch authz chokepoint. Returns the
+    // auth CLASS a (cap,verb) requires; it reads NO state. Classes understood by
+    // dispatch: "public" (no auth), "bootstrap", "controller" (app-injected
+    // $authorizer decides) and "deny". FAIL-CLOSED.
     fn control_auth_class (_:($cap -> cap: str, $verb -> verb: str)) -> str
     {
-        // NOTE (C6): get_manifest is NOT classified here — it is a standalone
-        // `trn readonly` (get_manifest below), never routed through dispatch, so it
-        // never reaches this table. The CLUSTER_API.md §3 "public" row documents the
-        // get_manifest trn itself, not a (cap,verb) envelope.
-        if cap == cap_monitoring && verb == "bind" { return "bootstrap". }
-        if cap == cap_cluster && (verb == "list" || verb == "create" || verb == "set_bio"
-            || verb == "set_persona"
-            || verb == "remove" || verb == "set_monitoring" || verb == "contact"
-            || verb == "introduce") { return "controller". }
-        if cap == cap_monitoring && verb == "disable" { return "controller". }
-        if cap == cap_connect && verb == "introduce" { return "controller". }
-        if cap == cap_configuration && (verb == "get_config" || verb == "set_config") { return "controller". }
+        // The control plane, cluster, monitoring, configuration and introduction
+        // verbs were removed with the identity hierarchy: no (cap, verb) pair is
+        // reachable through dispatch. A new verb must be classified here on purpose.
         return "deny".
     }
 
@@ -388,9 +310,7 @@ library a2a_capabilities loads libraries
     }
 
     // ---- dispatch ---------------------------------------------------------
-    // Route a parsed capability envelope to its handler. The consumer wires this
-    // into a2a_control's on_control_received (after adapting the opaque payload
-    // into an envelope record). Unknown caps fall through to on_unknown.
+    // Route a parsed capability envelope to its handler. Unknown caps fall through to on_unknown.
     fn dispatch (_:(
         $sender_id   -> sender_id: global_id,
         $sender_name -> sender_name: str,

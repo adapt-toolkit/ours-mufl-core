@@ -20,29 +20,11 @@ let wrapper, mutate, ro, binv, mkPacket, sleep, log;
 const st = (id) => { const s = ro(id, '::actor::qa_state', undefined); return {
   c: +s.Reduce('n_contacts').Visualize(), p: +s.Reduce('n_peer_ads').Visualize(),
   pi: +s.Reduce('n_pending_invites').Visualize(), pr: +s.Reduce('n_pending_redemptions').Visualize(),
-  cr: +s.Reduce('n_contact_roots').Visualize(),
   prs: +s.Reduce('n_pending_restores').Visualize(), rr: +s.Reduce('n_restore_replies').Visualize(),
   dq: +s.Reduce('n_deferred').Visualize() }; };
 const lc = (id) => ro(id, '::a2a_messaging::list_contacts', undefined).Visualize();
 const adBlob = (id) => Buffer.from(ro(id, '::actor::qa_export_ad', undefined).Reduce('ad').GetBinary());
 const setName = (id, n) => mutate(id, '::a2a_messaging::set_my_name', { name: n });
-
-async function delegate(root, role, roleName) {
-  const roleAd = Buffer.from(ro(role, '::actor::export_address_document', undefined).GetBinary());
-  const signed = await mutate(root, '::actor::sign_delegation', { role_ad: binv(root, roleAd), role_id: roleName });
-  const cert = Buffer.from(signed.Reduce('cert').GetBinary());
-  const prof = await mutate(root, '::actor::export_root_profile', {});
-  const profBlob = Buffer.from(prof.Reduce('profile').GetBinary());
-  const rootAd = Buffer.from(ro(root, '::actor::export_address_document', undefined).GetBinary());
-  // Also mint the v1-AD-bound cert: the root signs a delegation over the role's
-  // DOWN-LEVELLED (bundle-less) AD, so a cross-version (0.11.2) peer that hashes
-  // the v1 AD it receives finds a matching $role_ad_hash. This is the daemon's
-  // real sa() flow — sign_delegation takes any AD blob, so we hand it the v1 one.
-  const roleAdV1 = Buffer.from((await mutate(role, '::actor::export_v1_address_document', {})).Reduce('ad').GetBinary());
-  const signedV1 = await mutate(root, '::actor::sign_delegation', { role_ad: binv(root, roleAdV1), role_id: roleName });
-  const certV1 = Buffer.from(signedV1.Reduce('cert').GetBinary());
-  await mutate(role, '::actor::set_delegation', { cert: binv(role, cert), root_ad: binv(role, rootAd), root_profile: binv(role, profBlob), cert_v1: binv(role, certV1) });
-}
 
 async function main() {
   const h = await createHarness({ brokerUrl: BROKER_URL, unitDir: UNIT_DIR, logTag: 't' });
@@ -275,15 +257,6 @@ async function main() {
   await sleep(2500);
   ok(/reply\.txt/.test(ro(I, '::actor::list_incoming_files', undefined).Visualize()),
     `send_file R→I: inviter received file reply.txt`);
-
-  // ---------- T1 file monitoring summary (metadata-only; never the bytes) ----------
-  {
-    const r = await mutate(I, '::actor::qa_file_summary',
-      { filename: 'hello.png', mime: 'image/png', data: binv(I, Buffer.from('ABCDE')) });
-    const summary = r.Reduce('summary').Visualize();
-    ok(summary === '[file] hello.png (image/png, 5 B)', `file monitor summary is metadata-only: "${summary}"`);
-    ok(!/ABCDE/.test(summary), `file monitor summary never carries the file bytes`);
-  }
 
   // ---------- T1 cross-kind reply (one shared wire_id namespace) ----------
   // A MESSAGE replying to a FILE: reply_to points at the file's wire_id (from I→R).
@@ -520,27 +493,6 @@ async function main() {
   ok(new RegExp(publicId9).test(durableKeysVis) && !new RegExp(oneTimeId9).test(durableKeysVis),
     `durable key projection contains matching public keys only`);
   ok(!/PRIVKEY|SECRETKEY/i.test(durableKeysVis), `Visualize does not render raw invite secret material`);
-
-  // ---------- T2 happy-role (chain verified BOTH legs) ----------
-  CUR = 'T2 happy-role';
-  console.log('\n=== T2 happy-role ===');
-  const rA = mk('rootA'); const lA = mk('roleA'); const rB = mk('rootB'); const lB = mk('roleB');
-  await mkPacket(rA, 'eph-t-rootA-1'); await mkPacket(lA, 'eph-t-roleA-1');
-  await mkPacket(rB, 'eph-t-rootB-1'); await mkPacket(lB, 'eph-t-roleB-1');
-  await sleep(1200);
-  await setName(rA, 'RootA'); await setName(lA, 'RoleA'); await setName(rB, 'RootB'); await setName(lB, 'RoleB');
-  await delegate(rA, lA, 'RoleA'); await delegate(rB, lB, 'RoleB');
-  log('delegations done');
-  const rm = await mutate(lA, '::a2a_messaging::generate_invite', { name: 'RoleB' });
-  const rblob = Buffer.from(rm.Reduce('invite').GetBinary());
-  await mutate(lB, '::a2a_messaging::add_contact', { invite: binv(lB, rblob), name: 'PeerRoleA' });
-  await sleep(5500);
-  const sA = st(lA); const sB = st(lB);
-  log(`roleA=${JSON.stringify(sA)} roleB=${JSON.stringify(sB)}`);
-  ok(sA.c >= 1 && sA.p >= 1, `role inviter registered role responder`);
-  ok(sB.c >= 1 && sB.p >= 1, `role responder registered role inviter (receiver-side)`);
-  ok(sA.cr >= 1, `leg-2: inviter pinned responder's root linkage (contact_roots=${sA.cr})`);
-  ok(sB.cr >= 1, `leg-3: responder pinned inviter's root linkage (contact_roots=${sB.cr})`);
 
   // ---------- T10 import migration (state round-trips; pending_invites reset) ----------
   CUR = 'T10 migration';
@@ -1071,45 +1023,45 @@ async function main() {
       `DW8: 50 serialized normal entries stay low-tens-of-KiB and plateau (${size50}→${size75} bytes)`);
   }
 
-  // ---------- CN contact naming after an AD introduction ----------
-  CUR = 'CN contact naming';
-  console.log('\n=== CN AD introduction adopts only a CID fallback name ===');
+  // ---------- RM removed hierarchy / monitoring / introduction surfaces ----------
+  // The identity hierarchy, monitoring, configuration, cluster and introduction
+  // transactions were deleted (principal-identities C1). Each must be unroutable,
+  // not merely refused, so no client can reach a leftover entry point.
+  CUR = 'RM removed surfaces';
+  console.log('\n=== RM removed surfaces are unroutable ===');
   {
-    const N = mk('N'); const C = mk('C'); const P = mk('P');
-    await mkPacket(N, 'name-node-01');
-    await mkPacket(C, 'name-controller-02');
-    await mkPacket(P, 'name-peer-03');
-    await sleep(1200);
-    await setName(N, 'Node');
-    await setName(C, 'ControllerSelf');
-    await setName(P, 'PeerReal');
-
-    const ni = await mutate(N, '::a2a_messaging::generate_invite', { name: 'ControllerAlias' });
-    await mutate(C, '::a2a_messaging::add_contact',
-      { invite: binv(C, Buffer.from(ni.Reduce('invite').GetBinary())), name: 'NodeAlias' });
-    await sleep(5000);
-    await mutate(N, '::actor::qa_init_connect', {});
-    await mutate(N, '::a2a_messaging::set_proxy_pending', { code: '123456', proxy: C.cid });
-    await mutate(N, '::a2a_messaging::verify_proxy_code', { code: '123456', sender: C.cid });
-
-    const pAd = adBlob(P);
-    await mutate(C, '::actor::qa_send_ingest_descriptor',
-      { target: N.cid, peer_ad: binv(C, pAd), peer_name: '' });
-    await sleep(1800);
-    ok(new RegExp(`\"name\"->\"${P.cid}\"`).test(lc(N)),
-      'CN1: nameless introduction initially uses the peer CID fallback');
-
-    await mutate(C, '::actor::qa_send_ingest_descriptor',
-      { target: N.cid, peer_ad: binv(C, pAd), peer_name: 'PeerReal' });
-    await sleep(1800);
-    ok(/"name"->"PeerReal"/.test(lc(N)),
-      'CN2: later AD introduction replaces the CID fallback with the real peer name');
-
-    await mutate(C, '::actor::qa_send_ingest_descriptor',
-      { target: N.cid, peer_ad: binv(C, adBlob(C)), peer_name: 'ControllerSelf' });
-    await sleep(1800);
-    ok(/"name"->"ControllerAlias"/.test(lc(N)) && !/"name"->"ControllerSelf"/.test(lc(N)),
-      'CN3: an explicit invite name is preserved on re-introduction');
+    const X = mk('X'); await mkPacket(X, 'rm-surface-01'); await sleep(800);
+    // Returns the first error line when the call fails, '' when it succeeds. A
+    // handler-level abort (e.g. "No control plane is bound.") would mean the
+    // entry point still exists, so it is distinguished from "no such transaction".
+    const handlerAbort = /control plane|monitoring|proxy|root|delegat|introduc|Unauthorized|Only /i;
+    const abortedInHandler = (err, name) => handlerAbort.test(err.split(name).join('').split(name.split('::').pop()).join(''));
+    const gone = async (name, args, readonly) => {
+      try {
+        if (readonly) ro(X, name, args); else await mutate(X, name, args);
+        return '';
+      } catch (e) { return String(e?.message ?? e).split('\n')[0]; }
+    };
+    for (const name of ['::a2a_messaging::list_contact_roots', '::a2a_messaging::get_monitoring_status',
+                        '::a2a_messaging::get_app_config']) {
+      const err = await gone(name, undefined, true);
+      ok(err !== '' && !abortedInHandler(err, name), `RM: readonly ${name} no longer exists (${err})`);
+    }
+    for (const [name, args] of [
+      ['::a2a_messaging::set_proxy_pending', { code: '123456', proxy: X.cid }],
+      ['::a2a_messaging::verify_proxy_code', { code: '123456', sender: X.cid }],
+      ['::a2a_messaging::disable_monitoring', {}],
+      ['::a2a_messaging::manage_root', { root_cid: X.cid }],
+      ['::a2a_messaging::introduce', { peer_a: X.cid, peer_b: X.cid }],
+      ['::a2a_messaging::sign_root_cp_binding', { proxy: X.cid }],
+      ['::a2a_messaging::host_clear_child_monitoring', {}],
+    ]) {
+      const err = await gone(name, args, false);
+      ok(err !== '' && !/timed out/.test(err) && !abortedInHandler(err, name),
+        `RM: ${name} no longer exists (${err})`);
+    }
+    ok(!/delegation_cert|root_profile|contact_roots|monitoring_proxy|app_config/.test(ro(X, '::actor::export_state', undefined).Visualize()),
+      'RM: exported core state carries no hierarchy/monitoring/config fields');
   }
 
   console.log('\n================ SCORECARD ================');

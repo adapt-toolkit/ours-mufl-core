@@ -29,12 +29,12 @@ sequenceDiagram
     Note over R: LEG 1 - fresh responder ephemeral keypair.<br/>Box my identity bundle to the invite's eph pubkey.<br/>pending_redemptions[id] + pending_redemption_keys[id]
     R->>I: submit_invite_response ($invite_id, $epk, $v, $data) - bare boxed send
 
-    Note over I: LEG 2 gates, in order, no writes until all pass:<br/>pending lookup (single-use) - box-open -<br/>cid-bind + PoP self-sig - optional delegation chain
+    Note over I: LEG 2 gates, in order, no writes until all pass:<br/>pending lookup (single-use) - box-open -<br/>cid-bind + PoP self-sig
     Note over I: register contact + peer_ads, consume<br/>pending_invites + pending_invite_keys atomically
     I->>R: complete_invite ($invite_id, $epk, $v, $data) - bare boxed send
     I-->>IH: notify $contact_accepted
 
-    Note over R: LEG 3 gates: pending lookup - expected-inviter<br/>cid pin - box-open with kept eph key -<br/>cid-bind + PoP - optional chain
+    Note over R: LEG 3 gates: pending lookup - expected-inviter<br/>cid pin - box-open with kept eph key -<br/>cid-bind + PoP
     Note over R: register contact + peer_ads, clear<br/>pending_redemptions + pending_redemption_keys
     R-->>RH: notify $contact_added
 
@@ -52,9 +52,5 @@ sequenceDiagram
   versa on leg 3), so `send_encrypted_tx` could not resolve a source key. The box to the
   ephemeral key is the confidentiality; envelope signing plus the cid-bind and
   proof-of-possession checks are the authenticity.
-- **Role invites**: when either side is a delegated role, its bundle also carries the delegation
-  cert, root profile, and optional root-CP binding — verified with `verify_identity_bundle`, so
-  each side learns the other's verified root linkage (`contact_roots`).
-
-An invite can also be minted for a hosted child via the cluster `contact` verb — same
-construction path (`mint_eph_invite`), see [Cluster lifecycle](./cluster.md).
+- **Bundle verification**: each side checks the other's bundle with `verify_identity_bundle`
+  (cid-bind plus proof-of-possession) before any registration write.

@@ -52,12 +52,11 @@ aborts surface as `EVAL_ERROR` on stderr — both are expected noise (the advers
 scenarios deliberately trigger aborts; `run.sh` forwards only the meaningful
 `inbound rejected` lines). The verdict is the final `SCORECARD` + exit code.
 
-## Scenarios asserted (10 scenarios, 36 assertions)
+## Scenarios asserted
 
 | # | Scenario | What it proves |
 |---|----------|----------------|
 | T1 | happy-flat | leg-2 consumes the invite + registers the responder; **leg-3 receiver-side**: the responder decrypts the boxed leg-3 with its kept eph priv and registers the inviter; both `list_contacts` show the other; `send_message` round-trips **both** directions over `encrypted_channel`. |
-| T2 | happy-role | both sides are delegated roles; the delegation chain verifies and `contact_roots` is pinned on **both** legs. |
 | T3 | single-use | a 2nd leg-1 for the same `invite_id` aborts (`already-redeemed`); inviter state unchanged. |
 | T4 | invalid-then-valid | a bad box aborts at decrypt and does **not** consume the invite; a subsequent valid redeem then consumes it. |
 | T5 | tamper | a tampered box aborts and mutates **no** state. |
@@ -66,9 +65,10 @@ scenarios deliberately trigger aborts; `run.sh` forwards only the meaningful
 | T8 | leg-3 gates | unexpected-inviter (sender ≠ pinned cid), cid-bind leg-3, and PoP leg-3 each abort and register nothing. |
 | T9 | export-secrecy | `export_core_state` contains **neither** `pending_invite_keys` **nor** `pending_redemption_keys`; `pending_invites` carries only public `{assigned, eph_pub, scheme}` (INV-4). |
 | T10 | import migration | `export_state`→`import_state` preserves contacts/peer_ads and resets `pending_invites` (plan §4.4). |
+| RM | removed surfaces | the deleted hierarchy, monitoring, configuration, cluster and introduction transactions are unroutable (`is not valid for this container`), and the export carries none of their state. |
 
-Hard invariants exercised: **INV-5** (no `contacts`/`peer_ads`/`contact_roots`
-write before lookup → decrypt → cid-bind → PoP → chain) on both legs; **single-use**
+Hard invariants exercised: **INV-5** (no `contacts`/`peer_ads`
+write before lookup → decrypt → cid-bind → PoP) on both legs; **single-use**
 consumes both per-side ephemeral stores; **INV-4** (ephemeral secrets never
 exported).
 

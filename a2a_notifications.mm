@@ -1,7 +1,6 @@
 // Shared ours notifications library — protocol-level Notifications-as-a-Service.
 //
-// ONE library, TWO halves (the a2a_messaging/a2a_monitoring split-by-state
-// pattern):
+// ONE library, TWO halves (split by state):
 //
 //   - CLIENT half (compiled into every consumer): register with a notification
 //     service, request per-contact scoped tokens (issue_tokens), export a
@@ -213,7 +212,7 @@ library a2a_notifications loads libraries
 
     // Mint a per-contact token for one (recipient, sender) pair: scope is
     // always _str of the sender cid the token is issued to. Detached signature
-    // over _value_id (the delegation_cert_t signing idiom). The CALLER stores
+    // over _value_id. The CALLER stores
     // the notify_sender_tokens slot + index entry.
     fn mint_notify_token_scoped (recipient: global_id, scope: str) -> notify_token_t
     {

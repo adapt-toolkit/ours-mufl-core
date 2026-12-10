@@ -92,7 +92,7 @@ application actor loads libraries
         a10 = a2a_versions::try_narrow_acc ($invite_id -> iid, $joiner_ad -> my_ad, $joiner_name -> "Ten", $pv -> 10, $caps -> [], $command_catalog -> catalog).
         ao = a2a_versions::try_narrow_acc ($invite_id -> iid, $joiner_ad -> my_ad, $pv -> 1).
 
-        // wire-v10 message and actor-owned contact surfaces.
+        // wire-v10 message surface.
         m9 = a2a_versions::try_narrow_msg ($text -> "plain", $wire_id -> "w9", $reply_to -> NIL, $pv -> 9).
         m9_missing_wire = a2a_versions::try_narrow_msg ($text -> "legacy", $reply_to -> NIL, $pv -> 9).
         m10 = a2a_versions::try_narrow_msg ($text -> "{}", $wire_id -> "w10", $reply_to -> NIL, $pv -> 10, $message_kind -> "command").
@@ -103,10 +103,6 @@ application actor loads libraries
         m10_bad_wire = a2a_versions::try_narrow_msg ($text -> "{}", $wire_id -> 42, $reply_to -> NIL, $pv -> 10, $message_kind -> "command").
         m10_bad_reply_wire = a2a_versions::try_narrow_msg ($text -> "{}", $wire_id -> "w", $reply_to -> ($wire_id -> 42, $sentence -> NIL), $pv -> 10, $message_kind -> "command_result").
         m10_bad_reply_sentence = a2a_versions::try_narrow_msg ($text -> "{}", $wire_id -> "w", $reply_to -> ($wire_id -> "origin", $sentence -> "two"), $pv -> 10, $message_kind -> "command_result").
-        introbin = _hex_string_to_binary "00112233".
-        li10 = a2a_versions::try_narrow_local_intro ($joiner_name -> "L", $joiner_ad -> my_ad, $intro -> introbin, $text -> NIL, $wire_id -> "li", $pv -> 10, $command_catalog -> catalog).
-        si10 = a2a_versions::try_narrow_sibling_intro ($joiner_name -> "S", $joiner_ad -> my_ad, $cert -> NIL, $text -> NIL, $wire_id -> "si", $pv -> 10, $command_catalog -> catalog).
-        cd10 = a2a_versions::try_narrow_connect_descriptor ($peer_ad -> my_ad, $peer_name -> "C", $pv -> 10, $command_catalog -> catalog).
 
         // registry "e2e" — e2e_signed_message VARIANT ($e2e_envelope -> t_e2e_envelope,
         // $emsignature): single version, LOAD-BEARING (sir-style payload cast). The $pv
@@ -233,8 +229,7 @@ application actor loads libraries
                 $bad_reply_wire -> ($ok -> (m10_bad_reply_wire $ok), $code -> (((m10_bad_reply_wire $err)?) $code)),
                 $bad_reply_sentence -> ($ok -> (m10_bad_reply_sentence $ok), $code -> (((m10_bad_reply_sentence $err)?) $code))
             ),
-            $contact_v10 -> ($local -> (li10 $ok), $sibling -> (si10 $ok), $descriptor -> (cd10 $ok),
-                             $catalog -> (a2a_versions::contact_surface_catalog ($pv -> 10, $command_catalog -> catalog))),
+            $contact_v10 -> ($catalog -> (a2a_versions::contact_surface_catalog ($pv -> 10, $command_catalog -> catalog))),
             $e2e -> (
                 $pre -> ($ok -> (ep $ok), $v -> (a2a_versions::e2e_version_of (e_pre as any)), $ot -> (((ep $payload)?) $e2e_envelope $olm_type)),
                 $nrm -> ($ok -> (en $ok), $ot -> (((en $payload)?) $e2e_envelope $olm_type)),
