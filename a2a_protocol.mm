@@ -25,12 +25,10 @@ library a2a_protocol loads library
     metadef command_catalog_json_t: str.
 
     // ---- core 3.0 ephemeral-key slim invite -----------------------------
-    // THE invite shape (the fat invite_t / invite_role_t were removed in core 3.0
-    // together with the old offline-redeem path). Carries ONLY an ephemeral
-    // encryption pubkey, the inviter's routing/identity cid, a display name, and
-    // the crypto scheme id — NO identity keys, NO self-sigs, NO cert, NO root
-    // profile. The inviter's (and responder's) address documents + delegation
-    // chains move to a two-message ENCRYPTED hop after redemption:
+    // THE invite shape. Carries ONLY an ephemeral encryption pubkey, the inviter
+    // principal's routing cid, the inviting identity's name and actor type, the
+    // crypto scheme id and the advisory mode — NO identity keys, NO self-sigs.
+    // Address documents move to a two-message ENCRYPTED hop after redemption:
     //
     //   (OOB)  inviter ─► responder : invite_eph_t (this shape)
     //   leg 1  responder ─► inviter : submit_invite_response (BARE send; a box to
@@ -39,39 +37,20 @@ library a2a_protocol loads library
     //              $v -> int /*scheme*/, $data -> crypto_message }
     //   leg 3  inviter ─► responder : complete_invite (ALSO a BARE send; a box to the
     //          RESPONDER's eph pub from leg 1 — it cannot ride encrypted_channel because
-    //          the responder has not registered the inviter yet, and the stdlib exposes
-    //          no raw long-term privkey to box against instead). Same envelope shape:
-    //            { $invite_id -> global_id, $epk -> publickey_encrypt /*inviter eph pub*/,
-    //              $v -> int /*scheme*/, $data -> crypto_message }
-    //   Both boxes' `data` decrypt to the SAME identity bundle:
-    //            { $ad -> t_address_document, $cert -> bin+, $root_profile -> bin+,
-    //              $cp_binding -> bin+, $invite_id -> global_id }
+    //          the responder has not registered the inviter yet). Same envelope shape.
+    //   Both boxes' `data` decrypt to the identity bundle of the acting identity:
+    //            { $ad -> t_address_document /*the principal's AD*/,
+    //              $name -> str /*identity name*/, $type -> str /*actor type*/,
+    //              $invite_id -> global_id, $pv, $caps, $command_catalog }
+    //   The redeemer checks that leg 3's $name/$type equal this blob's $l/$t.
     //   After leg 3, both sides hold the other's verified AD and encrypted_channel
     //   resumes for all subsequent send_message traffic.
     //   $d invite_id (correlates leg-1 to the stored eph privkey; single-use)
-    //   $c inviter container_id (routing target + identity pin)
-    //   $n inviter display name (metadata only)   $k eph_pub_inviter   $v scheme id
-    //   $iv invite-format version (NULLABLE). The version of the invite/handshake
-    //     contract the inviter speaks. A redeemer that reads it as NIL treats the
-    //     inviter as a pre-versioning node (one that predates this field) and
-    //     down-levels its own address document to v1 (omits $e2e_bundle, sets
-    //     $version->1) so that older peer accepts it; a present value means the
-    //     inviter understands this contract. The field is wire-safe in BOTH
-    //     directions: an older decoder ignores the extra member and a newer decoder
-    //     reads a missing one as NIL, because mufl metadefs are name-keyed and this
-    //     field is nullable. Bump it ONLY for a change that breaks cross-version
-    //     invite/handshake compatibility — one that forces the sender to know the
-    //     peer's version to interoperate. The confirmed cases are:
-    //       - invite_eph_t changing shape such that an older decoder cannot consume it;
-    //       - the address-document format moving to an incompatible version (the
-    //         v1->v2 $e2e_bundle bump) so a v1 peer would reject a v2 AD.
-    //   $m invite MODE (NULLABLE, core 0.13). One of invite_mode_* below. NIL means
-    //     the inviter predates explicit modes ⇒ the redeemer treats it as ONE-TIME,
-    //     which is what every pre-0.13 invite actually was. Class-A addition: an
-    //     older decoder ignores the extra member and a newer decoder reads a missing
-    //     one as NIL (name-keyed metadefs + nullable), exactly as $iv documents — so
-    //     this does NOT bump $iv, because neither direction needs to know the peer's
-    //     version to interoperate.
+    //   $c inviter principal container_id (routing target + identity pin)
+    //   $l inviting identity name   $t inviting identity actor type (free-form,
+    //      descriptive only — nothing authorizes off it)
+    //   $k eph_pub_inviter   $v scheme id
+    //   $m invite MODE (NULLABLE). One of invite_mode_* below; NIL reads as ONE-TIME.
     //     ADVISORY ON THE WIRE, BY DESIGN: the mode that actually governs whether a
     //     redemption consumes the invite is the one in the INVITER's own
     //     pending_invites record (a2a_messaging::pending_invite_t $mode). This field
@@ -87,10 +66,10 @@ library a2a_protocol loads library
     metadef invite_eph_t: (
         $d -> global_id,
         $c -> global_id,
-        $n -> str,
+        $l -> str,
+        $t -> str,
         $k -> publickey_encrypt,
         $v -> int,
-        $iv -> int+,
         $m -> invite_mode_t+
     ).
 

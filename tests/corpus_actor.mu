@@ -48,10 +48,13 @@ application actor loads libraries
         sir_v3  = ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> iid, $name -> "Bob").
         sir_v5  = ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> iid, $name -> "Carol", $pv -> 5, $caps -> ["core.notifications"]).
         catalog = "{\"commands\":[{\"name\":\"ping\",\"input_schema\":{}}]}".
-        sir_v10 = ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> iid, $name -> "Ten", $pv -> 10, $caps -> [], $command_catalog -> catalog).
+        // Current principal shape: identity name + a CUSTOM actor type, kept verbatim.
+        sir_v10 = ($ad -> my_ad, $invite_id -> iid, $name -> "Ten", $type -> "printer", $pv -> 10, $caps -> [], $command_catalog -> catalog).
+        // Current dialect without the required actor type: shape error-as-data.
+        sir_v10_notype = ($ad -> my_ad, $invite_id -> iid, $name -> "Ten", $pv -> 10, $caps -> [], $command_catalog -> catalog).
         sir_old = ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> iid, $pv -> 1).
         sir_bad = ($nope -> 1).
-        sir_fut = ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> iid, $name -> "Dee", $pv -> 11, $caps -> ["core.notifications"], $command_catalog -> catalog, $future_field -> "F").
+        sir_fut = ($ad -> my_ad, $invite_id -> iid, $name -> "Dee", $type -> "agent", $pv -> 11, $caps -> ["core.notifications"], $command_catalog -> catalog, $future_field -> "F").
         // M1 wrong-domain fixtures: present-but-mistyped NON-nullable fields
         // must classify as shape errors (error-as-data), never abort the cast.
         sir_wid = ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> 42).
@@ -66,6 +69,7 @@ application actor loads libraries
         r3 = a2a_versions::try_narrow_sir (sir_v3 as any).
         r5 = a2a_versions::try_narrow_sir (sir_v5 as any).
         r10 = a2a_versions::try_narrow_sir (sir_v10 as any).
+        r10nt = a2a_versions::try_narrow_sir (sir_v10_notype as any).
         ro = a2a_versions::try_narrow_sir (sir_old as any).
         rb = a2a_versions::try_narrow_sir (sir_bad as any).
         rf = a2a_versions::try_narrow_sir (sir_fut as any).
@@ -77,7 +81,8 @@ application actor loads libraries
         // registry "cin" — leg-3 boxed bundle: v2 / v5.
         c2 = a2a_versions::try_narrow_cin ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> iid).
         c5 = a2a_versions::try_narrow_cin ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> iid, $pv -> 5, $caps -> []).
-        c10 = a2a_versions::try_narrow_cin ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> iid, $pv -> 10, $caps -> [], $command_catalog -> catalog).
+        c10 = a2a_versions::try_narrow_cin ($ad -> my_ad, $invite_id -> iid, $name -> "Inviter", $type -> "application", $pv -> 10, $caps -> [], $command_catalog -> catalog).
+        c10nn = a2a_versions::try_narrow_cin ($ad -> my_ad, $invite_id -> iid, $type -> "application", $pv -> 10, $caps -> [], $command_catalog -> catalog).
         co = a2a_versions::try_narrow_cin ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> iid, $pv -> 1).
 
         // registry "rst" — restore boxed bundle: v2 / v5.
@@ -190,7 +195,9 @@ application actor loads libraries
                 $v2  -> ($ok -> (r2 $ok), $v -> (a2a_versions::sir_version_of (sir_v2 as any)), $name -> (a2a_versions::sir_joiner_name ((r2 $payload)?))),
                 $v3  -> ($ok -> (r3 $ok), $v -> (a2a_versions::sir_version_of (sir_v3 as any)), $name -> (a2a_versions::sir_joiner_name ((r3 $payload)?))),
                 $v5  -> ($ok -> (r5 $ok), $v -> (a2a_versions::sir_version_of (sir_v5 as any)), $name -> (a2a_versions::sir_joiner_name ((r5 $payload)?))),
-                $v10 -> ($ok -> (r10 $ok), $catalog -> (a2a_versions::sir_catalog ((r10 $payload)?))),
+                $v10 -> ($ok -> (r10 $ok), $catalog -> (a2a_versions::sir_catalog ((r10 $payload)?)),
+                         $name -> (a2a_versions::sir_joiner_name ((r10 $payload)?)), $type -> (a2a_versions::sir_joiner_type ((r10 $payload)?))),
+                $v10nt -> ($ok -> (r10nt $ok), $code -> (((r10nt $err)?) $code)),
                 $old -> ($ok -> (ro $ok), $code -> (((ro $err)?) $code), $msg -> (((ro $err)?) $message), $peer_v -> (((ro $err)?) $peer_version), $min -> (((ro $err)?) $min_supported)),
                 $bad -> ($ok -> (rb $ok), $code -> (((rb $err)?) $code), $msg -> (((rb $err)?) $message)),
                 $fut -> ($ok -> (rf $ok), $name -> (a2a_versions::sir_joiner_name ((rf $payload)?)), $stripped_future -> ((((rf $payload)?) as any) $future_field == NIL)),
@@ -202,7 +209,9 @@ application actor loads libraries
             $cin -> (
                 $v2  -> ($ok -> (c2 $ok)),
                 $v5  -> ($ok -> (c5 $ok)),
-                $v10 -> ($ok -> (c10 $ok), $catalog -> (a2a_versions::cin_catalog ((c10 $payload)?))),
+                $v10 -> ($ok -> (c10 $ok), $catalog -> (a2a_versions::cin_catalog ((c10 $payload)?)),
+                         $name -> (a2a_versions::cin_identity_name ((c10 $payload)?)), $type -> (a2a_versions::cin_identity_type ((c10 $payload)?))),
+                $v10nn -> ($ok -> (c10nn $ok), $code -> (((c10nn $err)?) $code)),
                 $old -> ($ok -> (co $ok), $code -> (((co $err)?) $code))
             ),
             $rst -> (

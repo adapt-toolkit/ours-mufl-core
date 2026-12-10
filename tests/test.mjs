@@ -38,11 +38,11 @@ async function main() {
   // ---------- T1 happy-flat ----------
   CUR = 'T1 happy-flat';
   console.log('\n=== T1 happy-flat ===');
-  let m = await mutate(I, '::a2a_messaging::generate_invite', { name: 'TheResponder' });
+  let m = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: 'TheResponder' });
   const blob1 = Buffer.from(m.Reduce('invite').GetBinary());
   ok(m.Reduce('mode').Visualize() === 'one_time', `absent mode defaults to the $one_time enum`);
   ok(st(I).pi === 1, `inviter has 1 pending_invite after mint`);
-  await mutate(R, '::a2a_messaging::add_contact', { invite: binv(R, blob1), name: 'MyInviter' });
+  await mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, blob1), name: 'MyInviter' });
   await sleep(5000);
   const i1 = st(I); const r1 = st(R);
   log(`I=${JSON.stringify(i1)} R=${JSON.stringify(r1)}`);
@@ -103,8 +103,8 @@ async function main() {
     const catB = '{"commands":[{"name":"b.ping","input_schema":{}}]}';
     await mutate(CA, '::actor::qa_set_command_catalog', { catalog: catA });
     await mutate(CB, '::actor::qa_set_command_catalog', { catalog: catB });
-    const ci = await mutate(CA, '::a2a_messaging::generate_invite', { name: 'CatalogB' });
-    await mutate(CB, '::a2a_messaging::add_contact', { invite: binv(CB, Buffer.from(ci.Reduce('invite').GetBinary())), name: 'CatalogA' });
+    const ci = await mutate(CA, '::a2a_messaging::generate_invite', { identity: 'self', name: 'CatalogB' });
+    await mutate(CB, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(CB, Buffer.from(ci.Reduce('invite').GetBinary())), name: 'CatalogA' });
     await sleep(5000);
     const seenA = ro(CA, '::actor::qa_get_command_catalogs', { cid: CB.cid }).Visualize();
     const seenB = ro(CB, '::actor::qa_get_command_catalogs', { cid: CA.cid }).Visualize();
@@ -135,8 +135,8 @@ async function main() {
     await setName(CU, 'CatalogUpdateA'); await setName(CV, 'CatalogUpdateB');
     await mutate(CU, '::actor::qa_init_caps', { advertise: [] });
     await mutate(CV, '::actor::qa_init_caps', { advertise: [] });
-    const cui = await mutate(CU, '::a2a_messaging::generate_invite', { name: 'CatalogUpdateB' });
-    await mutate(CV, '::a2a_messaging::add_contact', {
+    const cui = await mutate(CU, '::a2a_messaging::generate_invite', { identity: 'self', name: 'CatalogUpdateB' });
+    await mutate(CV, '::a2a_messaging::add_contact', { identity: 'self',
       invite: binv(CV, Buffer.from(cui.Reduce('invite').GetBinary())), name: 'CatalogUpdateA'
     });
     await sleep(5000);
@@ -218,8 +218,8 @@ async function main() {
     await setName(OLD, 'CatalogOldPeer'); await setName(NEW, 'CatalogOldSender');
     await mutate(OLD, '::actor::qa_init_caps', { advertise: [] });
     await mutate(NEW, '::actor::qa_init_caps', { advertise: [] });
-    const oldInvite = await mutate(NEW, '::a2a_messaging::generate_invite', { name: 'CatalogOldPeer' });
-    await mutate(OLD, '::a2a_messaging::add_contact', {
+    const oldInvite = await mutate(NEW, '::a2a_messaging::generate_invite', { identity: 'self', name: 'CatalogOldPeer' });
+    await mutate(OLD, '::a2a_messaging::add_contact', { identity: 'self',
       invite: binv(OLD, Buffer.from(oldInvite.Reduce('invite').GetBinary())), name: 'CatalogOldSender'
     });
     await sleep(5000);
@@ -290,7 +290,7 @@ async function main() {
     await setName(PI, 'PublicInviter'); await setName(PA, 'PublicA');
     await setName(PB, 'PublicB'); await setName(PC, 'PublicC');
 
-    const pub = await mutate(PI, '::a2a_messaging::generate_invite', { mode: 'public' });
+    const pub = await mutate(PI, '::a2a_messaging::generate_invite', { identity: 'self', mode: 'public' });
     const pubBlob = Buffer.from(pub.Reduce('invite').GetBinary());
     const pubId = pub.Reduce('invite_id').Visualize();
     ok(pub.Reduce('mode').Visualize() === 'public' && isT(pub.Reduce('reusable').Visualize()),
@@ -301,8 +301,8 @@ async function main() {
     ok(new RegExp(pubId).test(listed) && /public/.test(listed),
       `pending state + list_invites preserve the $public enum`);
 
-    await mutate(PA, '::a2a_messaging::add_contact', { invite: binv(PA, pubBlob) });
-    await mutate(PB, '::a2a_messaging::add_contact', { invite: binv(PB, pubBlob) });
+    await mutate(PA, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(PA, pubBlob) });
+    await mutate(PB, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(PB, pubBlob) });
     await sleep(5000);
     ok(new RegExp(PA.cid).test(lc(PI)) && new RegExp(PB.cid).test(lc(PI)),
       `two distinct peers redeem the same $public invite`);
@@ -310,7 +310,7 @@ async function main() {
 
     const beforeInvalid = st(PI).pi;
     let invalidRejected = false;
-    try { await mutate(PI, '::a2a_messaging::generate_invite', { mode: 'future_mode' }); }
+    try { await mutate(PI, '::a2a_messaging::generate_invite', { identity: 'self', mode: 'future_mode' }); }
     catch (e) { invalidRejected = /value set|match|mode|argument|cast/i.test(String(e)); }
     ok(invalidRejected && st(PI).pi === beforeInvalid,
       `unknown present mode is rejected by the closed enum with no invite minted`);
@@ -320,7 +320,7 @@ async function main() {
       `revoke_invite reports the stored $public enum`);
     ok(st(PI).pi === 0, `revocation removes the reusable invite`);
     const rejBefore = PI.rejects.length;
-    await mutate(PC, '::a2a_messaging::add_contact', { invite: binv(PC, pubBlob) });
+    await mutate(PC, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(PC, pubBlob) });
     await sleep(3000);
     ok(PI.rejects.slice(rejBefore).some((x) => /already-redeemed|Unknown or already/.test(x)) &&
        !new RegExp(PI.cid).test(lc(PC)), `revoked $public invite cannot admit another peer`);
@@ -334,7 +334,7 @@ async function main() {
     await mkPacket(DP, 'durable-public-seed');
     await mkPacket(DR, 'durable-redeemer-seed');
     await setName(DP, 'DurableInviter'); await setName(DR, 'DurableRedeemer');
-    const minted = await mutate(DP, '::a2a_messaging::generate_invite', { mode: 'public' });
+    const minted = await mutate(DP, '::a2a_messaging::generate_invite', { identity: 'self', mode: 'public' });
     const durableBlob = Buffer.from(minted.Reduce('invite').GetBinary());
     const durableId = minted.Reduce('invite_id').Visualize();
     let mismatchRejected = false;
@@ -356,7 +356,7 @@ async function main() {
     await mutate(DP2, '::actor::import_state', DP2.pw.packet.ParseValue(new Uint8Array(saved)));
     ok(st(DP2).pi === 1, `repeated byte-identical import is idempotent`);
 
-    await mutate(DR, '::a2a_messaging::add_contact', { invite: binv(DR, durableBlob) });
+    await mutate(DR, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(DR, durableBlob) });
     await sleep(5000);
     ok(new RegExp(DR.cid).test(lc(DP2)), `the exact pre-export blob redeems after Serialize → ParseValue → import`);
 
@@ -368,7 +368,7 @@ async function main() {
     await mutate(DP3, '::actor::import_state', DP3.pw.packet.ParseValue(new Uint8Array(revokedSaved)));
     ok(st(DP3).pi === 0, `post-revoke snapshot cannot resurrect public authority`);
 
-    const oldStyle = await mutate(DP3, '::a2a_messaging::generate_invite', { mode: 'public' });
+    const oldStyle = await mutate(DP3, '::a2a_messaging::generate_invite', { identity: 'self', mode: 'public' });
     ok(oldStyle.Reduce('invite_id').Visualize() !== '', `old-export fallback probe minted public authority`);
     await mutate(DP3, '::actor::qa_import_without_public_fields', {});
     ok(st(DP3).pi === 0, `format-1 export without additive public fields recovers no invites`);
@@ -378,7 +378,7 @@ async function main() {
   CUR = 'T3 single-use';
   console.log('\n=== T3 single-use ===');
   const before = st(I); const rej0 = I.rejects.length;
-  await mutate(R, '::a2a_messaging::add_contact', { invite: binv(R, blob1), name: 'again' });
+  await mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, blob1), name: 'again' });
   await sleep(3000);
   const after = st(I);
   ok(I.rejects.slice(rej0).some((x) => /already-redeemed|Unknown or already/.test(x)), `2nd leg-1 for the same invite_id aborts "already-redeemed" at inviter`);
@@ -387,7 +387,7 @@ async function main() {
   // ---------- T4 invalid-then-valid (bad box must NOT consume) ----------
   CUR = 'T4 invalid-then-valid';
   console.log('\n=== T4 invalid-then-valid ===');
-  m = await mutate(I, '::a2a_messaging::generate_invite', { name: 'P4' });
+  m = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: 'P4' });
   const blob4 = Buffer.from(m.Reduce('invite').GetBinary());
   const piAfterMint = st(I).pi; const rejb = I.rejects.length;
   await mutate(R, '::actor::qa_leg1_badbox', { invite: binv(R, blob4) });
@@ -395,14 +395,14 @@ async function main() {
   ok(I.rejects.slice(rejb).some((x) => /Decryption failed|crypto box|read/i.test(x)), `bad box: inviter leg-2 aborts at decrypt`);
   ok(st(I).pi === piAfterMint, `bad box did NOT consume the invite (pi=${st(I).pi}, was ${piAfterMint})`);
   // now redeem the SAME invite validly
-  await mutate(R, '::a2a_messaging::add_contact', { invite: binv(R, blob4), name: 'P4ok' });
+  await mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, blob4), name: 'P4ok' });
   await sleep(5000);
   ok(st(I).pi === piAfterMint - 1, `valid redeem after the bad box consumed the invite (pi=${st(I).pi})`);
 
   // ---------- T5 tamper (state-unchanged form) ----------
   CUR = 'T5 tamper';
   console.log('\n=== T5 tamper ===');
-  m = await mutate(I, '::a2a_messaging::generate_invite', { name: 'P5' });
+  m = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: 'P5' });
   const blob5 = Buffer.from(m.Reduce('invite').GetBinary());
   const s5 = st(I); const rej5 = I.rejects.length;
   await mutate(R, '::actor::qa_leg1_badbox', { invite: binv(R, blob5) });
@@ -414,7 +414,7 @@ async function main() {
   // ---------- T6 cid-bind leg-2 (foreign AD) ----------
   CUR = 'T6 cid-bind-leg2';
   console.log('\n=== T6 cid-bind leg-2 ===');
-  m = await mutate(I, '::a2a_messaging::generate_invite', { name: 'P6' });
+  m = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: 'P6' });
   const blob6 = Buffer.from(m.Reduce('invite').GetBinary());
   const s6 = st(I); const rej6 = I.rejects.length;
   await mutate(R, '::actor::qa_leg1_foreign_ad', { invite: binv(R, blob6), foreign_ad: binv(R, adBlob(F)) });
@@ -425,7 +425,7 @@ async function main() {
   // ---------- T7 PoP leg-2 (forged AD) ----------
   CUR = 'T7 PoP-leg2';
   console.log('\n=== T7 PoP leg-2 ===');
-  m = await mutate(I, '::a2a_messaging::generate_invite', { name: 'P7' });
+  m = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: 'P7' });
   const blob7 = Buffer.from(m.Reduce('invite').GetBinary());
   const s7 = st(I); const rej7 = I.rejects.length;
   await mutate(R, '::actor::qa_leg1_forged_ad', { invite: binv(R, blob7) });
@@ -441,7 +441,7 @@ async function main() {
     const fk = await mutate(I, '::actor::qa_mint_fake_invite', { inviter_cid: I.cid });
     const fblob = Buffer.from(fk.Reduce('blob').GetBinary());
     const fid = fk.Reduce('invite_id').Visualize();
-    const ac = await mutate(R, '::a2a_messaging::add_contact', { invite: binv(R, fblob), name: 'leg3' });
+    const ac = await mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, fblob), name: 'leg3' });
     await sleep(2500); // I's leg-2 aborts (unknown invite) → no real leg-3 → R's pend stays live
     const rpk = ac.Reduce('resp_eph_pub');
     return { fid, rpk };
@@ -477,8 +477,8 @@ async function main() {
   // ---------- T9 export-secrecy ----------
   CUR = 'T9 export-secrecy';
   console.log('\n=== T9 export-secrecy ===');
-  const oneTime9 = await mutate(I, '::a2a_messaging::generate_invite', { name: 'P9' });
-  const public9 = await mutate(I, '::a2a_messaging::generate_invite', { mode: 'public' });
+  const oneTime9 = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: 'P9' });
+  const public9 = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', mode: 'public' });
   const exp = ro(I, '::actor::qa_export_core', undefined).Reduce('core');
   const expStr = exp.Serialize ? Buffer.from(exp.Serialize()).toString('latin1') : '';
   const expVis = exp.Visualize();
@@ -497,7 +497,7 @@ async function main() {
   // ---------- T10 import migration (state round-trips; pending_invites reset) ----------
   CUR = 'T10 migration';
   console.log('\n=== T10 import migration ===');
-  await mutate(I, '::a2a_messaging::generate_invite', { name: 'P10' }); // leave an outstanding invite
+  await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: 'P10' }); // leave an outstanding invite
   const exported = ro(I, '::actor::export_state', undefined);
   fs.writeFileSync(resolve(UNIT_DIR, 'mig.bin'), Buffer.from(exported.Serialize()));
   const I2 = mk('I2'); await mkPacket(I2, 'eph-t-I2-mig'); await sleep(1000);
@@ -684,7 +684,7 @@ async function main() {
   // ---------- V1 legacy v2 leg-1 (the 0.2.0 incident shape: no $name) ----------
   CUR = 'V1 legacy-v2-leg1';
   console.log('\n=== V1 legacy v2 leg-1 (no $name — THE incident shape) ===');
-  m = await mutate(VI, '::a2a_messaging::generate_invite', {});   // NO assigned name — the incident precondition
+  m = await mutate(VI, '::a2a_messaging::generate_invite', { identity: 'self', identity: 'self' });   // NO assigned name — the incident precondition
   const blobV1 = Buffer.from(m.Reduce('invite').GetBinary());
   {
     const before = st(VI); const rejB = VI.rejects.length; const legRejB = VL.rejects.length;
@@ -703,7 +703,7 @@ async function main() {
   // ---------- V2 legacy v3 leg-1 ($name honored) ----------
   CUR = 'V2 legacy-v3-leg1';
   console.log('\n=== V2 legacy v3 leg-1 ($name, no $pv) ===');
-  m = await mutate(VI, '::a2a_messaging::generate_invite', {});
+  m = await mutate(VI, '::a2a_messaging::generate_invite', { identity: 'self', identity: 'self' });
   const blobV2 = Buffer.from(m.Reduce('invite').GetBinary());
   {
     const rejB = VI.rejects.length;
@@ -717,7 +717,7 @@ async function main() {
   // ---------- V3 v5 leg-1 ($pv stamped + $caps piggyback) ----------
   CUR = 'V3 v5-leg1';
   console.log('\n=== V3 v5 leg-1 ($pv + $caps) ===');
-  m = await mutate(VI, '::a2a_messaging::generate_invite', {});
+  m = await mutate(VI, '::a2a_messaging::generate_invite', { identity: 'self', identity: 'self' });
   const blobV3 = Buffer.from(m.Reduce('invite').GetBinary());
   {
     const rejB = VI.rejects.length;
@@ -732,7 +732,7 @@ async function main() {
   // ---------- V4 Additions A+B: below-floor leg-1 → error-as-data to inviter ----------
   CUR = 'V4 too-old-leg1 (Additions A/B)';
   console.log('\n=== V4 below-floor leg-1 ($pv=1) → inviter error-as-data, invite NOT consumed ===');
-  m = await mutate(VI, '::a2a_messaging::generate_invite', {});
+  m = await mutate(VI, '::a2a_messaging::generate_invite', { identity: 'self', identity: 'self' });
   const blobV4 = Buffer.from(m.Reduce('invite').GetBinary());
   {
     const before = st(VI); const rejB = VI.rejects.length; const errB = VI.errEvents.length;
@@ -1021,6 +1021,96 @@ async function main() {
     const size75 = +plateau.Reduce('serialized_bytes').Visualize();
     ok(size50 > 0 && size50 < 32768 && +plateau.Reduce('count').Visualize() === 50 && size75 <= size50 + 256,
       `DW8: 50 serialized normal entries stay low-tens-of-KiB and plateau (${size50}→${size75} bytes)`);
+  }
+
+  // ---------- NI named identities, actor types and exposure (C2) ----------
+  CUR = 'NI named identities';
+  console.log('\n=== NI named identities, actor types and exposure ===');
+  {
+    const A = mk('A'); const B = mk('B');
+    await mkPacket(A, 'ni-principal-a', { expose: false });
+    await mkPacket(B, 'ni-principal-b', { expose: false });
+    await sleep(800);
+    const fails = async (fn) => { try { await fn(); return ''; } catch (e) { return String(e?.message ?? e).split('\n')[0]; } };
+
+    // generate-requires-exposed
+    let err = await fails(() => mutate(A, '::a2a_messaging::generate_invite', { identity: 'planner' }));
+    ok(/NAME_NOT_EXPOSED/.test(err), `NI: generate_invite for an unexposed name aborts NAME_NOT_EXPOSED (${err})`);
+    const ex = await mutate(A, '::a2a_messaging::expose_identity', { name: 'planner', type: 'agent' });
+    ok(isT(ex.Reduce('created').Visualize()), 'NI: expose_identity creates the exposure');
+    const ex2 = await mutate(A, '::a2a_messaging::expose_identity', { name: 'planner', type: 'agent' });
+    ok(!isT(ex2.Reduce('created').Visualize()), 'NI: expose_identity is idempotent for the same (name, type)');
+    err = await fails(() => mutate(A, '::a2a_messaging::expose_identity', { name: 'planner', type: 'human' }));
+    ok(/IDENTITY_TYPE_MISMATCH/.test(err), `NI: re-exposing with another actor type aborts (${err})`);
+    err = await fails(() => mutate(A, '::a2a_messaging::expose_identity', { name: 'x', type: '' }));
+    ok(/INVALID_ACTOR_TYPE/.test(err), `NI: an empty actor type aborts INVALID_ACTOR_TYPE (${err})`);
+
+    // invite-carries-name-type
+    const gi = await mutate(A, '::a2a_messaging::generate_invite', { identity: 'planner', name: 'Messenger' });
+    ok(gi.Reduce('identity').Visualize() === 'planner', 'NI: generate_invite succeeds once the name is exposed');
+    const blobA = Buffer.from(gi.Reduce('invite').GetBinary());
+    const raw = ro(A, '::actor::qa_invite_fields', { invite: binv(A, blobA) }).Reduce('raw');
+    const field = (k) => { try { return raw.Reduce(k).Visualize(); } catch { return undefined; } };
+    ok(field('l') === 'planner' && field('t') === 'agent', `NI: invite blob carries $l=planner and $t=agent (${field('l')}/${field('t')})`);
+    const rawVis = raw.Visualize();
+    // The positive "l" match proves the key rendering, so the absence checks are meaningful.
+    ok(/"l"->"planner"/.test(rawVis) && !/"n"->/.test(rawVis) && !/"iv"->/.test(rawVis),
+      `NI: invite blob carries no $n and no $iv (${rawVis.replace(/\s+/g, ' ').slice(0, 200)})`);
+    ok(/"local"->"planner"/.test(ro(A, '::a2a_messaging::list_invites', undefined).Visualize()), 'NI: the pending invite is tagged with its owning identity');
+
+    // redeem with an unexposed identity aborts; a CUSTOM actor type survives unchanged
+    err = await fails(() => mutate(B, '::a2a_messaging::add_contact', { identity: 'messenger', invite: binv(B, blobA) }));
+    ok(/NAME_NOT_EXPOSED/.test(err), `NI: add_contact as an unexposed name aborts NAME_NOT_EXPOSED (${err})`);
+    await mutate(B, '::a2a_messaging::expose_identity', { name: 'messenger', type: 'printer' });
+    const ac = await mutate(B, '::a2a_messaging::add_contact', { identity: 'messenger', invite: binv(B, blobA) });
+    ok(ac.Reduce('identity').Visualize() === 'messenger' && ac.Reduce('inviter_name').Visualize() === 'planner'
+      && ac.Reduce('inviter_type').Visualize() === 'agent', 'NI: add_contact reports both identities and the inviter type from the blob');
+    await sleep(5000);
+    const accA = A.contactEvents.find((e) => e.event === 'contact_accepted');
+    const addB = B.contactEvents.find((e) => e.event === 'contact_added');
+    ok(accA && accA.identity === 'planner' && accA.remoteName === 'messenger' && accA.remoteType === 'printer',
+      `NI: inviter learns the redeemer's name and custom type verbatim (${JSON.stringify(accA)})`);
+    ok(addB && addB.identity === 'messenger' && addB.remoteName === 'planner' && addB.remoteType === 'agent',
+      `NI: redeemer learns the inviter's name and type from leg 3 (${JSON.stringify(addB)})`);
+
+    // same principal: an identity cannot redeem an invite of its own principal
+    await mutate(A, '::a2a_messaging::expose_identity', { name: 'reviewer', type: 'agent' });
+    const own = await mutate(A, '::a2a_messaging::generate_invite', { identity: 'planner' });
+    err = await fails(() => mutate(A, '::a2a_messaging::add_contact', { identity: 'reviewer', invite: binv(A, Buffer.from(own.Reduce('invite').GetBinary())) }));
+    ok(/SAME_PRINCIPAL/.test(err), `NI: redeeming an invite of the same principal aborts SAME_PRINCIPAL (${err})`);
+
+    // remove_identity drops the exposure and the invites it minted
+    const rm = await mutate(A, '::a2a_messaging::remove_identity', { name: 'planner' });
+    ok(isT(rm.Reduce('removed').Visualize()) && +rm.Reduce('invites_revoked').Visualize() >= 1,
+      'NI: remove_identity drops the exposure and revokes the invites it minted');
+    ok(!/"planner"/.test(ro(A, '::a2a_messaging::list_exposed_identities', undefined).Visualize())
+      && !/"local"->"planner"/.test(ro(A, '::a2a_messaging::list_invites', undefined).Visualize()),
+      'NI: neither the exposure nor its invites remain');
+    err = await fails(() => mutate(A, '::a2a_messaging::generate_invite', { identity: 'planner' }));
+    ok(/NAME_NOT_EXPOSED/.test(err), 'NI: a removed identity can no longer mint invites');
+    const rm2 = await mutate(A, '::a2a_messaging::remove_identity', { name: 'planner' });
+    ok(!isT(rm2.Reduce('removed').Visualize()), 'NI: remove_identity is idempotent');
+    ok(/"reviewer"->"agent"/.test(ro(A, '::actor::export_state', undefined).Visualize()), 'NI: exposure is part of the exported principal state');
+  }
+
+  // ---------- NI-3 leg-3 must repeat the identity the blob named ----------
+  {
+    const fk = await mutate(I, '::actor::qa_mint_fake_invite', { inviter_cid: I.cid });
+    const fblob = Buffer.from(fk.Reduce('blob').GetBinary());
+    const fid = fk.Reduce('invite_id').Visualize();
+    const ac3 = await mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, fblob), name: 'leg3name' });
+    await sleep(2500);
+    const rejx = R.rejects.length; const sR = st(R);
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, resp_eph_pub: ac3.Reduce('resp_eph_pub'), mode: 'mismatch', foreign_ad: binv(I, adBlob(F)) });
+    await sleep(3000);
+    ok(R.rejects.slice(rejx).some((x) => /Completion identity does not match the invite/.test(x)), 'NI: leg 3 naming another identity than the blob aborts');
+    ok(st(R).c === sR.c && st(R).pr === sR.pr, 'NI: the mismatching leg 3 registered and consumed nothing');
+    const added0 = R.contactEvents.length;
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, resp_eph_pub: ac3.Reduce('resp_eph_pub'), mode: 'match', foreign_ad: binv(I, adBlob(F)) });
+    await sleep(3000);
+    const ev3 = R.contactEvents.slice(added0).find((e) => e.event === 'contact_added');
+    ok(ev3 && ev3.remoteName === 'Fake' && ev3.remoteType === 'agent' && ev3.identity === 'self',
+      `NI: the matching leg 3 completes (${JSON.stringify(ev3)})`);
   }
 
   // ---------- RM removed hierarchy / monitoring / introduction surfaces ----------

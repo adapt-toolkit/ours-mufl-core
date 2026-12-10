@@ -42,9 +42,9 @@ async function main() {
   ok(/registrations/.test(nst(nsvc)), `notify state probe answers with empty stores`);
   // alice must be a contact of the service (normal invite machinery).
   {
-    const im = await mutate(nsvc, '::a2a_messaging::generate_invite', { name: 'Alice' });
+    const im = await mutate(nsvc, '::a2a_messaging::generate_invite', { identity: 'self', name: 'Alice' });
     const iblob = Buffer.from(im.Reduce('invite').GetBinary());
-    await mutate(alice, '::a2a_messaging::add_contact', { invite: binv(alice, iblob), name: 'svc' });
+    await mutate(alice, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(alice, iblob), name: 'svc' });
     await sleep(5000);
   }
   await mutate(nsvc, '::a2a_notifications::set_vapid_public_key', { key: 'VAPID_PUB_TEST' });
@@ -94,9 +94,9 @@ async function main() {
   // Alice and Bob become ordinary messaging contacts. Alice's scoped handout
   // above is already bound to (recipient=Alice, scope=Bob).
   {
-    const im = await mutate(alice, '::a2a_messaging::generate_invite', { name: 'Bob' });
+    const im = await mutate(alice, '::a2a_messaging::generate_invite', { identity: 'self', name: 'Bob' });
     const iblob = Buffer.from(im.Reduce('invite').GetBinary());
-    await mutate(nbob, '::a2a_messaging::add_contact', { invite: binv(nbob, iblob), name: 'alice' });
+    await mutate(nbob, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(nbob, iblob), name: 'alice' });
     await sleep(5000);
   }
   await mutate(alice, '::a2a_notification_integration::send_notify_address',
@@ -159,9 +159,9 @@ async function main() {
   // E9: eve IS a contact of alice but neither pending nor her registered service.
   const neve = mk('neve'); await mkPacket(neve, 'seed-neve'); await sleep(1000);
   {
-    const im = await mutate(alice, '::a2a_messaging::generate_invite', { name: 'Eve' });
+    const im = await mutate(alice, '::a2a_messaging::generate_invite', { identity: 'self', name: 'Eve' });
     const iblob = Buffer.from(im.Reduce('invite').GetBinary());
-    await mutate(neve, '::a2a_messaging::add_contact', { invite: binv(neve, iblob), name: 'alice-target' });
+    await mutate(neve, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(neve, iblob), name: 'alice-target' });
     await sleep(5000);
   }
   const neveRejectsBeforeBinding = neve.rejects.length;

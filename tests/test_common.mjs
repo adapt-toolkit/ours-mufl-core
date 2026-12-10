@@ -19,7 +19,7 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Pure per-node state record.
 export function mk(name) {
-  return { name, pw: null, cid: '', pending: [], rejects: [], events: [], errEvents: [] };
+  return { name, pw: null, cid: '', pending: [], rejects: [], events: [], errEvents: [], contactEvents: [] };
 }
 
 // Build a harness bound to one broker + unit dir. Returns the driver helpers,
@@ -38,6 +38,14 @@ export async function createHarness({ brokerUrl, unitDir, logTag = 't' }) {
         id.events.push(ev);
         // Capture the full error-as-data payload for $protocol_error events
         // (Additions A/B assertions read code/message/context off it).
+        // Contact registration events name both sides (local identity, remote
+        // identity name and actor type) — captured for the named-identity cells.
+        if (ev === 'contact_accepted' || ev === 'contact_added') {
+          const p = d.Reduce('payload');
+          const f = (k) => { try { return p.Reduce(k).Visualize(); } catch { return undefined; } };
+          id.contactEvents.push({ event: ev, name: f('name'), identity: f('identity'),
+            remoteName: f('remote_name'), remoteType: f('remote_type'), cid: f('container_id') });
+        }
         if (ev === 'protocol_error') {
           const p = d.Reduce('payload');
           id.errEvents.push({
@@ -77,7 +85,10 @@ export async function createHarness({ brokerUrl, unitDir, logTag = 't' }) {
   }
   const ro = (id, name, targ) => id.pw.packet.ExecuteTransaction(object_to_adapt_value({ name, targ }));
   const binv = (id, buf) => id.pw.packet.NewBinaryFromBuffer(Buffer.from(buf));
-  async function mkPacket(id, seed) {
+  // Every packet exposes one identity ('self', actor type 'agent') so the
+  // invite transactions, which act as an exposed identity, have one to use.
+  // Pass { expose: false } for a packet with no exposed identity.
+  async function mkPacket(id, seed, { expose = true } = {}) {
     const cfg = new PacketWrapperConfigurator();
     cfg.process_arguments(['--unit_hash', unitHash, '--seed_phrase', seed, '--unit_dir_path', UNIT_DIR]);
     await new Promise((res, rej) => {
@@ -87,6 +98,7 @@ export async function createHarness({ brokerUrl, unitDir, logTag = 't' }) {
         log(`${id.name} cid ${id.cid.slice(0, 12)}…`); res();
       }, UNIT);
     });
+    if (expose) await mutate(id, '::a2a_messaging::expose_identity', { name: 'self', type: 'agent' });
   }
 
   return { wrapper, UNIT_DIR, unitHash, mk, wire, mutate, ro, binv, mkPacket, sleep, log };

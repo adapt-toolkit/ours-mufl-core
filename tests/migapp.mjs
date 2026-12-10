@@ -44,6 +44,9 @@ async function mkNode(seed, name) {
     const t = setTimeout(() => rej(new Error(`${name} create timeout`)), 30000);
     wrapper.packet_manager.create_packet(cfg, (pw) => { clearTimeout(t); id.pw = pw; id.cid = pw.packet.GetContainerID().Visualize(); wire(id); res(); }, UNIT);
   });
+  // Every node exposes one identity ('self', actor type 'agent') so the invite
+  // transactions, which act as an exposed identity, have one to use.
+  await mutate(id, '::a2a_messaging::expose_identity', { name: 'self', type: 'agent' });
   return id;
 }
 const mutate = (id, name, targ) => new Promise((res, rej) => {
@@ -66,8 +69,8 @@ async function connect(tag) {
   const n = seq();
   const I = await mkNode(`migapp-${tag}-I${n}`, `I_${tag}`);
   const R = await mkNode(`migapp-${tag}-R${n}`, `R_${tag}`); await sleep(1000);
-  const inv = await mutate(I, '::a2a_messaging::generate_invite', { name: R.name });
-  await mutate(R, '::a2a_messaging::add_contact', { invite: binv(R, Buffer.from(inv.Reduce('invite').GetBinary())), name: I.name });
+  const inv = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: R.name });
+  await mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, Buffer.from(inv.Reduce('invite').GetBinary())), name: I.name });
   await sleep(6000);
   const iBundle = getBin(ro(I, '::actor::qa_e2e_bundle', {}), 'bundle');
   const rBundle = getBin(ro(R, '::actor::qa_e2e_bundle', {}), 'bundle');

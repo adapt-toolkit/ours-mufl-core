@@ -273,7 +273,7 @@ application actor loads libraries
         inv = (_read_or_abort blob) safe a2a_protocol::invite_eph_t.
         kpr = _crypto_construct_encryption_keypair (inv $v).
         wrong = _crypto_construct_encryption_keypair (inv $v).
-        payload = _write ($ad -> (address_document::get_my_address_document()), $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> (inv $d)).
+        payload = _write ($ad -> (address_document::get_my_address_document()), $invite_id -> (inv $d)).
         data = _crypto_encrypt_message (kpr $secret_key) (wrong $public_key) payload.
         return transaction::success [
             transaction::action::send (inv $c) ($name -> "::a2a_messaging::submit_invite_response", $targ -> ($invite_id -> (inv $d), $epk -> (kpr $public_key), $v -> (inv $v), $data -> data)),
@@ -289,7 +289,7 @@ application actor loads libraries
         // full AD type here needlessly deepens meta-stage type reduction (AD-v2
         // embeds t_e2e_bundle) — the per-unit fuel budget is scarce (corpus split).
         foreign = _read_or_abort fad.
-        payload = _write ($ad -> foreign, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> (inv $d)).
+        payload = _write ($ad -> foreign, $invite_id -> (inv $d)).
         data = _crypto_encrypt_message (kpr $secret_key) (inv $k) payload.
         return transaction::success [
             transaction::action::send (inv $c) ($name -> "::a2a_messaging::submit_invite_response", $targ -> ($invite_id -> (inv $d), $epk -> (kpr $public_key), $v -> (inv $v), $data -> data)),
@@ -302,7 +302,7 @@ application actor loads libraries
         kpr = _crypto_construct_encryption_keypair (inv $v).
         my_ad = address_document::get_my_address_document().
         forged = ($version -> (my_ad $version), $identity -> (my_ad $identity), $authorizations -> (,)).   // untyped: embedded as $ad -> any, verified downstream (fuel budget)
-        payload = _write ($ad -> forged, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> (inv $d)).
+        payload = _write ($ad -> forged, $invite_id -> (inv $d)).
         data = _crypto_encrypt_message (kpr $secret_key) (inv $k) payload.
         return transaction::success [
             transaction::action::send (inv $c) ($name -> "::a2a_messaging::submit_invite_response", $targ -> ($invite_id -> (inv $d), $epk -> (kpr $public_key), $v -> (inv $v), $data -> data)),
@@ -353,20 +353,20 @@ application actor loads libraries
         payload is bin+ = NIL.
         if shape == "v2"
         {
-            payload -> (_write ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> (inv $d))).
+            payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d))).
         }
         if shape == "v3"
         {
-            payload -> (_write ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> (inv $d), $name -> name)).
+            payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $name -> name)).
         }
         if shape == "v5"
         {
             // literal 5: this shape emulates a 0.5.0 sender (wire_version moved on).
-            payload -> (_write ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> (inv $d), $name -> name, $pv -> 5, $caps -> ["core.notifications"])).
+            payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $name -> name, $pv -> 5, $caps -> ["core.notifications"])).
         }
         if shape == "too_old"
         {
-            payload -> (_write ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> (inv $d), $pv -> 1)).
+            payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $pv -> 1)).
         }
         abort "qa_send_versioned_leg1: unknown shape " + shape when payload == NIL.
 
@@ -548,7 +548,7 @@ application actor loads libraries
     trn qa_mint_mode_invite _:($mode -> mode: a2a_protocol::invite_mode_t)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        minted = a2a_messaging::mint_eph_invite "" mode.
+        minted = a2a_messaging::mint_eph_invite "self" (a2a_messaging::require_exposed "self") "" mode.
         return transaction::success [
             _return_data ($invite -> (minted $blob), $invite_id -> (minted $invite_id)),
             _save_state NIL
@@ -766,11 +766,13 @@ application actor loads libraries
         scheme = _crypto_default_scheme_id().
         kp = _crypto_construct_encryption_keypair scheme.
         iid = _new_id "fake invite".
-        inv is a2a_protocol::invite_eph_t = ($d -> iid, $c -> icid, $n -> "Fake", $k -> (kp $public_key), $v -> scheme).
+        inv is a2a_protocol::invite_eph_t = ($d -> iid, $c -> icid, $l -> "Fake", $t -> "agent", $k -> (kp $public_key), $v -> scheme).
         return transaction::success [ _return_data ($blob -> (_write inv), $invite_id -> iid) ].
     }
     // Crafted leg-3 as a BARE BOXED send to the responder's kept eph pubkey.
-    // mode: "real" (sender-pin) | "foreign" (cid-bind leg-3) | "forged" (PoP leg-3).
+    // mode: "real" (sender-pin) | "foreign" (cid-bind leg-3) | "forged" (PoP leg-3)
+    //     | "match" / "mismatch" (current shape naming the fake invite's identity
+    //       "Fake"/"agent" exactly, or a different identity name).
     trn qa_send_complete _:($target -> tgt: global_id, $invite_id -> iid: global_id, $resp_eph_pub -> rpk: publickey_encrypt, $mode -> mode: str, $foreign_ad -> fad: bin)
     {
         scheme = _crypto_default_scheme_id().
@@ -779,7 +781,12 @@ application actor loads libraries
         ad = my_ad as any.   // any, not typed AD: embedded as $ad -> any downstream (meta-stage fuel budget)
         if mode == "foreign" { ad -> (_read_or_abort fad). }
         if mode == "forged"  { ad -> ($version -> (my_ad $version), $identity -> (my_ad $identity), $authorizations -> (,)). }
-        payload = _write ($ad -> ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> iid).
+        payload is bin = _write ($ad -> ad, $invite_id -> iid).
+        if mode == "match" || mode == "mismatch"
+        {
+            payload -> (_write ($ad -> ad, $invite_id -> iid, $name -> (mode == "match" ?? "Fake" ; "NotFake"), $type -> "agent",
+                                $pv -> a2a_versions::wire_version, $caps -> [])).
+        }
         data = _crypto_encrypt_message (kpi $secret_key) rpk payload.
         return transaction::success [
             transaction::action::send tgt ($name -> "::a2a_messaging::complete_invite", $targ -> ($invite_id -> iid, $epk -> (kpi $public_key), $v -> scheme, $data -> data)),

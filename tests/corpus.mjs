@@ -60,6 +60,8 @@ async function main() {
   ok(T(g('sir.v3.ok')) && g('sir.v3.v') === '3' && g('sir.v3.name') === 'Bob', 'sir v3: ok, dispatched v3, $name honored');
   ok(T(g('sir.v5.ok')) && g('sir.v5.v') === '5' && g('sir.v5.name') === 'Carol', 'sir v5: ok, dispatched v5, $name honored');
   ok(T(g('sir.v10.ok')) && /\"ping\"/.test(g('sir.v10.catalog')), 'sir v10: opaque command catalog preserved');
+  ok(g('sir.v10.name') === 'Ten' && g('sir.v10.type') === 'printer', 'sir v10: identity name and CUSTOM actor type survive unchanged');
+  ok(!T(g('sir.v10nt.ok')) && g('sir.v10nt.code') === 'payload_shape_unrecognized', 'sir v10 without $type: shape error-as-data');
   ok(!T(g('sir.old.ok')) && g('sir.old.code') === 'peer_version_unsupported', 'sir $pv=1 (below floor): error-as-data peer_version_unsupported');
   ok(g('sir.old.peer_v') === '1' && g('sir.old.min') === '2', `sir too-old error carries peer_version=1 min_supported=2`);
   ok(/too old/.test(g('sir.old.msg')) && /update/.test(g('sir.old.msg')), 'sir too-old error message is human-readable ("too old", "update")');
@@ -75,6 +77,8 @@ async function main() {
   ok(T(g('cin.v2.ok')), 'cin v2: ok');
   ok(T(g('cin.v5.ok')), 'cin v5: ok');
   ok(T(g('cin.v10.ok')) && /\"ping\"/.test(g('cin.v10.catalog')), 'cin v10: opaque command catalog preserved');
+  ok(g('cin.v10.name') === 'Inviter' && g('cin.v10.type') === 'application', 'cin v10: inviting identity name and type carried');
+  ok(!T(g('cin.v10nn.ok')) && g('cin.v10nn.code') === 'payload_shape_unrecognized', 'cin v10 without $name: shape error-as-data');
   ok(!T(g('cin.old.ok')) && g('cin.old.code') === 'peer_version_unsupported', 'cin below floor: error-as-data');
 
   console.log('=== corpus: registry rst (v2/v5 + floor) ===');

@@ -65,6 +65,7 @@ scenarios deliberately trigger aborts; `run.sh` forwards only the meaningful
 | T8 | leg-3 gates | unexpected-inviter (sender ≠ pinned cid), cid-bind leg-3, and PoP leg-3 each abort and register nothing. |
 | T9 | export-secrecy | `export_core_state` contains **neither** `pending_invite_keys` **nor** `pending_redemption_keys`; `pending_invites` carries only public `{assigned, eph_pub, scheme}` (INV-4). |
 | T10 | import migration | `export_state`→`import_state` preserves contacts/peer_ads and resets `pending_invites` (plan §4.4). |
+| NI | named identities | `expose_identity`/`remove_identity`; invites require an exposed `$identity` (`NAME_NOT_EXPOSED`); the blob carries `$l`/`$t` and no `$n`/`$iv`; a custom actor type survives both legs verbatim; leg 3 must repeat the blob's identity; `SAME_PRINCIPAL` refusal; exposure is exported. |
 | RM | removed surfaces | the deleted hierarchy, monitoring, configuration, cluster and introduction transactions are unroutable (`is not valid for this container`), and the export carries none of their state. |
 
 Hard invariants exercised: **INV-5** (no `contacts`/`peer_ads`

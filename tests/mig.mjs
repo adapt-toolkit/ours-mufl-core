@@ -49,6 +49,9 @@ async function mkNode(seed, name) {
       clearTimeout(t); id.pw = pw; id.cid = pw.packet.GetContainerID().Visualize(); wire(id); res();
     }, UNIT);
   });
+  // Every node exposes one identity ('self', actor type 'agent') so the invite
+  // transactions, which act as an exposed identity, have one to use.
+  await mutate(id, '::a2a_messaging::expose_identity', { name: 'self', type: 'agent' });
   return id;
 }
 const mutate = (id, name, targ) => new Promise((res, rej) => {
@@ -258,9 +261,9 @@ async function main() {
   const I2 = await mkNode('mig-gate-I2', 'I2');
   const R2 = await mkNode('mig-gate-R2', 'R2'); await sleep(1000);
   // establish mutual contact via the invite flow (so the encrypted_channel exists)
-  const inv = await mutate(I2, '::a2a_messaging::generate_invite', { name: 'R2' });
+  const inv = await mutate(I2, '::a2a_messaging::generate_invite', { identity: 'self', name: 'R2' });
   const invBlob = Buffer.from(inv.Reduce('invite').GetBinary());
-  await mutate(R2, '::a2a_messaging::add_contact', { invite: binv(R2, invBlob), name: 'I2' });
+  await mutate(R2, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R2, invBlob), name: 'I2' });
   await sleep(6000);   // invite redeem round-trips over the broker
   // trigger the OFFER from the LOWER cid → the ack handler proceeds to commit, and the whole
   // offer→ack→commit→confirm handshake runs automatically over the broker to ACTIVE.
@@ -422,8 +425,8 @@ async function main() {
   console.log('=== mig: INCREMENT B — seen-not-epoch already-E2E pair (send/receive consistency) ===');
   const E3 = await mkNode('mig-gate-E3', 'E3');
   const E4 = await mkNode('mig-gate-E4', 'E4'); await sleep(1000);
-  const einv = await mutate(E3, '::a2a_messaging::generate_invite', { name: 'E4' });
-  await mutate(E4, '::a2a_messaging::add_contact', { invite: binv(E4, Buffer.from(einv.Reduce('invite').GetBinary())), name: 'E3' });
+  const einv = await mutate(E3, '::a2a_messaging::generate_invite', { identity: 'self', name: 'E4' });
+  await mutate(E4, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(E4, Buffer.from(einv.Reduce('invite').GetBinary())), name: 'E3' });
   await sleep(6000);   // invite redeem round-trips (establishes contacts + peer_ads incl. e2e bundle)
   // Mark BOTH directions e2e-SEEN (cap_e2e) WITHOUT migrating — an already-E2E, non-epoch pair.
   await mutate(E3, '::actor::qa_learn_peer', { cid: E4.cid, pv: 9, caps: ['core.e2e'] });
@@ -446,8 +449,8 @@ async function main() {
   console.log('=== mig: INCREMENT C — accept-gate reject (non-e2e peer → dropped, never decoded) ===');
   const E5 = await mkNode('mig-gate-E5', 'E5');
   const E6 = await mkNode('mig-gate-E6', 'E6'); await sleep(1000);
-  const e5inv = await mutate(E5, '::a2a_messaging::generate_invite', { name: 'E6' });
-  await mutate(E6, '::a2a_messaging::add_contact', { invite: binv(E6, Buffer.from(e5inv.Reduce('invite').GetBinary())), name: 'E5' });
+  const e5inv = await mutate(E5, '::a2a_messaging::generate_invite', { identity: 'self', name: 'E6' });
+  await mutate(E6, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(E6, Buffer.from(e5inv.Reduce('invite').GetBinary())), name: 'E5' });
   await sleep(6000);
   // ONLY the sender marks the peer seen (so it routes e2e); the RECEIVER does NOT → accept-gate FALSE.
   await mutate(E5, '::actor::qa_learn_peer', { cid: E6.cid, pv: 9, caps: ['core.e2e'] });
@@ -500,8 +503,8 @@ async function main() {
   console.log('=== mig: §5.8 simultaneous upgrades (crossing offers) → deterministic collapse ===');
   const SU1 = await mkNode('mig-gate-SU1', 'SU1');
   const SU2 = await mkNode('mig-gate-SU2', 'SU2'); await sleep(1000);
-  { const invS = await mutate(SU1, '::a2a_messaging::generate_invite', { name: 'SU2' });
-    await mutate(SU2, '::a2a_messaging::add_contact', { invite: binv(SU2, Buffer.from(invS.Reduce('invite').GetBinary())), name: 'SU1' });
+  { const invS = await mutate(SU1, '::a2a_messaging::generate_invite', { identity: 'self', name: 'SU2' });
+    await mutate(SU2, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(SU2, Buffer.from(invS.Reduce('invite').GetBinary())), name: 'SU1' });
     await sleep(6000);
     const [lo, hi] = SU1.cid < SU2.cid ? [SU1, SU2] : [SU2, SU1];
     // BOTH trigger, back-to-back (crossing offers in flight before either handshake can complete).
@@ -529,8 +532,8 @@ async function main() {
   console.log('=== mig: §5.8 higher-cid-only evidence → solicitation → converge (lower initiates) ===');
   const HO1 = await mkNode('mig-gate-HO1', 'HO1');
   const HO2 = await mkNode('mig-gate-HO2', 'HO2'); await sleep(1000);
-  { const invH = await mutate(HO1, '::a2a_messaging::generate_invite', { name: 'HO2' });
-    await mutate(HO2, '::a2a_messaging::add_contact', { invite: binv(HO2, Buffer.from(invH.Reduce('invite').GetBinary())), name: 'HO1' });
+  { const invH = await mutate(HO1, '::a2a_messaging::generate_invite', { identity: 'self', name: 'HO2' });
+    await mutate(HO2, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(HO2, Buffer.from(invH.Reduce('invite').GetBinary())), name: 'HO1' });
     await sleep(6000);
     const [lo, hi] = HO1.cid < HO2.cid ? [HO1, HO2] : [HO2, HO1];
     // ONLY the HIGHER cid triggers (it saw evidence first) — its offer solicits the lower.
@@ -555,8 +558,8 @@ async function main() {
   console.log('=== mig: §5.8 already-E2E pair → FULL-FSM handshake rotates once (finding b) ===');
   const AE1 = await mkNode('mig-gate-AE1', 'AE1');
   const AE2 = await mkNode('mig-gate-AE2', 'AE2'); await sleep(1000);
-  { const invA = await mutate(AE1, '::a2a_messaging::generate_invite', { name: 'AE2' });
-    await mutate(AE2, '::a2a_messaging::add_contact', { invite: binv(AE2, Buffer.from(invA.Reduce('invite').GetBinary())), name: 'AE1' });
+  { const invA = await mutate(AE1, '::a2a_messaging::generate_invite', { identity: 'self', name: 'AE2' });
+    await mutate(AE2, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(AE2, Buffer.from(invA.Reduce('invite').GetBinary())), name: 'AE1' });
     await sleep(6000);
     const [lo, hi] = AE1.cid < AE2.cid ? [AE1, AE2] : [AE2, AE1];
     // Establish a PRE-MIGRATION live e2e session lo→hi (the "already-E2E" precondition).
@@ -589,8 +592,8 @@ async function main() {
   console.log('=== mig: §5.8 late higher-cid offer at an ACTIVE lower node → NO-OP (solicitation phase-guard) ===');
   const LG1 = await mkNode('mig-gate-LG1', 'LG1');
   const LG2 = await mkNode('mig-gate-LG2', 'LG2'); await sleep(1000);
-  { const invL = await mutate(LG1, '::a2a_messaging::generate_invite', { name: 'LG2' });
-    await mutate(LG2, '::a2a_messaging::add_contact', { invite: binv(LG2, Buffer.from(invL.Reduce('invite').GetBinary())), name: 'LG1' });
+  { const invL = await mutate(LG1, '::a2a_messaging::generate_invite', { identity: 'self', name: 'LG2' });
+    await mutate(LG2, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(LG2, Buffer.from(invL.Reduce('invite').GetBinary())), name: 'LG1' });
     await sleep(6000);
     const [lo, hi] = LG1.cid < LG2.cid ? [LG1, LG2] : [LG2, LG1];
     await mutate(lo, '::actor::qa_mig_trigger_offer', { peer: hi.cid });
@@ -635,8 +638,8 @@ async function main() {
   console.log('=== mig: ★ NATURAL trigger (B) — advertise_migrate proactively offers an eligible LEGACY e2e contact → ACTIVE; born-DR pair is a no-op (B2) ===');
   { const NI = await mkNode('mig-gate-NI', 'NI');
     const NR = await mkNode('mig-gate-NR', 'NR'); await sleep(1000);
-    const inv = await mutate(NI, '::a2a_messaging::generate_invite', { name: 'NR' });
-    await mutate(NR, '::a2a_messaging::add_contact', { invite: binv(NR, Buffer.from(inv.Reduce('invite').GetBinary())), name: 'NI' });
+    const inv = await mutate(NI, '::a2a_messaging::generate_invite', { identity: 'self', name: 'NR' });
+    await mutate(NR, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(NR, Buffer.from(inv.Reduce('invite').GetBinary())), name: 'NI' });
     await sleep(6000);
     const [lo, hi] = NI.cid < NR.cid ? [NI, NR] : [NR, NI];   // lower cid = elected initiator (deterministic)
     // The already-e2e pair: the peer is KNOWN-0.9 to the initiator (its caps advertise cap_e2e_migrate),
@@ -664,8 +667,8 @@ async function main() {
   console.log('=== mig: ★ NATURAL trigger (C) — sweep_e2e_migrations INITIATES for an idle eligible LEGACY contact → ACTIVE; born-DR pair is a no-op (B2) ===');
   { const CS = await mkNode('mig-gate-CS', 'CS');
     const CR = await mkNode('mig-gate-CR', 'CR'); await sleep(1000);
-    const inv = await mutate(CS, '::a2a_messaging::generate_invite', { name: 'CR' });
-    await mutate(CR, '::a2a_messaging::add_contact', { invite: binv(CR, Buffer.from(inv.Reduce('invite').GetBinary())), name: 'CS' });
+    const inv = await mutate(CS, '::a2a_messaging::generate_invite', { identity: 'self', name: 'CR' });
+    await mutate(CR, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(CR, Buffer.from(inv.Reduce('invite').GetBinary())), name: 'CS' });
     await sleep(6000);
     const [lo, hi] = CS.cid < CR.cid ? [CS, CR] : [CR, CS];
     await mutate(lo, '::actor::qa_learn_peer', { cid: hi.cid, pv: 9, caps: [CAP] });
@@ -697,8 +700,8 @@ async function main() {
   {
     let CA = await mkNode('mig-adv-A', 'CAA');
     const CB = await mkNode('mig-adv-B', 'CBB'); await sleep(1000);
-    const cinv = await mutate(CA, '::a2a_messaging::generate_invite', { name: 'CBB' });
-    await mutate(CB, '::a2a_messaging::add_contact', { invite: binv(CB, Buffer.from(cinv.Reduce('invite').GetBinary())), name: 'CAA' });
+    const cinv = await mutate(CA, '::a2a_messaging::generate_invite', { identity: 'self', name: 'CBB' });
+    await mutate(CB, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(CB, Buffer.from(cinv.Reduce('invite').GetBinary())), name: 'CAA' });
     await sleep(6000);   // invite redeem round-trips (CA gains a contact)
 
     // Stable-era baseline: both packets are already connected and ACK the old cap
@@ -770,8 +773,8 @@ async function main() {
   {
     const RA = await mkNode('mig-reload-A', 'RLA');
     const RB = await mkNode('mig-reload-B', 'RLB'); await sleep(1000);
-    const rinv = await mutate(RA, '::a2a_messaging::generate_invite', { name: 'RLB' });
-    await mutate(RB, '::a2a_messaging::add_contact', { invite: binv(RB, Buffer.from(rinv.Reduce('invite').GetBinary())), name: 'RLA' });
+    const rinv = await mutate(RA, '::a2a_messaging::generate_invite', { identity: 'self', name: 'RLB' });
+    await mutate(RB, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(RB, Buffer.from(rinv.Reduce('invite').GetBinary())), name: 'RLA' });
     await sleep(6000);   // invite redeem round-trips (contacts + peer_ads incl. e2e bundle)
     await mutate(RA, '::actor::qa_learn_peer', { cid: RB.cid, pv: 9, caps: ['core.e2e'] });
     await mutate(RB, '::actor::qa_learn_peer', { cid: RA.cid, pv: 9, caps: ['core.e2e'] });
@@ -829,10 +832,10 @@ async function main() {
     const XA = await mkNode('mig-rmv-A', 'RMA');
     const XB = await mkNode('mig-rmv-B', 'RMB');
     const XC = await mkNode('mig-rmv-C', 'RMC'); await sleep(1000);
-    const invB = await mutate(XA, '::a2a_messaging::generate_invite', { name: 'RMB' });
-    await mutate(XB, '::a2a_messaging::add_contact', { invite: binv(XB, Buffer.from(invB.Reduce('invite').GetBinary())), name: 'RMA' });
-    const invC = await mutate(XA, '::a2a_messaging::generate_invite', { name: 'RMC' });
-    await mutate(XC, '::a2a_messaging::add_contact', { invite: binv(XC, Buffer.from(invC.Reduce('invite').GetBinary())), name: 'RMA' });
+    const invB = await mutate(XA, '::a2a_messaging::generate_invite', { identity: 'self', name: 'RMB' });
+    await mutate(XB, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(XB, Buffer.from(invB.Reduce('invite').GetBinary())), name: 'RMA' });
+    const invC = await mutate(XA, '::a2a_messaging::generate_invite', { identity: 'self', name: 'RMC' });
+    await mutate(XC, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(XC, Buffer.from(invC.Reduce('invite').GetBinary())), name: 'RMA' });
     await sleep(6000);   // invite redeem round-trips (contacts + peer_ads incl. e2e bundle)
     await mutate(XA, '::actor::qa_learn_peer', { cid: XB.cid, pv: 9, caps: ['core.e2e'] });
     await mutate(XB, '::actor::qa_learn_peer', { cid: XA.cid, pv: 9, caps: ['core.e2e'] });
@@ -875,8 +878,8 @@ async function main() {
     ok(hex(getBin(ro(XA2, '::actor::qa_e2e_active', { cid: XC.cid }), 'sid')) === sidC, 'rmv: retained peer\'s session SURVIVES the round trip (same id)');
 
     // Remove/re-add freshness: a NEW invite handshake starts a FRESH ratchet, not the old one.
-    const invB2 = await mutate(XA2, '::a2a_messaging::generate_invite', { name: 'RMB' });
-    await mutate(XB, '::a2a_messaging::add_contact', { invite: binv(XB, Buffer.from(invB2.Reduce('invite').GetBinary())), name: 'RMA' });
+    const invB2 = await mutate(XA2, '::a2a_messaging::generate_invite', { identity: 'self', name: 'RMB' });
+    await mutate(XB, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(XB, Buffer.from(invB2.Reduce('invite').GetBinary())), name: 'RMA' });
     await sleep(6000);
     await mutate(XA2, '::actor::qa_learn_peer', { cid: XB.cid, pv: 9, caps: ['core.e2e'] });
     await mutate(XB, '::actor::qa_learn_peer', { cid: XA2.cid, pv: 9, caps: ['core.e2e'] });

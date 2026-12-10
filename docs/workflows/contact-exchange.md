@@ -19,14 +19,14 @@ sequenceDiagram
     participant R as Responder packet
     participant RH as Responder host
 
-    IH->>I: generate_invite ($name)
-    Note over I: mint_eph_invite - fresh ephemeral keypair.<br/>pending_invites[id] = pub half + assigned name.<br/>pending_invite_keys[id] = private half (hidden, never exported)
+    IH->>I: generate_invite ($identity, $name)
+    Note over I: require $identity exposed - mint_eph_invite - fresh ephemeral keypair.<br/>pending_invites[id] = owning identity + pub half + assigned name.<br/>pending_invite_keys[id] = private half (hidden, never exported)
     I-->>IH: $invite blob, $invite_id
 
     Note over IH,RH: invite blob travels out-of-band (QR, link, chat)
 
-    RH->>R: add_contact ($invite, $name)
-    Note over R: LEG 1 - fresh responder ephemeral keypair.<br/>Box my identity bundle to the invite's eph pubkey.<br/>pending_redemptions[id] + pending_redemption_keys[id]
+    RH->>R: add_contact ($identity, $invite, $name)
+    Note over R: LEG 1 - fresh responder ephemeral keypair.<br/>Box my AD + identity name + type to the invite's eph pubkey.<br/>pending_redemptions[id] + pending_redemption_keys[id]
     R->>I: submit_invite_response ($invite_id, $epk, $v, $data) - bare boxed send
 
     Note over I: LEG 2 gates, in order, no writes until all pass:<br/>pending lookup (single-use) - box-open -<br/>cid-bind + PoP self-sig
@@ -34,7 +34,7 @@ sequenceDiagram
     I->>R: complete_invite ($invite_id, $epk, $v, $data) - bare boxed send
     I-->>IH: notify $contact_accepted
 
-    Note over R: LEG 3 gates: pending lookup - expected-inviter<br/>cid pin - box-open with kept eph key -<br/>cid-bind + PoP
+    Note over R: LEG 3 gates: pending lookup - expected-inviter<br/>cid pin - box-open with kept eph key -<br/>cid-bind + PoP - name/type match the blob
     Note over R: register contact + peer_ads, clear<br/>pending_redemptions + pending_redemption_keys
     R-->>RH: notify $contact_added
 

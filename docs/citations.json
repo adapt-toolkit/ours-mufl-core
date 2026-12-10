@@ -20,6 +20,26 @@
   "how-it-works/identity.md": [
     {
       "file": "a2a_messaging.mm",
+      "symbol": "exposed_identities is (str ->> str)"
+    },
+    {
+      "file": "a2a_messaging.mm",
+      "symbol": "trn expose_identity"
+    },
+    {
+      "file": "a2a_messaging.mm",
+      "symbol": "IDENTITY_TYPE_MISMATCH"
+    },
+    {
+      "file": "a2a_messaging.mm",
+      "symbol": "NAME_NOT_EXPOSED"
+    },
+    {
+      "file": "a2a_messaging.mm",
+      "symbol": "trn remove_identity"
+    },
+    {
+      "file": "a2a_messaging.mm",
       "symbol": "fn verify_identity_bundle"
     },
     {
@@ -29,10 +49,6 @@
     {
       "file": "a2a_messaging.mm",
       "symbol": "address_document::process_address_document ad TRUE"
-    },
-    {
-      "file": "a2a_messaging.mm",
-      "symbol": "$cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL"
     }
   ],
   "how-it-works/invites-and-contacts.md": [
@@ -59,6 +75,14 @@
     {
       "file": "tests/README.md",
       "symbol": "T3 | single-use"
+    },
+    {
+      "file": "a2a_protocol.mm",
+      "symbol": "$l -> str,"
+    },
+    {
+      "file": "a2a_messaging.mm",
+      "symbol": "SAME_PRINCIPAL"
     }
   ],
   "how-it-works/messaging.md": [

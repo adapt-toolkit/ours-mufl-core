@@ -1,24 +1,43 @@
 # Identity
 
-An identity in ours.network is a self-sovereign keypair inside one MUFL packet. Its public face
-is a signed **address document** (AD): the container id, the key list, and (for end-to-end
-capable packets) the public E2E bundle, all self-signed by the packet's keys. There is no
-identity hierarchy in the core: every identity stands on its own keys.
+A **principal** is one MUFL packet: one keypair, one container id (the principal CID) and one
+signed **address document** (AD) holding the key list and, for end-to-end capable packets, the
+public E2E bundle. An **identity** is a named member of exactly one principal: a name plus an
+actor type. Identities have no keys of their own, and there is no certificate, delegation or
+hierarchy between a principal and its identities, or between principals.
 
 Source: [`a2a_messaging.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_messaging.mm).
 
+## Exposure
+
+The host creates identities locally. An identity becomes part of the principal's protocol state
+only at its first ADAPT operation, when the host runs `expose_identity {$name, $type}`:
+
+- `exposed_identities` maps each exposed name to its actor type and is exported with the
+  principal state.
+- Exposing the same name with the same type again is a no-op; a different type aborts with
+  `IDENTITY_TYPE_MISMATCH`, because an identity's type is fixed for its life.
+- The actor type is free-form descriptive metadata (`agent`, `human`, `application` or any
+  custom string such as `printer`). It is stored and sent exactly as given; there is no type
+  registry and nothing grants or restricts anything based on it.
+- Invite operations act as one exposed identity (`$identity`); an unexposed name aborts with
+  `NAME_NOT_EXPOSED`.
+- `remove_identity {$name}` drops the exposure together with the invites that identity minted and
+  the redemptions it started.
+
 ## Bundle verification
 
-During invite redemption and contact restore, each side sends an identity bundle carrying its
-AD. The receiver checks it with `verify_identity_bundle` before any registration write:
+During invite redemption each side sends an identity bundle: the principal's AD plus the acting
+identity's `$name` and `$type`. The receiver checks it with `verify_identity_bundle` before any
+registration write:
 
 1. **cid-bind** — the AD's container id must equal the authenticated sender (`$from` of the
    framework-signed envelope).
 2. **proof of possession** — `process_address_document` verifies the AD's self-signature and
    internal consistency, and aborts on a forged or inconsistent document.
 
-Older senders may still attach legacy hierarchy slots (`$cert`, `$root_profile`,
-`$cp_binding`) to the bundle; the core ignores them and always sends them empty.
+Peers authenticate principals, not identities: the name and type are what the sending principal
+says about its own identity, inside the encrypted payload.
 
 ## Wire shapes and the structural-records rule
 

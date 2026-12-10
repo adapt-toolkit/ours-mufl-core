@@ -83,11 +83,6 @@ library a2a_messaging loads libraries
     // migration contract). Bump ONLY on a breaking blob-shape change, together
     // with a migration from the previous stamp.
     core_format_version = 1.
-    // Invite-format version stamped on every invite this build mints (invite_eph_t
-    // $iv). A redeemer that reads NIL there treats the inviter as pre-versioning and
-    // down-levels its address document to v1. See invite_eph_t in a2a_protocol for
-    // the exact cases that bump this.
-    invite_current_version = 1.
     // Give up re-requesting a restore after this many attempts per contact (the
     // host sweep re-fires on its GC cadence; a peer that upgraded and came back
     // online answers on the first post-upgrade attempt).
@@ -161,6 +156,12 @@ library a2a_messaging loads libraries
     // My LOCAL operating contract. Adopted as the bound agent's persona ONLY with
     // the user's explicit consent (never silently). NEVER carried in invites.
     my_persona is str = "".
+    // EXPOSED identities of this principal: identity name -> actor type. An
+    // identity is written here by expose_identity at its first ADAPT operation and
+    // stays until remove_identity. Only exposed names can mint or redeem invites.
+    // The actor type is free-form descriptive metadata stored exactly as given —
+    // there is no type registry and nothing authorizes off it.
+    exposed_identities is (str ->> str) = (,).
     // Known contacts, keyed by their container id.
     contacts is (global_id ->> a2a_protocol::contact_t) = (,).
     // Contacts the import dedup sweep renamed (cid -> the shared name it held
@@ -218,7 +219,8 @@ library a2a_messaging loads libraries
     // blob: the reuse decision at leg 2 is read from this record, never from
     // anything the redeemer sends, so a redeemer cannot promote a one-time
     // invite to reusable by editing the copy it holds.
-    metadef pending_invite_t: ($assigned -> str, $eph_pub -> publickey_encrypt, $scheme -> int, $mode -> a2a_protocol::invite_mode_t+, $created -> time+).
+    // $local: the exposed identity that minted the invite (it answers leg 1).
+    metadef pending_invite_t: ($local -> str, $assigned -> str, $eph_pub -> publickey_encrypt, $scheme -> int, $mode -> a2a_protocol::invite_mode_t+, $created -> time+).
     pending_invites is (global_id ->> pending_invite_t) = (,).
     // core 0.13: HOW each contact entered my book, keyed by contact cid. Pure
     // provenance — nothing in this core reads it to make a decision. It exists so
@@ -237,7 +239,9 @@ library a2a_messaging loads libraries
     // ADVERTISED by the blob I redeemed, carried here so leg 3 can record symmetric
     // provenance ("I got in through a publicly posted invite"). Advisory metadata
     // only — the responder cannot verify the inviter's claim, and nothing gates on it.
-    metadef pending_redemption_t: ($inviter_cid -> global_id, $inviter_name -> str, $custom_name -> str, $mode -> a2a_protocol::invite_mode_t+).
+    // $local: my exposed identity that redeems. $inviter_name/$inviter_type: the
+    // blob's $l/$t, which leg 3 must repeat exactly.
+    metadef pending_redemption_t: ($local -> str, $inviter_cid -> global_id, $inviter_name -> str, $inviter_type -> str, $custom_name -> str, $mode -> a2a_protocol::invite_mode_t+).
     pending_redemptions is (global_id ->> pending_redemption_t) = (,).
     // contact-restore (spec 2026-07-01): a DEGRADED contact is derivable state —
     // cid present in `contacts`, absent from `peer_ads` (e.g. a breaking-change
@@ -1312,66 +1316,134 @@ library a2a_messaging loads libraries
         return ($ad -> ad).
     }
 
-    // core 3.0: mint a SLIM ephemeral-key invite assigned to `assigned` (empty
-    // string = no assigned name). Reusable fn so every invite producer shares ONE
-    // construction path. Generates a fresh ephemeral encryption
-    // keypair, registers its PUBLIC half (+ assigned name + scheme) in pending_invites
-    // and its PRIVATE half in the hidden, non-exported pending_invite_keys store, and
-    // emits ONLY {invite_id, inviter_cid, name, eph_pub, scheme} — no keys, no cert,
-    // no root profile (those move to the encrypted two-message redeem hop). No role
-    // branch: roles emit the same slim shape. Side effect: registers both stores; the
-    // CALLER must emit _save_state. Returns the _write'd blob + its invite_id.
-    // core 0.13: `mode` is the a2a_protocol::invite_mode_t enum. It is recorded
-    // in the inviter's OWN pending_invites record (the
-    // authoritative copy, read at leg 2) and mirrored into the blob's advisory $m
-    // so the redeemer can see how it is being let in.
-    fn mint_eph_invite (assigned: str, mode: a2a_protocol::invite_mode_t) -> ($blob -> bin, $invite_id -> global_id)
+    // ---- exposed identities --------------------------------------------------
+    // The actor type of an exposed identity, or abort NAME_NOT_EXPOSED. Every
+    // invite operation acts as one exposed identity of this principal.
+    fn require_exposed (name: str) -> str
+    {
+        t = exposed_identities name.
+        abort ("NAME_NOT_EXPOSED: identity '" + name + "' is not exposed in this principal.") when t == NIL.
+        return t?.
+    }
+
+    // Expose an identity (host-fired at its first ADAPT operation). Idempotent for
+    // the same (name, type); a different type for an exposed name aborts, because
+    // an identity's actor type is fixed for its life. Any non-empty type string is
+    // stored exactly as given (custom values included); the SDK owns the full
+    // name/type format rules.
+    trn expose_identity _:($name -> name: str, $type -> type: str)
+    {
+        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
+        abort "INVALID_NAME: identity name must not be empty." when name == "".
+        abort "INVALID_ACTOR_TYPE: actor type must not be empty." when type == "".
+        existing = exposed_identities name.
+        if existing != NIL
+        {
+            abort ("IDENTITY_TYPE_MISMATCH: identity '" + name + "' is already exposed with another actor type.") when existing? != type.
+            return transaction::success [ _return_data ($name -> name, $type -> type, $created -> FALSE) ].
+        }
+        exposed_identities name -> type.
+        return transaction::success [
+            _return_data ($name -> name, $type -> type, $created -> TRUE),
+            _save_state NIL
+        ].
+    }
+
+    // Drop an identity's exposure together with the outstanding invites it minted
+    // and the redemptions it started (both secret stores included). Idempotent:
+    // an unexposed name returns $removed FALSE. Its contact rows and their removal
+    // notices are handled with the per-name contact rows.
+    trn remove_identity _:($name -> name: str)
+    {
+        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
+        if (exposed_identities name) == NIL
+        {
+            return transaction::success [ _return_data ($removed -> FALSE, $name -> name) ].
+        }
+        delete exposed_identities name.
+        dead_invites is global_id[] = [].
+        sc pending_invites -- (iid -> rec) ?? (rec $local) == name { dead_invites (_count dead_invites|) -> iid. }
+        sc dead_invites -- ( -> iid)
+        {
+            delete pending_invites iid.
+            if (pending_invite_keys iid) != NIL { delete pending_invite_keys iid. }
+        }
+        dead_redemptions is global_id[] = [].
+        sc pending_redemptions -- (iid -> rec) ?? (rec $local) == name { dead_redemptions (_count dead_redemptions|) -> iid. }
+        sc dead_redemptions -- ( -> iid)
+        {
+            delete pending_redemptions iid.
+            if (pending_redemption_keys iid) != NIL { delete pending_redemption_keys iid. }
+        }
+        return transaction::success [
+            _return_data ($removed -> TRUE, $name -> name,
+                          $invites_revoked -> (_count dead_invites), $redemptions_dropped -> (_count dead_redemptions)),
+            _save_state NIL
+        ].
+    }
+
+    trn readonly list_exposed_identities _
+    {
+        return exposed_identities.
+    }
+
+    // core 3.0: mint a SLIM ephemeral-key invite for the exposed identity `local`
+    // (actor type `local_type`), assigned to `assigned` (empty string = no assigned
+    // name). Reusable fn so every invite producer shares ONE construction path.
+    // Generates a fresh ephemeral encryption keypair, registers its PUBLIC half
+    // (+ owning identity, assigned name, scheme) in pending_invites and its PRIVATE
+    // half in the hidden, non-exported pending_invite_keys store, and emits ONLY
+    // {invite_id, principal cid, identity name, identity type, eph_pub, scheme, mode}.
+    // Side effect: registers both stores; the CALLER must emit _save_state.
+    // `mode` is recorded in the inviter's OWN pending_invites record (the
+    // authoritative copy, read at leg 2) and mirrored into the blob's advisory $m.
+    fn mint_eph_invite (local: str, local_type: str, assigned: str, mode: a2a_protocol::invite_mode_t) -> ($blob -> bin, $invite_id -> global_id)
     {
         scheme = _crypto_default_scheme_id().
         kp = _crypto_construct_encryption_keypair scheme.
         invite_id = _new_id "ours invite".
         now = (current_transaction_info::get_transaction_time())?.
 
-        pending_invites invite_id -> ($assigned -> assigned, $eph_pub -> (kp $public_key), $scheme -> scheme, $mode -> mode, $created -> now).
+        pending_invites invite_id -> ($local -> local, $assigned -> assigned, $eph_pub -> (kp $public_key), $scheme -> scheme, $mode -> mode, $created -> now).
         pending_invite_keys invite_id -> (kp $secret_key).
 
         my_ad = address_document::get_my_address_document().
         invite is a2a_protocol::invite_eph_t = (
             $d -> invite_id,
             $c -> (my_ad $identity $container_id),
-            $n -> my_name,
+            $l -> local,
+            $t -> local_type,
             $k -> (kp $public_key),
             $v -> scheme,
-            $iv -> invite_current_version,
             $m -> mode
         ).
         return ($blob -> (_write invite), $invite_id -> invite_id).
     }
 
-    // $mode (core 0.13, OPTIONAL enum): $public for a perpetual reusable invite
-    // you can post openly, or $one_time for the historical behavior. Absent ⇒
-    // one-time is the compatibility-preserving default and the safe one: every
-    // existing caller keeps minting exactly the invite it minted before. Because
-    // this is a closed ADAPT enum, any other present value is rejected at the API
-    // boundary rather than silently selecting a mode.
-    trn generate_invite _:($name -> name: str+, $mode -> mode_ref: a2a_protocol::invite_mode_t+)
+    // $identity: the exposed identity that invites (NAME_NOT_EXPOSED otherwise).
+    // $name (OPTIONAL): the contact name to assign to the redeemer.
+    // $mode (OPTIONAL enum): $public for a perpetual reusable invite you can post
+    // openly, or $one_time (the default). Any other present value is rejected at
+    // the API boundary because invite_mode_t is a closed enum.
+    trn generate_invite _:($identity -> identity: str, $name -> name: str+, $mode -> mode_ref: a2a_protocol::invite_mode_t+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        // Empty string is the "no assigned name" sentinel: accept_contact then
-        // registers the joiner under its self-announced name instead.
+        local_type = require_exposed identity.
+        // Empty string is the "no assigned name" sentinel: leg 2 then registers
+        // the redeemer under its own identity name instead.
         assigned = (name == NIL ?? "" ; name?).
         mode is a2a_protocol::invite_mode_t = (mode_ref == NIL ?? a2a_protocol::invite_mode_one_time ; mode_ref?).
         // A PUBLIC invite with an assigned name is a contradiction worth refusing
         // rather than silently resolving: the assigned name would be applied to
-        // EVERY redeemer, so a hundred strangers would all land in the book under
-        // one name and overwrite each other's entry. Public invites always register
-        // redeemers under the name they announce.
+        // EVERY redeemer. Public invites always register redeemers under the name
+        // they announce.
         abort "A public invite cannot pre-assign a contact name — every redeemer would be registered under it. Omit `name` for a public invite." when mode == a2a_protocol::invite_mode_public && assigned != "".
-        minted = mint_eph_invite assigned mode.
+        minted = mint_eph_invite identity local_type assigned mode.
         return transaction::success [
             _return_data (
                 $invite     -> (minted $blob),
                 $invite_id  -> (minted $invite_id),
+                $identity   -> identity,
                 $peer_name  -> assigned,
                 $mode       -> mode,
                 // A public invite is never consumed, so revocation is the ONLY way
@@ -1411,10 +1483,11 @@ library a2a_messaging loads libraries
     // private half lives in the hidden store this never reads.
     trn readonly list_invites _
     {
-        out is (global_id ->> ($assigned -> str, $mode -> a2a_protocol::invite_mode_t, $created -> time+)) = (,).
+        out is (global_id ->> ($local -> str, $assigned -> str, $mode -> a2a_protocol::invite_mode_t, $created -> time+)) = (,).
         sc pending_invites -- (iid -> rec)
         {
             out iid -> (
+                $local -> (rec $local),
                 $assigned -> (rec $assigned),
                 $mode -> (a2a_protocol::normalize_invite_mode (rec $mode)),
                 $created -> (rec $created)
@@ -1435,15 +1508,19 @@ library a2a_messaging loads libraries
     // the leg-3 handler for why encrypted_channel cannot carry it). Disclosure order
     // flips vs the old fat invite — the responder discloses first — see
     // EPHEMERAL_INVITE_PLAN.md §2/§6.
-    trn add_contact _:($invite -> invite_blob: bin, $name -> custom_name: str+)
+    trn add_contact _:($identity -> identity: str, $invite -> invite_blob: bin, $name -> custom_name: str+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
+        local_type = require_exposed identity.
 
         inv = (_read_or_abort invite_blob) safe a2a_protocol::invite_eph_t.
         inviter_cid = inv $c.
-        abort "This invite is your own — you cannot add yourself." when inviter_cid == _get_container_id().
+        // Identities of one principal already talk directly; an invite between
+        // them is refused (this also covers redeeming my own invite).
+        abort "SAME_PRINCIPAL: this invite was minted by an identity of this principal." when inviter_cid == _get_container_id().
         invite_id = inv $d.
-        inviter_name = inv $n.
+        inviter_name = inv $l.
+        inviter_type = inv $t.
         eph_pub_inviter = inv $k.
         scheme = inv $v.
 
@@ -1453,22 +1530,14 @@ library a2a_messaging loads libraries
         // leg-1 "who is connecting" metadata; both halves are dropped at leg 3.
         kpr = _crypto_construct_encryption_keypair scheme.
 
-        // My identity bundle: my AD plus, if I am a delegated role, my chain so the
-        // inviter learns my root linkage symmetrically. All inside the box.
-        // A NIL invite version ($iv) means the inviter predates the invite-version
-        // field (an old node) — down-level my AD to v1 so it accepts my leg-1 bundle.
-        peer_is_v1 = ((inv $iv) == NIL).
-        b = my_identity_bundle_fields peer_is_v1.
-        // The literal sir_payload_v5_t shape: 0.5.0 stamps its wire dialect +
-        // capability ids (SPEC §3/§4). Pre-0.5 inviters ignore both (unknown
-        // fields — shipped, proven behavior).
+        // My identity bundle (sir_payload_v10_t): the principal's AD plus the
+        // redeeming identity's name and actor type. All inside the box.
+        b = my_identity_bundle_fields FALSE.
         payload = _write (
             $ad -> (b $ad),
-            $cert -> (b $cert),
-            $root_profile -> (b $root_profile),
-            $cp_binding -> (b $cp_binding),
             $invite_id -> invite_id,
-            $name -> my_name,
+            $name -> identity,
+            $type -> local_type,
             $pv   -> a2a_versions::wire_version,
             $caps -> (a2a_capabilities::self_cap_ids NIL),
             $command_catalog -> self_command_catalog
@@ -1480,7 +1549,7 @@ library a2a_messaging loads libraries
         contact_name = (custom_name == NIL ?? "" ; custom_name?).
         // Advisory mode from the blob (NIL on a pre-0.13 invite ⇒ one-time).
         redeemed_mode = a2a_protocol::normalize_invite_mode (inv $m).
-        pending_redemptions invite_id -> ($inviter_cid -> inviter_cid, $inviter_name -> inviter_name, $custom_name -> contact_name, $mode -> redeemed_mode).
+        pending_redemptions invite_id -> ($local -> identity, $inviter_cid -> inviter_cid, $inviter_name -> inviter_name, $inviter_type -> inviter_type, $custom_name -> contact_name, $mode -> redeemed_mode).
         pending_redemption_keys invite_id -> (kpr $secret_key).
 
         // BARE send (NOT send_encrypted_tx): the inviter is not registered, so the
@@ -1500,7 +1569,9 @@ library a2a_messaging loads libraries
                 $pending -> contact_name,
                 $invite_id -> invite_id,
                 $container_id -> inviter_cid,
+                $identity -> identity,
                 $inviter_name -> inviter_name,
+                $inviter_type -> inviter_type,
                 // PUBLIC ephemeral key (already on the wire in leg 1) — surfaced so a
                 // caller can correlate the outstanding redemption; carries no secret.
                 $resp_eph_pub -> (kpr $public_key)
@@ -2238,6 +2309,12 @@ library a2a_messaging loads libraries
             joiner_name is str = a2a_versions::sir_joiner_name narrowed.
             contact_name -> (joiner_name == "" ?? (_str sender_id) ; joiner_name).
         }
+        joiner_identity = a2a_versions::sir_joiner_name narrowed.
+        joiner_type = a2a_versions::sir_joiner_type narrowed.
+        local_identity = (rec?) $local.
+        // The identity this invite belongs to must still be exposed (remove_identity
+        // drops its invites, so this only fails on inconsistent state).
+        local_type = require_exposed local_identity.
         reg = register_contact sender_id contact_name.
         contact_name -> (reg $name).
         // Passive version learning (SPEC §3): dialect + piggybacked caps.
@@ -2300,14 +2377,13 @@ library a2a_messaging loads libraries
         peer_is_v1 = (((vb $ad) $version) == 1).
         b = my_identity_bundle_fields peer_is_v1.
         kpi = _crypto_construct_encryption_keypair (rec? $scheme).
-        // The literal cin_payload_v5_t shape ($pv/$caps; this surface never
-        // carried $name). 0.2.0 responders ignore the additions.
+        // cin_payload_v10_t: my AD plus the inviting identity's name and type,
+        // which the redeemer checks against the blob it redeemed.
         leg3_payload = _write (
             $ad -> (b $ad),
-            $cert -> (b $cert),
-            $root_profile -> (b $root_profile),
-            $cp_binding -> (b $cp_binding),
             $invite_id -> invite_id,
+            $name -> local_identity,
+            $type -> local_type,
             $pv   -> a2a_versions::wire_version,
             $caps -> (a2a_capabilities::self_cap_ids NIL),
             $command_catalog -> self_command_catalog
@@ -2333,6 +2409,7 @@ library a2a_messaging loads libraries
         // allocate_contact_name settled on, so the notify reports the name actually
         // stored rather than the one requested.
         actions (_count actions|) -> _notify_agent ($event -> $contact_accepted, $name -> contact_name, $container_id -> sender_id,
+                                                    $identity -> local_identity, $remote_name -> joiner_identity, $remote_type -> joiner_type,
                                                     $via_public_invite -> (invite_mode == a2a_protocol::invite_mode_public)).
         actions (_count actions|) -> _save_state NIL.
         return transaction::success actions.
@@ -2387,6 +2464,10 @@ library a2a_messaging loads libraries
         // D8 cid-bind + PoP self-sig — a forged/inconsistent AD aborts before
         // any write.
         vb = verify_identity_bundle payload sender_id.
+        // The completing identity must be exactly the one the blob named.
+        inviter_identity = a2a_versions::cin_identity_name narrowed.
+        inviter_type = a2a_versions::cin_identity_type narrowed.
+        abort "Completion identity does not match the invite." when inviter_identity != (pend?) $inviter_name || inviter_type != (pend?) $inviter_type.
 
         // --- all gates passed: register + clear the pending redemption ---
         // name: my chosen custom name, else the inviter's invite name, else its cid.
@@ -2419,6 +2500,7 @@ library a2a_messaging loads libraries
         actions is transaction::action::type[] = [].
         sc (reg $actions) -- ( -> a) { actions (_count actions|) -> a. }
         actions (_count actions|) -> _notify_agent ($event -> $contact_added, $name -> contact_name, $container_id -> sender_id,
+                                                    $identity -> ((pend?) $local), $remote_name -> inviter_identity, $remote_type -> inviter_type,
                                                     $via_public_invite -> ((a2a_protocol::normalize_invite_mode ((pend?) $mode)) == a2a_protocol::invite_mode_public)).
         actions (_count actions|) -> _save_state NIL.
         return transaction::success actions.
@@ -4399,6 +4481,7 @@ library a2a_messaging loads libraries
         }
         return (
             $my_name         -> my_name,
+            $exposed_identities -> exposed_identities,
             $contacts        -> contacts,
             $import_renames  -> import_renames,
             $pending_invites -> pending_invites,
@@ -4539,6 +4622,12 @@ library a2a_messaging loads libraries
         // restore only complete public record/key pairs, staged and validated before
         // either runtime map is published. The existing pending_invite_t, minting and
         // wire blob stay unchanged; one-time invites remain transient.
+        // Exposure is principal state: restored before the invites that name it.
+        exposed_identities -> (,).
+        if (data $exposed_identities) != NIL
+        {
+            exposed_identities -> (data $exposed_identities) safe (str ->> str).
+        }
         restored_public_invites is (global_id ->> pending_invite_t) = (,).
         restored_public_invite_keys is (global_id ->> secretkey_encrypt) = (,).
         if (data $public_invites) != NIL && (data $public_invite_keys) != NIL
@@ -4552,6 +4641,7 @@ library a2a_messaging loads libraries
                 abort "Public invite state is missing its matching secret key." when key == NIL.
                 abort "Imported durable invite is not public." when (a2a_protocol::normalize_invite_mode (rec $mode)) != a2a_protocol::invite_mode_public.
                 abort "Imported public invite has an assigned contact name." when (rec $assigned) != "".
+                abort "Imported public invite belongs to an identity that is not exposed." when (exposed_identities (rec $local)) == NIL.
                 abort "Imported public invite uses an unsupported crypto scheme." when (rec $scheme) != _crypto_default_scheme_id().
                 abort "Imported public invite keypair does not match." when _crypto_get_key_id key? != _crypto_get_key_id (rec $eph_pub).
                 restored_public_invites iid -> rec.

@@ -192,13 +192,13 @@ library a2a_versions loads library a2a_protocol
         $pv           -> int,
         $caps         -> str[]+
     ).
+    // Current (principal) shape: the redeeming identity's name AND actor type;
+    // the hierarchy slots are gone.
     metadef sir_payload_v10_t: (
         $ad           -> any,
-        $cert         -> bin+,
-        $root_profile -> bin+,
-        $cp_binding   -> bin+,
         $invite_id    -> global_id,
         $name         -> str,
+        $type         -> str,
         $pv           -> int,
         $caps         -> str[]+,
         $command_catalog -> str+
@@ -231,6 +231,7 @@ library a2a_versions loads library a2a_protocol
         if (raw $ad) == NIL || is_str (raw $invite_id) != TRUE { return FALSE. }
         if reg >= 3 && is_str (raw $name) != TRUE { return FALSE. }
         if reg >= 5 && is_int (raw $pv) != TRUE { return FALSE. }
+        if reg >= 10 && is_str (raw $type) != TRUE { return FALSE. }
         if reg >= 10 && (raw $command_catalog) != NIL && is_str (raw $command_catalog) != TRUE { return FALSE. }
         return TRUE.
     }
@@ -283,6 +284,16 @@ library a2a_versions loads library a2a_protocol
         return "".
     }
 
+    // The redeeming identity's actor type (current shape only; older branches
+    // carry none and return ""). Stored exactly as sent — no registry, no
+    // rewriting of custom values.
+    fn sir_joiner_type (input: any) -> str
+    {
+        raw = input as any.
+        if sir_version_of raw >= 10 { return ((raw safe sir_payload_v10_t) $type). }
+        return "".
+    }
+
     // Versioned $caps accessor (M2 pattern: re-cast from raw per version —
     // never read version fields off the union binding): v5 carries $caps
     // (nullable); every earlier version has no such field — empty list.
@@ -306,7 +317,8 @@ library a2a_versions loads library a2a_protocol
 
     // ========================================================================
     // REGISTRY "cin" — complete_invite, leg-3 boxed identity bundle.
-    // Never gained $name; v5 adds $pv/$caps and v10 adds the catalog.
+    // v5 adds $pv/$caps; the current v10 shape carries the inviting identity's
+    // $name and $type (checked against the invite blob) and the catalog.
     // ========================================================================
     metadef cin_payload_v2_t: (
         $ad           -> any,
@@ -326,10 +338,9 @@ library a2a_versions loads library a2a_protocol
     ).
     metadef cin_payload_v10_t: (
         $ad           -> any,
-        $cert         -> bin+,
-        $root_profile -> bin+,
-        $cp_binding   -> bin+,
         $invite_id    -> global_id,
+        $name         -> str,
+        $type         -> str,
         $pv           -> int,
         $caps         -> str[]+,
         $command_catalog -> str+
@@ -349,6 +360,7 @@ library a2a_versions loads library a2a_protocol
     {
         if (raw $ad) == NIL || is_str (raw $invite_id) != TRUE { return FALSE. }
         if reg >= 5 && is_int (raw $pv) != TRUE { return FALSE. }
+        if reg >= 10 && (is_str (raw $name) != TRUE || is_str (raw $type) != TRUE) { return FALSE. }
         if reg >= 10 && (raw $command_catalog) != NIL && is_str (raw $command_catalog) != TRUE { return FALSE. }
         return TRUE.
     }
@@ -388,6 +400,20 @@ library a2a_versions loads library a2a_protocol
             if c != NIL { return c?. }
         }
         return [].
+    }
+
+    // The inviting identity's name and actor type (current shape only).
+    fn cin_identity_name (input: any) -> str
+    {
+        raw = input as any.
+        if cin_version_of raw >= 10 { return ((raw safe cin_payload_v10_t) $name). }
+        return "".
+    }
+    fn cin_identity_type (input: any) -> str
+    {
+        raw = input as any.
+        if cin_version_of raw >= 10 { return ((raw safe cin_payload_v10_t) $type). }
+        return "".
     }
 
     fn cin_catalog (input: any) -> str+
