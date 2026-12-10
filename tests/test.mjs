@@ -1031,11 +1031,10 @@ async function main() {
   console.log('\n=== RM removed surfaces are unroutable ===');
   {
     const X = mk('X'); await mkPacket(X, 'rm-surface-01'); await sleep(800);
-    // Returns the first error line when the call fails, '' when it succeeds. A
-    // handler-level abort (e.g. "No control plane is bound.") would mean the
-    // entry point still exists, so it is distinguished from "no such transaction".
-    const handlerAbort = /control plane|monitoring|proxy|root|delegat|introduc|Unauthorized|Only /i;
-    const abortedInHandler = (err, name) => handlerAbort.test(err.split(name).join('').split(name.split('::').pop()).join(''));
+    // Returns the first error line when the call fails, '' when it succeeds. The
+    // assertion requires the runtime's own missing-transaction diagnostic for THIS
+    // exact name, so a parameter/cast error or a handler abort cannot pass.
+    const unroutable = (err, name) => err.includes(`Transaction ${name} is not valid for this container`);
     const gone = async (name, args, readonly) => {
       try {
         if (readonly) ro(X, name, args); else await mutate(X, name, args);
@@ -1045,7 +1044,7 @@ async function main() {
     for (const name of ['::a2a_messaging::list_contact_roots', '::a2a_messaging::get_monitoring_status',
                         '::a2a_messaging::get_app_config']) {
       const err = await gone(name, undefined, true);
-      ok(err !== '' && !abortedInHandler(err, name), `RM: readonly ${name} no longer exists (${err})`);
+      ok(unroutable(err, name), `RM: readonly ${name} no longer exists (${err})`);
     }
     for (const [name, args] of [
       ['::a2a_messaging::set_proxy_pending', { code: '123456', proxy: X.cid }],
@@ -1057,8 +1056,7 @@ async function main() {
       ['::a2a_messaging::host_clear_child_monitoring', {}],
     ]) {
       const err = await gone(name, args, false);
-      ok(err !== '' && !/timed out/.test(err) && !abortedInHandler(err, name),
-        `RM: ${name} no longer exists (${err})`);
+      ok(unroutable(err, name), `RM: ${name} no longer exists (${err})`);
     }
     ok(!/delegation_cert|root_profile|contact_roots|monitoring_proxy|app_config/.test(ro(X, '::actor::export_state', undefined).Visualize()),
       'RM: exported core state carries no hierarchy/monitoring/config fields');
