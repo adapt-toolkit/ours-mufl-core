@@ -85,11 +85,6 @@ async function main() {
   ok(!T(g('cin.v10et.ok')) && g('cin.v10et.code') === 'payload_shape_unrecognized', 'cin v10 with an EMPTY $type: shape error-as-data');
   ok(!T(g('cin.old.ok')) && g('cin.old.code') === 'peer_version_unsupported', 'cin below floor: error-as-data');
 
-  console.log('=== corpus: registry rst (v2/v5 + floor) ===');
-  ok(T(g('rst.v2.ok')), 'rst v2: ok');
-  ok(T(g('rst.v5.ok')), 'rst v5: ok');
-  ok(T(g('rst.v10.ok')) && /\"ping\"/.test(g('rst.v10.catalog')), 'rst v10: opaque command catalog preserved');
-  ok(!T(g('rst.old.ok')) && g('rst.old.code') === 'peer_version_unsupported', 'rst below floor: error-as-data');
 
   console.log('=== corpus: registry acc (v2/v3 + floor) ===');
   ok(T(g('acc.v2.ok')) && g('acc.v2.name') === '', 'acc v2: ok, joiner_name empty (cid fallback branch)');

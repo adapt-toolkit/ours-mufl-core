@@ -30,7 +30,6 @@ export default withMermaid(defineConfig({
         { text: 'How to read these diagrams', link: '/workflows/' },
         { text: 'Contact exchange (invite)', link: '/workflows/contact-exchange' },
         { text: 'Send & receive messages', link: '/workflows/messaging' },
-        { text: 'Contact restore', link: '/workflows/contact-restore' },
 
       ]}],
       '/guide/': [{ text: 'Build your own app', items: [

@@ -40,4 +40,4 @@ Source: [`README.md`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/
 
 - [Identity](./identity.md) — address documents and bundle verification
 - [Invites & contacts](./invites-and-contacts.md) — ephemeral-key invite and redeem flow
-- [Messaging](./messaging.md) — send, receive, and contact-restore
+- [Messaging](./messaging.md) — send and receive

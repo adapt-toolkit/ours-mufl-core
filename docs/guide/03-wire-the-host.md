@@ -16,7 +16,7 @@ Four things every host actor must get right:
    A peer's `send_message` delivers to `::actor::receive_message`, so your application
    must carry that name and ship a one-line shim that delegates to
    `a2a_messaging::handle_receive_message`. All newer inbound legs (invite redeem,
-   files, restore) are library-routed and need no shim.
+   files) are library-routed and need no shim.
 2. **Init wiring.** `key_storage`, `encrypted_channel`, and `a2a_messaging` each take an
    `init` call in your actor's `hidden` block: the first two need the `_read_or_abort`
    deserialization primitive; `a2a_messaging::init` additionally takes your storage
@@ -149,6 +149,6 @@ Success markers:
 - Compiler ends with `SAVED TO FILE: <…muflo>`.
 - `ls *.muflo` shows exactly one unit (a new hash — the old one is gone).
 
-For what the hooks feed into — deferred sends, degraded contacts, restore — see
+For what the hooks feed into — sends, receives, and contacts without an address document — see
 [Messaging](../how-it-works/messaging.md). Next:
 [04 · Connect & message](./04-connect-and-message.md).

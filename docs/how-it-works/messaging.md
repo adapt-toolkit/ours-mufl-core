@@ -9,8 +9,7 @@ Module description: [`README.md`](https://github.com/adapt-toolkit/ours-mufl-cor
 — "Contact and messaging transactions (generate invite, add/remove contact, send message, send
 file, inbound receive)."
 
-Sequence diagrams: [Send & receive messages](../workflows/messaging.md) and
-[Contact restore](../workflows/contact-restore.md).
+Sequence diagram: [Send & receive messages](../workflows/messaging.md).
 
 ## Outbound
 
@@ -21,7 +20,8 @@ Sequence diagrams: [Send & receive messages](../workflows/messaging.md) and
 - **`send_file`** — sends binary data with a `$filename` and optional `$mime`. Files and text
   messages share the same `wire_id` namespace; a reply pointer can reference either.
 
-Both fail if the contact has no registered address document (see Contact-restore below).
+Both abort with `Contact has no address document.` if the contact has no registered address
+document (see below).
 
 ## Inbound
 
@@ -41,15 +41,12 @@ contact state. `encrypted_channel` resolves the peer's encryption key from `peer
 send. `peer_ads` entries survive code upgrades because `import_core_state` replays each stored
 address document through `process_address_document` — no re-handshake is needed.
 
-## Contact-restore across breaking changes
+## Contacts without an address document
 
-If a migration carries `contacts` but drops `peer_ads` for a contact, that contact becomes a
-**DEGRADED contact** (cid present, no address document). `send_message` to a degraded contact
-queues the message and fires a `request_contact_restore` handshake to re-fetch the peer's
-address document. Once the peer's AD is re-established, queued messages flush automatically.
-
-`send_file` to a degraded contact fails fast with an explicit error — binary payloads are not
-queued. `send_message` toward the same contact will queue and drive the restore.
+There is no contact-restore handshake and no deferred message queue. If a contact has no address
+document in `peer_ads` (for example, after a migration that dropped it), `send_message` and
+`send_file` abort with `Contact has no address document.` and send nothing. Re-establish the
+contact with a fresh invite.
 
 See [Identity](./identity.md) for the address document and key structure that
 `encrypted_channel` depends on.

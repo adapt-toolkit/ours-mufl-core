@@ -33,11 +33,18 @@ library a2a_protocol loads library
     //   (OOB)  inviter ─► responder : invite_eph_t (this shape)
     //   leg 1  responder ─► inviter : submit_invite_response (BARE send; a box to
     //          eph_pub_inviter) — cleartext envelope:
-    //            { $invite_id -> global_id, $epk -> publickey_encrypt /*responder eph pub*/,
+    //            { $invite_id -> global_id, $attempt -> global_id /*redemption attempt*/,
+    //              $epk -> publickey_encrypt /*responder eph pub*/,
     //              $v -> int /*scheme*/, $data -> crypto_message }
+    //          $attempt is minted fresh per add_contact; the responder keys its
+    //          pending_redemptions / pending_redemption_keys by it (each record holds
+    //          its $invite_id), so concurrent redemptions of one invite never collide.
+    //          Leg 2 refuses a missing $attempt before consuming the invite.
     //   leg 3  inviter ─► responder : complete_invite (ALSO a BARE send; a box to the
     //          RESPONDER's eph pub from leg 1 — it cannot ride encrypted_channel because
-    //          the responder has not registered the inviter yet). Same envelope shape.
+    //          the responder has not registered the inviter yet). Same envelope shape;
+    //          $attempt echoes leg 1's value, and the responder requires it to name a
+    //          pending redemption whose $invite_id equals the envelope's $invite_id.
     //   Both boxes' `data` decrypt to the identity bundle of the acting identity:
     //            { $ad -> t_address_document /*the principal's AD*/,
     //              $name -> str /*identity name*/, $type -> str /*actor type*/,
@@ -45,7 +52,7 @@ library a2a_protocol loads library
     //   The redeemer checks that leg 3's $name/$type equal this blob's $l/$t.
     //   After leg 3, both sides hold the other's verified AD and encrypted_channel
     //   resumes for all subsequent send_message traffic.
-    //   $d invite_id (correlates leg-1 to the stored eph privkey; single-use)
+    //   $d invite_id (inviter side: correlates leg 1 to the stored eph privkey; single-use)
     //   $c inviter principal container_id (routing target + identity pin)
     //   $l inviting identity name   $t inviting identity actor type (free-form,
     //      descriptive only — nothing authorizes off it)

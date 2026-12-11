@@ -25,7 +25,7 @@ broker holds the pending message.
 - **Encrypted-channel send** (`encrypted_channel::send_encrypted_tx`) — the normal path between
   registered contacts; requires the peer's address document in `peer_ads`.
 - **Bare send** (`transaction::action::send`) — used only when the peer is *not yet* (or no
-  longer) resolvable as a contact: the invite redeem legs and the contact-restore legs. Payload
+  longer) resolvable as a contact: the invite redeem legs. Payload
   confidentiality then comes from a box to an ephemeral key carried in the flow itself, and the
   framework signs every envelope, so the receiver still authenticates the sender.
 
@@ -40,7 +40,6 @@ mid-handshake, so a crash restores to the last stable point).
 |----------|----------------|
 | [Contact exchange](./contact-exchange.md) | `generate_invite` → `add_contact` → the three redeem legs |
 | [Send & receive messages](./messaging.md) | `send_message` / `receive_message`, `send_file` / `receive_file`, storage hooks |
-| [Contact restore](./contact-restore.md) | self-healing a degraded contact: restore legs 0–2 + `flush_deferred` |
 | [Notifications](./notifications.md) | `notify_register` → `notify_issue_tokens` → `send_notification` / `post_notification`, mute/rotate/revoke |
 
 All flows were traced from

@@ -38,7 +38,7 @@ library a2a_versions loads library a2a_protocol
     // which the receipts gate uses to self-heal stale-caps contacts (see
     // a2a_messaging::receipt_gate). Correcting an under-bump: 0.7.0 initially
     // shipped still stamping 5, which left pre-receipts contacts permanently
-    // gated (caps only re-learn on invite/restore legs — the owner-reported
+    // gated (caps only re-learn on invite legs — the owner-reported
     // single-tick bug).
     // 8: the e2e surface (e2e_signed_message) registered in 0.8 — a peer whose
     // learned dialect is >= 8 is KNOWN to parse the E2E signed-message envelope,
@@ -109,7 +109,7 @@ library a2a_versions loads library a2a_protocol
     //   "payload_shape_unrecognized" — matches no registered version >= floor
     metadef version_error_t: (
         $code          -> str,
-        $surface       -> str,   // registry id: "sir" | "cin" | "rst" | "acc" | ...
+        $surface       -> str,   // registry id: "sir" | "cin" | "acc" | ...
         $message       -> str,   // human-readable, render-ready
         $peer_version  -> int,   // as read/inferred by the discriminator
         $min_supported -> int,
@@ -423,99 +423,6 @@ library a2a_versions loads library a2a_protocol
     {
         raw = input as any.
         if cin_version_of raw >= 10 { return (raw safe cin_payload_v10_t) $command_catalog. }
-        return NIL.
-    }
-
-    // ========================================================================
-    // REGISTRY "rst" — contact-restore boxed identity bundles (legs 1 and 2,
-    // submit_restore_response / complete_restore). Same bundle as cin with
-    // $rid instead of $invite_id; v5 adds $pv/$caps.
-    // ========================================================================
-    metadef rst_payload_v2_t: (
-        $ad           -> any,
-        $cert         -> bin+,
-        $root_profile -> bin+,
-        $cp_binding   -> bin+,
-        $rid          -> global_id
-    ).
-    metadef rst_payload_v5_t: (
-        $ad           -> any,
-        $cert         -> bin+,
-        $root_profile -> bin+,
-        $cp_binding   -> bin+,
-        $rid          -> global_id,
-        $pv           -> int,
-        $caps         -> str[]+
-    ).
-    metadef rst_payload_v10_t: (
-        $ad           -> any,
-        $cert         -> bin+,
-        $root_profile -> bin+,
-        $cp_binding   -> bin+,
-        $rid          -> global_id,
-        $pv           -> int,
-        $caps         -> str[]+,
-        $command_catalog -> str+
-    ).
-    metadef rst_payload_t: rst_payload_v10_t || rst_payload_v5_t || rst_payload_v2_t.
-    metadef rst_versions_t: [rst_payload_v2_t, rst_payload_v5_t, rst_payload_v10_t].
-    rst_max_version = 10.
-
-    fn rst_version_of (raw: any) -> int
-    {
-        pv = peer_pv raw.
-        return (pv != 0 ?? pv ; 2).
-    }
-
-    fn rst_shape_ok (raw: any, reg: int) -> bool
-    {
-        if (raw $ad) == NIL || is_str (raw $rid) != TRUE { return FALSE. }
-        if reg >= 5 && is_int (raw $pv) != TRUE { return FALSE. }
-        if reg >= 10 && (raw $command_catalog) != NIL && is_str (raw $command_catalog) != TRUE { return FALSE. }
-        return TRUE.
-    }
-
-    metadef rst_narrowed_t: ($ok -> bool, $payload -> any, $err -> version_error_t+).
-
-    fn try_narrow_rst (raw: any) -> rst_narrowed_t
-    {
-        v = rst_version_of raw.
-        if v < min_wire_version
-        {
-            return ($ok -> FALSE, $payload -> NIL, $err -> too_old_error "rst" v rst_max_version).
-        }
-        reg = (v >= 10 ?? 10 ; (v >= 5 ?? 5 ; 2)).
-        if rst_shape_ok raw reg != TRUE
-        {
-            return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "rst" v rst_max_version).
-        }
-        if reg >= 10 { return ($ok -> TRUE, $payload -> raw safe rst_payload_v10_t, $err -> NIL). }
-        if reg >= 5 { return ($ok -> TRUE, $payload -> raw safe rst_payload_v5_t, $err -> NIL). }
-        return ($ok -> TRUE, $payload -> raw safe rst_payload_v2_t, $err -> NIL).
-    }
-
-    fn narrow_rst (raw: any) -> any
-    {
-        r = try_narrow_rst raw.
-        if (r $ok) != TRUE { abort ((r $err)? $message) when TRUE. }
-        return (r $payload)?.
-    }
-
-    fn rst_caps (input: any) -> str[]
-    {
-        raw = input as any.
-        if (rst_version_of raw) >= 5
-        {
-            c = (raw safe rst_payload_v5_t) $caps.
-            if c != NIL { return c?. }
-        }
-        return [].
-    }
-
-    fn rst_catalog (input: any) -> str+
-    {
-        raw = input as any.
-        if rst_version_of raw >= 10 { return (raw safe rst_payload_v10_t) $command_catalog. }
         return NIL.
     }
 

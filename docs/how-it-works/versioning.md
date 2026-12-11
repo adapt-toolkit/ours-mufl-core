@@ -86,8 +86,8 @@ changes an existing gate. Bump it **only** when a wire surface registers a new v
 type — not on every release.
 
 Peers' dialects are learned passively into `a2a_messaging::contact_pv` (and their
-advertised capability ids into `contact_caps`, from the `$caps` piggyback on the invite/
-restore bundles) — no handshake round-trip. Both gate feature selection and diagnostics
+advertised capability ids into `contact_caps`, from the `$caps` piggyback on the invite
+bundles) — no handshake round-trip. Both gate feature selection and diagnostics
 only, **never authorization**.
 
 ### Errors as data — old peers never crash

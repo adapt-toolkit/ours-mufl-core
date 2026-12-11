@@ -27,10 +27,8 @@ sequenceDiagram
         Note over P: check encrypted - sender from envelope $from -<br/>contact lookup gives $sender_name (NIL if unknown)
         Note over P: on_message_received hook - the app decides<br/>storage or rejection of an unknown sender
         P-->>PH: app-hook actions (store, notify)
-    else degraded contact (no peer address document)
-        Note over S: queue in deferred_msgs (cap 50 per contact)
-        S->>P: request_contact_restore - see the contact-restore flow
-        S-->>SH: $deferred TRUE, $queued
+    else no peer address document
+        Note over S: abort "Contact has no address document." - nothing sent
     end
 ```
 
@@ -45,8 +43,9 @@ messages and files), same hook pattern (`on_file_sent` / `on_file_received`), an
 rides `::a2a_messaging::receive_file` (`receive_file_tx`, a library-routed name — no legacy
 shim). One deliberate difference:
 
-- **No queueing**: `send_file` to a degraded contact aborts fast with an explicit error instead
-  of queueing bulk binary; a `send_message` to the same contact queues and drives the restore.
+- **Binary payload**: `send_file` carries `$filename`, optional `$mime` and `$data`. Like
+  `send_message`, it aborts with `Contact has no address document.` when the peer has no
+  address document; neither send queues.
 
 ## Reading, receipts, and reply threading
 

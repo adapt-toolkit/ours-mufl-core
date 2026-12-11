@@ -42,7 +42,7 @@ See [Capabilities & control](../how-it-works/capabilities-and-control.md).
 **hidden state**
 A MUFL field declared `hidden` that only code inside the declaring library can write. Used in
 `a2a_messaging.mm` for transient state that no app or other library may assign directly (for
-example the staged end-to-end session restore).
+example the per-attempt redemption keys in `pending_redemption_keys`).
 
 **invite leg**
 One step of the invite redeem flow (OOB transfer, leg 1, leg 2, leg 3). Leg 1 is the responder's

@@ -44,10 +44,6 @@ library a2a_messaging loads libraries
     // See submit_invite_response / complete_invite below.
     submit_invite_response_tx = "::a2a_messaging::submit_invite_response".
     complete_invite_tx        = "::a2a_messaging::complete_invite".
-    // contact-restore wire names (LIBRARY-routed, new surface — no ::actor:: shims).
-    request_contact_restore_tx = "::a2a_messaging::request_contact_restore".
-    submit_restore_response_tx = "::a2a_messaging::submit_restore_response".
-    complete_restore_tx        = "::a2a_messaging::complete_restore".
     // core 0.7.0 receipts inbound (LIBRARY-routed, new surface, no legacy
     // listeners; reachable only behind positive core.receipts.* caps).
     receive_receipt_tx         = "::a2a_messaging::receive_receipt".
@@ -83,14 +79,10 @@ library a2a_messaging loads libraries
     // migration contract). Bump ONLY on a breaking blob-shape change, together
     // with a migration from the previous stamp.
     core_format_version = 1.
-    // Give up re-requesting a restore after this many attempts per contact (the
-    // host sweep re-fires on its GC cadence; a peer that upgraded and came back
-    // online answers on the first post-upgrade attempt).
-    restore_max_attempts = 30.
-    // Per-contact cap on messages queued while its keys are being restored.
+    // Per-contact cap on messages queued during an E2E migration commit window.
     deferred_msgs_cap = 50.
     // core 0.9.0: give up re-driving a per-contact E2E migration after this many
-    // host-sweep attempts (mirrors restore_max_attempts). Exhaustion surfaces a
+    // host-sweep attempts. Exhaustion surfaces a
     // $migration_stalled notify and KEEPS the FSM state — legacy still flows in
     // offered/acknowledged; committed keeps queueing — nothing silently downgrades.
     mig_max_attempts = 30.
@@ -247,24 +239,10 @@ library a2a_messaging loads libraries
     // completion. Leg 1 carries $attempt; the inviter echoes it in leg 3's envelope.
     metadef pending_redemption_t: ($invite_id -> global_id, $local -> str, $inviter_cid -> global_id, $inviter_name -> str, $inviter_type -> str, $custom_name -> str, $mode -> a2a_protocol::invite_mode_t+).
     pending_redemptions is (global_id ->> pending_redemption_t) = (,).
-    // contact-restore (spec 2026-07-01): a DEGRADED contact is derivable state —
-    // cid present in `contacts`, absent from `peer_ads` (e.g. a breaking-change
-    // migration carried the contact but dropped its address document). These
-    // stores drive the self-heal handshake; see request_contact_restore below.
-    // Requester side, keyed by the TARGET cid. Non-secret half (the eph PRIVATE
-    // key lives in the hidden pending_restore_keys, INV-4).
-    metadef pending_restore_t: ($rid -> global_id, $eph_pub -> publickey_encrypt, $scheme -> int, $attempts -> int, $created -> time).
-    pending_restores is (global_id ->> pending_restore_t) = (,).
-    // Responder side, keyed by the REQUESTER cid — at most ONE outstanding reply
-    // per requester (bounded by the contacts set; a newer request replaces it).
-    metadef restore_reply_t: ($rid -> global_id, $scheme -> int, $created -> time).
-    pending_restore_replies is (global_id ->> restore_reply_t) = (,).
-    // Messages queued toward a degraded contact, flushed (host-driven,
-    // flush_deferred) once its AD is re-established. Plain data — EXPORTED.
+    // A message queued during an E2E migration commit window (mig_deferred).
     // $message_kind is nullable only for import compatibility with pre-v10
     // exported queues; every newly queued entry writes it explicitly.
     metadef deferred_msg_t: ($text -> str, $wire_id -> str, $reply_to -> a2a_protocol::reply_ref_t+, $date -> time, $message_kind -> a2a_protocol::message_kind_t+).
-    deferred_msgs is (global_id ->> deferred_msg_t[]) = (,).
 
     // ---- core 0.9.0: per-connection E2E migration FSM (spec §5) -----------
     // ABSENCE = legacy (pre-migration, or the peer is not yet capable). Every
@@ -402,12 +380,6 @@ library a2a_messaging loads libraries
         // by the per-redemption ATTEMPT id, like pending_redemptions.
         pending_redemption_keys is (global_id ->> secretkey_encrypt) = (,).
 
-        // contact-restore ephemeral PRIVATE keys — same INV-4 treatment as the
-        // invite stores: hidden AND never exported; consumed with their public-half
-        // records on the first valid completion. Requester side keyed by target cid,
-        // responder side keyed by requester cid.
-        pending_restore_keys is (global_id ->> secretkey_encrypt) = (,).
-        pending_restore_reply_keys is (global_id ->> secretkey_encrypt) = (,).
 
         _read_or_abort is (bin->any) = fn (_: bin) { abort "_read_or_abort is unset in a2a_messaging (call a2a_messaging::init)." when TRUE. }
 
@@ -647,13 +619,12 @@ library a2a_messaging loads libraries
         ].
     }
 
-    // ---- shared identity-bundle helpers (invite legs + contact-restore legs) ----
+    // ---- shared identity-bundle helpers (invite legs + migration legs) ----
     // My identity bundle payload fields: my AD. The caller appends its own
-    // correlation id ($invite_id or $rid) and _write's the record.
+    // correlation id and _write's the record.
     // peer_is_v1 (NULLABLE): TRUE emits a v1 (down-levelled, bundle-less) address
     // document so an older peer accepts it; NIL/FALSE emits the current AD. The
-    // invite/handshake down-level sites pass a computed bool; the contact-restore
-    // sites pass NIL (unchanged behaviour). The legacy hierarchy slots
+    // invite/handshake down-level sites pass a computed bool. The legacy hierarchy slots
     // ($cert/$root_profile/$cp_binding) are always NIL until the wire-12 reshape.
     fn my_identity_bundle_fields (peer_is_v1: bool+) -> ($ad -> address_document_types::t_address_document, $cert -> bin+, $root_profile -> bin+, $cp_binding -> bin+)
     {
@@ -1239,7 +1210,7 @@ library a2a_messaging loads libraries
     }
 
     // HYBRID GATE (stale-caps self-heal): capability ids are exchanged only on
-    // invite/restore bundle legs, so a contact paired PRE-receipts keeps its
+    // invite bundle legs, so a contact paired PRE-receipts keeps its
     // old caps forever unless re-paired — which froze receipts off for every
     // existing contact after the 0.7 update (owner-reported single-tick bug).
     // Rule: if the peer's learned caps express ANY receipts opinion, follow
@@ -1593,31 +1564,6 @@ library a2a_messaging loads libraries
         ].
     }
 
-    // Mint (or RE-mint) a restore request toward a degraded contact: fresh
-    // ephemeral keypair + correlation id, REPLACING any outstanding attempt (the
-    // superseded eph key makes a stale leg-1 reply fail both the rid check and
-    // the unbox). Returns the bare signed send action (leg 0); #77 signs every
-    // envelope, so the receiver authenticates us from the envelope alone. The
-    // CALLER emits _save_state.
-    fn begin_contact_restore (target: global_id) -> transaction::action::type[]
-    {
-        attempts is int = 0.
-        prev = pending_restores target.
-        if prev != NIL { attempts -> (prev? $attempts). }
-        scheme = _crypto_default_scheme_id().
-        kp = _crypto_construct_encryption_keypair scheme.
-        rid = _new_id "ours restore".
-        now = (current_transaction_info::get_transaction_time())?.
-        pending_restores target -> ($rid -> rid, $eph_pub -> (kp $public_key), $scheme -> scheme, $attempts -> attempts + 1, $created -> now).
-        pending_restore_keys target -> (kp $secret_key).
-        return [
-            transaction::action::send target (
-                $name -> request_contact_restore_tx,
-                $targ -> ($rid -> rid, $epk -> (kp $public_key), $v -> scheme, $pv -> a2a_versions::wire_version)
-            )
-        ].
-    }
-
     // $reply_to is optional: when set, it points at the message this one
     // replies to (its stamped wire id + an optional sentence index). Every
     // message gets a fresh stringified wire id — the stable, cross-side handle
@@ -1635,32 +1581,17 @@ library a2a_messaging loads libraries
         sent_date = (current_transaction_info::get_transaction_time())?.
         wire_id = _str (_new_id "ours message").
 
-        // DEGRADED contact (known cid, no address document — e.g. a breaking-change
-        // migration dropped peer_ads): queue the message and (re)issue a restore
-        // request instead of failing the send. flush_deferred (host-driven, fired
-        // on the $contact_restored notify) drains the queue once the peer's AD is
-        // re-established.
-        if (peer_ads target_id) == NIL
-        {
-            q is deferred_msg_t[] = [].
-            cur = deferred_msgs target_id.
-            if cur != NIL { q -> cur?. }
-            abort "Deferred queue for this contact is full (" + (_str deferred_msgs_cap) + ") — contact restore still pending." when (_count q|) >= deferred_msgs_cap.
-            q (_count q|) -> ($text -> text, $wire_id -> wire_id, $reply_to -> reply_to, $date -> sent_date, $message_kind -> message_kind).
-            deferred_msgs target_id -> q.
-            actions is transaction::action::type[] = begin_contact_restore target_id.
-            actions (_count actions|) -> _return_data ($sent_to -> target_id, $wire_id -> wire_id, $deferred -> TRUE, $queued -> (_count q|)).
-            actions (_count actions|) -> _save_state NIL.
-            return transaction::success actions.
-        }
+        // Every contact carries its peer address document (no migration or
+        // old-state import can produce one without it).
+        abort "Contact has no address document." when (peer_ads target_id) == NIL.
 
         // Phase D §5.6 — APP-DATA traffic barrier. Consult the route BEFORE the box send
         // (core is the single routing authority; the daemon obeys the verdict for its e2e
         // app-send path). Every non-legacy verdict is DATA, never an abort, never a silent box.
         route = e2e_route target_id.
         if route == "migrating"
-        {   // initiator commit window: QUEUE in mig_deferred (distinct from the restore
-            // deferred_msgs), preserving per-contact order; flushed E2E on active. Bounded.
+        {   // initiator commit window: QUEUE in mig_deferred, preserving per-contact
+            // order; flushed E2E on active. Bounded.
             mq is deferred_msg_t[] = [].
             mcur = mig_deferred target_id.
             if mcur != NIL { mq -> mcur?. }
@@ -1735,10 +1666,7 @@ library a2a_messaging loads libraries
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
         target_id = resolve_contact contact_ref.
-        // Files do NOT queue (bulk binary); fail fast with the real reason instead
-        // of an opaque channel error. send_message toward this contact will queue
-        // and drive the restore.
-        abort "Contact \"" + contact_ref + "\" is awaiting key restore (degraded) — retry the file after a message to it is delivered." when (peer_ads target_id) == NIL.
+        abort "Contact has no address document." when (peer_ads target_id) == NIL.
         sent_date = (current_transaction_info::get_transaction_time())?.
         wire_id = _str (_new_id "ours file").
         mime_s is str = "".
@@ -1795,7 +1723,7 @@ library a2a_messaging loads libraries
     // emit only on POSITIVE evidence that the peer understands the transaction
     // (it advertises core.contact.removal), with the caps-silent fallback of a
     // learned dialect >= 9 so two upgraded peers self-heal without re-pairing
-    // (contact_caps only refreshes on invite/restore legs, contact_pv on every
+    // (contact_caps only refreshes on invite legs, contact_pv on every
     // stamped message — the exact stale-caps hole the receipts single-tick bug hit).
     // A pre-0.13 peer therefore never receives an unknown control transaction.
     // REG-6: this gates EMISSION only, never authorization.
@@ -1824,7 +1752,7 @@ library a2a_messaging loads libraries
     // EXPLICIT DROP-LIST: every store below is named literally. It is NOT derived by
     // iterating `contacts` and keeping what matches, because such a keep-list would
     // also delete the entries of peers who are legitimately mid-handshake (pending
-    // redemptions, in-flight restores, migration FSM entries for a contact not yet
+    // redemptions, migration FSM entries for a contact not yet
     // registered) — those are keyed by cid but are NOT contacts yet.
     //
     // RETAINED ON PURPOSE — the e2e ANTI-DOWNGRADE PINS (contact_e2e_seen,
@@ -1845,7 +1773,7 @@ library a2a_messaging loads libraries
     // anything to trade the pins for.
     //
     // CLEARED — mig_deferred (queued PLAINTEXT app data, the same class as
-    // deferred_msgs / unacked_e2e, which the pre-existing code already cleared) and
+    // unacked_e2e, which the pre-existing code already cleared) and
     // contact_migration (transient FSM; the migration sweep iterates `contacts`, so
     // an entry for a non-contact is inert either way — this is cleanup, not security).
     //
@@ -1869,10 +1797,6 @@ library a2a_messaging loads libraries
         if contact_command_catalog target_id != NIL { delete contact_command_catalog target_id. }
         if contact_advertised_caps target_id != NIL { delete contact_advertised_caps target_id. }
 
-        // Contact-restore stores too: an orphaned deferred queue would persist in
-        // every export and, on a later RE-ADD of the same peer, the boot/GC sweep
-        // would silently deliver the stale queued messages.
-        if (deferred_msgs target_id) != NIL { delete deferred_msgs target_id. }
         // core 0.11 self-heal stores (review fix): unacked_e2e is EXPORTED plaintext —
         // removal must erase it (delete semantics), and a later re-add of the same cid
         // must never redrive removed-era messages or dedup against stale wire_ids.
@@ -1881,10 +1805,6 @@ library a2a_messaging loads libraries
         if (rekey_pending target_id) != NIL { delete rekey_pending target_id. }
         if (rekey_served target_id) != NIL { delete rekey_served target_id. }
         if (ad_response_last target_id) != NIL { delete ad_response_last target_id. }
-        if (pending_restores target_id) != NIL { delete pending_restores target_id. }
-        if (pending_restore_keys target_id) != NIL { delete pending_restore_keys target_id. }
-        if (pending_restore_replies target_id) != NIL { delete pending_restore_replies target_id. }
-        if (pending_restore_reply_keys target_id) != NIL { delete pending_restore_reply_keys target_id. }
         // core 0.13: transient migration FSM + its queued PLAINTEXT. The
         // anti-downgrade pins (contact_e2e_seen / contact_e2e_epoch /
         // contact_born_dr) are deliberately NOT touched — see the header.
@@ -1988,8 +1908,8 @@ library a2a_messaging loads libraries
         // contact and we just deleted the contact. If the peer is offline and the
         // broker drops the packet, the removal is local-only and nothing will retry.
         // $notified FALSE means we deliberately sent nothing: either the peer does
-        // not advertise core.contact.removal (a pre-0.13 client) or it is degraded
-        // (no address document to send to). Callers MUST NOT render either case as
+        // not advertise core.contact.removal (a pre-0.13 client) or it has no
+        // address document to send to. Callers MUST NOT render either case as
         // "the peer removed you".
         actions (_count actions|) -> _return_data (
             $removed -> removed_name,
@@ -2548,315 +2468,6 @@ library a2a_messaging loads libraries
         return handle_complete_invite args.
     }
 
-    // ==== contact restore (spec 2026-07-01): re-run the key exchange between
-    // MUTUALLY KNOWN addresses after a breaking change dropped peer_ads. Same
-    // machinery as the eph-invite legs (bundle, box-to-eph-key, INV-5 gate
-    // ordering); the trust gate is "#77-origin-verified signed request from an
-    // address already in my contacts" instead of an OOB invite token.
-
-    // LEG 0 (responder): a contact lost my address document and asks me to
-    // re-exchange keys. BARE inbound — #77 signs every envelope and rejects
-    // unsigned/forged origin, so the envelope $from IS the authenticated
-    // requester. Gate: requester ∈ contacts, else a SILENT no-op (success with
-    // no actions — no error reply, so whether an address is known never leaks).
-    // NON-DESTRUCTIVE: nothing is installed or replaced here; my stored peer_ad
-    // for the requester (possibly stale, possibly absent) is only replaced at
-    // leg 2 after its bundle verifies. At most ONE outstanding reply record per
-    // requester — a newer request replaces it (bounded by the contacts set).
-    // Accepted trade-off: a replayed/duplicate leg 0 supersedes the previous
-    // reply record, so an in-flight leg 2 for the older rid then fails its gate
-    // — transient, self-heals on the next sweep; nothing is installable by the
-    // replayer.
-    fn handle_request_contact_restore (args: any) -> transaction::results::type
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::external,).
-        sender_id = current_transaction_info::get_external_envelope_or_abort() $from.
-        if (contacts sender_id) == NIL { return transaction::success []. }
-
-        rid = (args $rid) safe global_id.
-        epk_requester = (args $epk) safe publickey_encrypt.
-        scheme = (args $v) safe int.
-        now = (current_transaction_info::get_transaction_time())?.
-
-        kpr = _crypto_construct_encryption_keypair scheme.
-        pending_restore_replies sender_id -> ($rid -> rid, $scheme -> scheme, $created -> now).
-        pending_restore_reply_keys sender_id -> (kpr $secret_key).
-
-        b = my_identity_bundle_fields NIL.
-        // rst_payload_v5_t shape ($pv/$caps piggyback, SPEC §3/§4).
-        payload = _write (
-            $ad -> (b $ad), $cert -> (b $cert), $root_profile -> (b $root_profile),
-            $cp_binding -> (b $cp_binding), $rid -> rid,
-            $pv -> a2a_versions::wire_version, $caps -> (a2a_capabilities::self_cap_ids NIL),
-            $command_catalog -> self_command_catalog
-        ).
-        data = _crypto_encrypt_message (kpr $secret_key) epk_requester payload.
-        return transaction::success [
-            transaction::action::send sender_id (
-                $name -> submit_restore_response_tx,
-                $targ -> ($rid -> rid, $epk -> (kpr $public_key), $v -> scheme, $data -> data, $pv -> a2a_versions::wire_version)
-            ),
-            _save_state NIL
-        ].
-    }
-
-    trn request_contact_restore args: any
-    {
-        return handle_request_contact_restore args.
-    }
-
-    // LEG 1 (requester): the contact answered with its identity bundle boxed to
-    // my leg-0 ephemeral pubkey. Gate discipline (INV-5): pend lookup -> rid pin
-    // -> decrypt -> cid-bind -> PoP -> chain, all before any write. Single-use:
-    // the first valid leg 1 consumes BOTH pending_restores and the hidden eph
-    // key; a failed gate consumes nothing. Replies leg 2 as a BARE BOXED send —
-    // the responder may not hold MY current AD until that bundle arrives, so the
-    // encrypted channel cannot carry it (same reasoning as the invite leg 3).
-    fn handle_submit_restore_response (args: any) -> transaction::results::type
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::external,).
-        sender_id = current_transaction_info::get_external_envelope_or_abort() $from.
-        rid = (args $rid) safe global_id.
-
-        // --- gates (no state mutation until all pass) ---
-        pend = pending_restores sender_id.
-        abort "Unsolicited restore response." when pend == NIL.
-        abort "Restore response does not match the outstanding request." when rid != ((pend?) $rid).
-        eph_priv = pending_restore_keys sender_id.
-        abort "Restore ephemeral key missing (superseded or already completed)." when eph_priv == NIL.
-        abort "Restore response from a removed contact." when (contacts sender_id) == NIL.
-
-        epk_r = (args $epk) safe publickey_encrypt.
-        scheme = (args $v) safe int.
-        ct = (args $data) safe crypto_message.
-        payload = _read_or_abort (_crypto_decrypt_message eph_priv? epk_r ct).
-
-        // --- 0.5.0 registry gate (rst) — error-as-data, never an abort ------
-        // The degraded contact stays degraded (request not consumed: the boot
-        // sweep re-attempts, and a corrected reply can still land).
-        nr = a2a_versions::try_narrow_rst payload.
-        if (nr $ok) != TRUE
-        {
-            err = (nr $err)?.
-            return transaction::success [
-                _notify_agent (
-                    $event    -> $protocol_error,
-                    $context  -> $contact_restore,
-                    $message  -> ("A contact could not be restored: the peer runs an unsupported protocol version. Ask them to update their client. (" + (err $message) + ")"),
-                    $error    -> err,
-                    $peer_cid -> sender_id
-                )
-            ].
-        }
-        narrowed = (nr $payload)?.
-
-        // Post-gate the $rid domain is checked, so this strict read cannot abort.
-        abort "Restore payload correlation mismatch." when ((payload $rid) safe global_id) != rid.
-        vb = verify_identity_bundle payload sender_id.
-
-        // --- all gates passed: (re)install the peer's keys + single-use consume ---
-        learn_contact_version sender_id (a2a_versions::rst_version_of payload) (a2a_versions::rst_caps narrowed).
-        learn_contact_command_catalog sender_id (a2a_versions::rst_catalog narrowed).
-        peer_ads sender_id -> (vb $ad).
-        delete pending_restores sender_id.
-        delete pending_restore_keys sender_id.
-
-        b = my_identity_bundle_fields NIL.
-        kp2 = _crypto_construct_encryption_keypair scheme.
-        // rst_payload_v5_t shape ($pv/$caps piggyback, SPEC §3/§4).
-        leg2_payload = _write (
-            $ad -> (b $ad), $cert -> (b $cert), $root_profile -> (b $root_profile),
-            $cp_binding -> (b $cp_binding), $rid -> rid,
-            $pv -> a2a_versions::wire_version, $caps -> (a2a_capabilities::self_cap_ids NIL),
-            $command_catalog -> self_command_catalog
-        ).
-        leg2_data = _crypto_encrypt_message (kp2 $secret_key) epk_r leg2_payload.
-        contact_name = ((contacts sender_id)?) $name.
-        return transaction::success [
-            transaction::action::send sender_id (
-                $name -> complete_restore_tx,
-                $targ -> ($rid -> rid, $epk -> (kp2 $public_key), $v -> scheme, $data -> leg2_data, $pv -> a2a_versions::wire_version)
-            ),
-            _notify_agent ($event -> $contact_restored, $name -> contact_name, $container_id -> sender_id),
-            _save_state NIL
-        ].
-    }
-
-    trn submit_restore_response args: any
-    {
-        return handle_submit_restore_response args.
-    }
-
-    // LEG 2 (responder): the requester completed with ITS bundle boxed to my
-    // leg-1 ephemeral pubkey. Same gate discipline; only HERE do I REPLACE my
-    // stored peer_ad for the requester — required even when one is present: a
-    // #77 reseed rolls the peer a fresh ENCRYPT key, so a surviving stale AD
-    // would break my sends toward it. Single-use consume of the reply stores.
-    fn handle_complete_restore (args: any) -> transaction::results::type
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::external,).
-        sender_id = current_transaction_info::get_external_envelope_or_abort() $from.
-        rid = (args $rid) safe global_id.
-
-        // --- gates (no state mutation until all pass) ---
-        pend = pending_restore_replies sender_id.
-        abort "Unsolicited restore completion." when pend == NIL.
-        abort "Restore completion does not match the outstanding reply." when rid != ((pend?) $rid).
-        eph_priv = pending_restore_reply_keys sender_id.
-        abort "Restore reply key missing (superseded or already completed)." when eph_priv == NIL.
-        abort "Restore completion from a removed contact." when (contacts sender_id) == NIL.
-
-        epk_i = (args $epk) safe publickey_encrypt.
-        ct = (args $data) safe crypto_message.
-        payload = _read_or_abort (_crypto_decrypt_message eph_priv? epk_i ct).
-
-        // --- 0.5.0 registry gate (rst) — error-as-data, never an abort ------
-        nr = a2a_versions::try_narrow_rst payload.
-        if (nr $ok) != TRUE
-        {
-            err = (nr $err)?.
-            return transaction::success [
-                _notify_agent (
-                    $event    -> $protocol_error,
-                    $context  -> $contact_restore,
-                    $message  -> ("A contact could not complete a key restore: the peer runs an unsupported protocol version. Ask them to update their client. (" + (err $message) + ")"),
-                    $error    -> err,
-                    $peer_cid -> sender_id
-                )
-            ].
-        }
-        narrowed = (nr $payload)?.
-
-        // Post-gate the $rid domain is checked, so this strict read cannot abort.
-        abort "Restore payload correlation mismatch." when ((payload $rid) safe global_id) != rid.
-        vb = verify_identity_bundle payload sender_id.
-
-        // --- all gates passed: replace + single-use consume ---
-        learn_contact_version sender_id (a2a_versions::rst_version_of payload) (a2a_versions::rst_caps narrowed).
-        learn_contact_command_catalog sender_id (a2a_versions::rst_catalog narrowed).
-        peer_ads sender_id -> (vb $ad).
-        delete pending_restore_replies sender_id.
-        delete pending_restore_reply_keys sender_id.
-
-        contact_name = ((contacts sender_id)?) $name.
-        return transaction::success [
-            _notify_agent ($event -> $contact_restored, $name -> contact_name, $container_id -> sender_id),
-            _save_state NIL
-        ].
-    }
-
-    trn complete_restore args: any
-    {
-        return handle_complete_restore args.
-    }
-
-    metadef degraded_contact_t: ($container_id -> global_id, $name -> str, $attempts -> int, $queued -> int).
-    metadef deferred_queue_info_t: ($container_id -> global_id, $name -> str, $queued -> int, $degraded -> bool).
-
-    // Degraded contacts (known cid, no AD) with their restore-attempt counts and
-    // queued-message counts — the host's boot/GC sweep + list_contacts marker.
-    trn readonly list_degraded_contacts _
-    {
-        out is degraded_contact_t[] = [].
-        sc contacts -- (cid -> c) ?? (peer_ads cid) == NIL
-        {
-            att is int = 0.
-            pr = pending_restores cid.
-            if pr != NIL { att -> ((pr?) $attempts). }
-            nq is int = 0.
-            dq = deferred_msgs cid.
-            if dq != NIL { nq -> (_count dq?|). }
-            out (_count out|) -> ($container_id -> cid, $name -> (c $name), $attempts -> att, $queued -> nq).
-        }
-        return ($degraded -> out).
-    }
-
-    // Every non-empty deferred queue + whether its contact is still degraded —
-    // lets the host flush queues whose contact healed without a notify (e.g. a
-    // daemon restart between restore and flush).
-    trn readonly list_deferred_queues _
-    {
-        out is deferred_queue_info_t[] = [].
-        sc deferred_msgs -- (cid -> q) ?? (_count q|) > 0
-        {
-            nm is str = "".
-            c = contacts cid.
-            if c != NIL { nm -> ((c?) $name). }
-            out (_count out|) -> ($container_id -> cid, $name -> nm, $queued -> (_count q|), $degraded -> ((peer_ads cid) == NIL)).
-        }
-        return ($queues -> out).
-    }
-
-    // Host-fired sweep (boot + GC cadence): (re)issue a restore request for every
-    // degraded contact, up to restore_max_attempts each. A peer that is offline
-    // or not yet running a restore-capable version simply never answers — the
-    // sweep retries on the host's cadence; no reply is a normal condition.
-    trn restore_degraded_contacts _
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        actions is transaction::action::type[] = [].
-        requested is int = 0.
-        exhausted is int = 0.
-        sc contacts -- (cid -> c) ?? (peer_ads cid) == NIL
-        {
-            prev = pending_restores cid.
-            if prev != NIL && ((prev?) $attempts) >= restore_max_attempts
-            {
-                exhausted -> exhausted + 1.
-            }
-            else
-            {
-                sc begin_contact_restore cid -- ( -> a) { actions (_count actions|) -> a. }
-                requested -> requested + 1.
-            }
-        }
-        actions (_count actions|) -> _return_data ($requested -> requested, $exhausted -> exhausted).
-        if requested > 0 { actions (_count actions|) -> _save_state NIL. }
-        return transaction::success actions.
-    }
-
-    // Drain the deferred queue toward a contact whose AD is re-established.
-    // HOST-DRIVEN (fired on the $contact_restored notify + the boot/GC sweep) so
-    // the encrypted sends never race the restore legs' bare sends on the wire —
-    // the host round-trip guarantees leg 2 delivery precedes the flush.
-    // Idempotent: an empty or still-degraded queue is a no-op result, not an error.
-    trn flush_deferred _:($contact -> contact_ref: str)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        target_id = resolve_contact contact_ref.
-        q = deferred_msgs target_id.
-        if q == NIL || (_count q?|) == 0 { return transaction::success [ _return_data ($flushed -> 0) ]. }
-        if (peer_ads target_id) == NIL { return transaction::success [ _return_data ($flushed -> 0, $degraded -> TRUE) ]. }
-
-        return encrypted_channel::execute_transaction target_id (fn (_) -> transaction::results::type {
-            actions is transaction::action::type[] = [].
-            sc q? -- ( -> m)
-            {
-                kind is a2a_protocol::message_kind_t = a2a_protocol::message_kind_text.
-                if (m $message_kind) != NIL { kind -> (m $message_kind) safe a2a_protocol::message_kind_t. }
-                actions (_count actions|) -> encrypted_channel::send_encrypted_tx target_id (
-                    $name -> receive_message_tx,
-                    $targ -> ($text -> (m $text), $wire_id -> (m $wire_id), $reply_to -> (m $reply_to),
-                              $pv -> a2a_versions::wire_version, $message_kind -> kind)
-                ).
-                sc on_message_sent ($target_id -> target_id, $text -> (m $text), $date -> (m $date),
-                    $wire_id -> (m $wire_id), $reply_to -> (m $reply_to), $message_kind -> kind) -- ( -> a)
-                {
-                    actions (_count actions|) -> a.
-                }
-                sc post_send_middleware ($target_id -> target_id, $text -> (m $text), $date -> (m $date),
-                    $wire_id -> (m $wire_id), $reply_to -> (m $reply_to), $message_kind -> kind) -- ( -> a)
-                {
-                    actions (_count actions|) -> a.
-                }
-            }
-            n = _count q?|.
-            delete deferred_msgs target_id.
-            actions (_count actions|) -> _return_data ($flushed -> n).
-            actions (_count actions|) -> _save_state NIL.
-            return transaction::success actions.
-        }).
-    }
 
     // Validation + contact resolution only; STORAGE is the app's, through the
     // on_message_received hook. $sender_name is NIL for an unknown sender —
@@ -2908,7 +2519,7 @@ library a2a_messaging loads libraries
 
         // Passive version learning: only a STAMPED $pv is evidence (an
         // unstamped message says just "pre-0.5", which must not overwrite the
-        // more precise dialect the invite/restore legs shape-inferred).
+        // more precise dialect the invite legs shape-inferred).
         pv_seen = a2a_versions::peer_pv args.
         if pv_seen != 0 { learn_contact_version sender_id pv_seen []. }
 
@@ -4040,7 +3651,7 @@ library a2a_messaging loads libraries
         return transaction::success acts.
     }
 
-    // ---- §5.6 recovery sweep (host boot/GC cadence, mirrors restore_degraded_contacts) --------
+    // ---- §5.6 recovery sweep (host boot/GC cadence) --------
     // Re-drive a stalled migration by RETRANSMITTING the persisted phase's leg. offer/ack rebuild
     // BYTE-IDENTICALLY from the $local_bundle snapshot (§5.4-5 — same nonce, so the peer's already-
     // computed epoch stays valid); commit re-encrypts on the SURVIVING staged session. Pure builders
@@ -4523,7 +4134,6 @@ library a2a_messaging loads libraries
             $my_bio          -> my_bio,
             $my_persona      -> my_persona,
             $format_version  -> core_format_version,
-            $deferred_msgs   -> deferred_msgs,
             $contact_pv      -> contact_pv,
             $contact_caps    -> contact_caps,
             $self_command_catalog -> self_command_catalog,
@@ -4576,8 +4186,7 @@ library a2a_messaging loads libraries
         // `my_name`, `my_bio`, `my_persona` (and SHOULD carry the
         // consumer app's inbox/files); `peer_ads` is BEST-EFFORT — when a crypto/AD
         // change makes old documents unusable, DROP them: each dropped peer becomes a
-        // degraded contact (contacts entry, no peer_ads entry) and self-heals through
-        // request_contact_restore. NEVER let an incompatible optional field abort the
+        // contact without an address document (it must be re-invited). NEVER let an incompatible optional field abort the
         // whole import — degrade, don't reset.
         fmt is int = 0.
         if (data $format_version) != NIL { fmt -> (data $format_version) safe int. }
@@ -4684,11 +4293,6 @@ library a2a_messaging loads libraries
         }
         pending_invites -> restored_public_invites.
         pending_invite_keys -> restored_public_invite_keys.
-        // Restore handshake state is transient exactly like pending_invites: the eph
-        // PRIVATE halves are hidden + never exported, so imported records would be
-        // unanswerable. The boot sweep (restore_degraded_contacts) re-mints them.
-        pending_restores -> (,).
-        pending_restore_replies -> (,).
         peer_ads        -> (data $peer_ads) safe (global_id ->> address_document_types::t_address_document).
 
         if (data $my_bio) != NIL
@@ -4698,10 +4302,6 @@ library a2a_messaging loads libraries
         if (data $my_persona) != NIL
         {
             my_persona -> (data $my_persona) safe str.
-        }
-        if (data $deferred_msgs) != NIL
-        {
-            deferred_msgs -> (data $deferred_msgs) safe (global_id ->> deferred_msg_t[]).
         }
         // core 0.5.0: learned peer dialects/caps (absent from pre-0.5 exports
         // → defaults stay empty; re-learned passively from inbound traffic).

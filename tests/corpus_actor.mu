@@ -39,7 +39,6 @@ application actor loads libraries
         // try_narrow_* as `any`; binding my_ad as any keeps every literal's type flat.
         my_ad = (address_document::get_my_address_document()) as any.
         iid = _new_id "qa corpus invite".
-        rid = _new_id "qa corpus rid".
 
         // registry "sir" — leg-1 boxed bundle: v2 (no $name), v3 (+$name),
         // v5 (+$pv/$caps), a below-floor dialect ($pv -> 1), an unrecognized
@@ -91,12 +90,6 @@ application actor loads libraries
         c10en = a2a_versions::try_narrow_cin ($ad -> my_ad, $invite_id -> iid, $name -> "", $type -> "application", $pv -> 10, $caps -> []).
         c10et = a2a_versions::try_narrow_cin ($ad -> my_ad, $invite_id -> iid, $name -> "Inviter", $type -> "", $pv -> 10, $caps -> []).
         co = a2a_versions::try_narrow_cin ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> iid, $pv -> 1).
-
-        // registry "rst" — restore boxed bundle: v2 / v5.
-        s2 = a2a_versions::try_narrow_rst ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $rid -> rid).
-        s5 = a2a_versions::try_narrow_rst ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $rid -> rid, $pv -> 5, $caps -> []).
-        s10 = a2a_versions::try_narrow_rst ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $rid -> rid, $pv -> 10, $caps -> [], $command_catalog -> catalog).
-        so = a2a_versions::try_narrow_rst ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $rid -> rid, $pv -> 1).
 
         // registry "acc" — legacy accept_contact args: v2 (no $joiner_name) / v3.
         a2 = a2a_versions::try_narrow_acc ($invite_id -> iid, $joiner_ad -> my_ad).
@@ -224,12 +217,6 @@ application actor loads libraries
                 $v10en -> ($ok -> (c10en $ok), $code -> (((c10en $err)?) $code)),
                 $v10et -> ($ok -> (c10et $ok), $code -> (((c10et $err)?) $code)),
                 $old -> ($ok -> (co $ok), $code -> (((co $err)?) $code))
-            ),
-            $rst -> (
-                $v2  -> ($ok -> (s2 $ok)),
-                $v5  -> ($ok -> (s5 $ok)),
-                $v10 -> ($ok -> (s10 $ok), $catalog -> (a2a_versions::rst_catalog ((s10 $payload)?))),
-                $old -> ($ok -> (so $ok), $code -> (((so $err)?) $code))
             ),
             $acc -> (
                 $v2  -> ($ok -> (a2 $ok), $name -> (a2a_versions::acc_joiner_name ((a2 $payload)?))),

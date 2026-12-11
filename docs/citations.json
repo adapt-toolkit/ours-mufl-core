@@ -103,10 +103,6 @@
       "symbol": "receive_file_tx"
     },
     {
-      "file": "a2a_messaging.mm",
-      "symbol": "DEGRADED contact"
-    },
-    {
       "file": "README.md",
       "symbol": "Contact and messaging transactions"
     }
@@ -224,49 +220,7 @@
     },
     {
       "file": "a2a_messaging.mm",
-      "symbol": "deferred_msgs_cap"
-    },
-    {
-      "file": "a2a_messaging.mm",
       "symbol": "on_message_received"
-    }
-  ],
-  "workflows/contact-restore.md": [
-    {
-      "file": "a2a_messaging.mm",
-      "symbol": "begin_contact_restore"
-    },
-    {
-      "file": "a2a_messaging.mm",
-      "symbol": "request_contact_restore_tx"
-    },
-    {
-      "file": "a2a_messaging.mm",
-      "symbol": "handle_request_contact_restore"
-    },
-    {
-      "file": "a2a_messaging.mm",
-      "symbol": "handle_submit_restore_response"
-    },
-    {
-      "file": "a2a_messaging.mm",
-      "symbol": "handle_complete_restore"
-    },
-    {
-      "file": "a2a_messaging.mm",
-      "symbol": "flush_deferred"
-    },
-    {
-      "file": "a2a_messaging.mm",
-      "symbol": "restore_degraded_contacts"
-    },
-    {
-      "file": "a2a_messaging.mm",
-      "symbol": "restore_max_attempts"
-    },
-    {
-      "file": "a2a_messaging.mm",
-      "symbol": "list_degraded_contacts"
     }
   ],
   "guide/index.md": [
