@@ -42,82 +42,86 @@ coordination needed.
 The docs on this site track `main`; always check the current `core_version` in
 `version.mm` to confirm which version the docs describe.
 
-## The versioned type registry (core 0.5.0)
+## The wire registry and the v12 floor (core 1.0.0)
 
-Since 0.5.0, wire-level backward compatibility is an **explicit mechanism**, not a
-convention: for every wire input surface whose shape ever changed,
+Principal identities (core 1.0.0) is a clean protocol break. The new protocol talks only
+to new packages, so
 [`a2a_versions.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_versions.mm)
-declares one frozen metadef **per shipped wire version** of its payload, the accepted
-**union** (the handler's visible contract), the ordered version vector, a **discriminator**,
-and a dispatch function:
+registers exactly **one** shape per wire surface: the current one. These surfaces are:
+- `sir`: the leg-1 identity bundle;
+- `cin`: the leg-3 identity bundle;
+- `msg`: the application message body;
+- `fil`: the file body;
+- `rmv`: the contact-removal notice (both names required; there is no nameless
+  "remove every row" form);
+- `rcp`: receipts (stamped and named, or ignored).
+
+The re-key request, AD re-advertise and re-key ping control bodies apply the same floor:
+an unstamped or older body is ignored (or, after an e2e decode, refused as a protocol error)
+before any write.
 
 ```mufl
-metadef sir_payload_t: sir_payload_v5_t || sir_payload_v3_t || sir_payload_v2_t.
+wire_version = 12.
+min_wire_version = 12.
 
 fn try_narrow_sir (raw: any) -> sir_narrowed_t   // ($ok, $payload, $err)
 ```
 
-`try_narrow_*` reads the discriminator off the RAW value and exact-casts to the matched
-version's type (**dispatch-then-narrow** — never cast-to-union as the selector, because
-disjunction casts pick alternatives in canonical order and rebuild/strip; those toolchain
-behaviors are pinned by `tests/mufl_semantics/`). Handlers then branch per version: the
-v2 branch handles the payload the 0.2.0 way, the v5 branch the new way — backward
-compatibility is visible in the types and the branches, not buried in NIL defaults.
+`try_narrow_*` reads the `$pv` discriminator off the raw value:
+- **below the floor** (any older dialect, or an unstamped payload): returns the version error as data;
+- **current dialect**: checks the required fields and their domains, then exact-casts;
+- **newer `$pv`**: narrows as the current shape, and unknown fields strip safely.
 
 ### `$pv` — the wire dialect id
 
-Every 0.5.0+ core-originated send stamps `$pv` (minor-version ints; currently `9`) on its `$targ`
-and inside the boxed identity-bundle payloads. Absence means a pre-0.5 peer; the registry
-infers the shape (e.g. leg-1 bundle: `$name` present ⇒ v3, else v2).
+Every core-originated send stamps `$pv = 12` on its cleartext `$targ`, inside the boxed
+identity bundles and inside encrypted application bodies. Wire 12 (principal identities)
+means:
+- named contact rows;
+- `$from_name`/`$to_name` on every application payload;
+- e2e from the first message.
 
-| `$pv` | core | notes |
-|---|---|---|
-| *(absent)* | 0.2.0 / 0.3.0 / 0.4.x | shape-inferred per registry |
-| 2 | 0.2.0 dialect | synthetic (0.2.0 never stamps) |
-| 3–4 | 0.3.0 dialect | 0.4.x never shipped; wire-identical to 0.3 |
-| 5 | 0.5.0 | first stamped dialect |
-| 7 | 0.7.0 | the **rcp** receipts surface registered; `>= 7` is the receipts gate's caps-silent fallback. 0.7.0 initially under-bumped (still stamped 5), which left pre-receipts contacts permanently gated — the fixed single-tick bug |
-| 8 | 0.8.0 | the **e2e** signed-message surface registered; belt to the `core.e2e` cap for send-side routing |
-| 9 | 0.13 | the **crm** contact-removal surface registered; `>= 9` is the removal gate's caps-silent fallback |
-| > 9 | future | narrows as the newest registered version (class-A additions strip safely) |
+Dialects 2–11 belong to the removed compatibility era and are refused.
 
-Every consumer of a learned `$pv` is a `>=` threshold, so raising `wire_version` never
-changes an existing gate. Bump it **only** when a wire surface registers a new versioned
-type — not on every release.
+Peers' dialects are still learned into `a2a_messaging::contact_pv`, and their advertised
+capability ids into `contact_caps`. Because every contact speaks the floor dialect, a
+learned `$pv` only means "known dialect". The receipt and removal gates follow a peer's
+explicit caps opinion first, and otherwise treat a known dialect as able to parse those
+surfaces. Neither ever authorizes anything.
 
-Peers' dialects are learned passively into `a2a_messaging::contact_pv` (and their
-advertised capability ids into `contact_caps`, from the `$caps` piggyback on the invite/
-restore bundles) — no handshake round-trip. Both gate feature selection and diagnostics
-only, **never authorization**.
+### Errors as data — old peers get a clear refusal
 
-### Errors as data — old peers never crash
+A payload from below the floor, or one that does not match the registered shape, becomes a
+first-class **error value**: `a2a_versions::version_error_t`
+`($code, $surface, $message, $peer_version, $min_supported, $max_supported)`. It reaches the
+local client as a `$protocol_error` notify event, and the transaction completes successfully
+with **zero state writes**. The stable codes are `peer_version_unsupported` and
+`payload_shape_unrecognized`.
 
-A payload from below the version floor (or matching no registered shape) is converted into
-a first-class **error value** — `a2a_versions::version_error_t`
-`($code, $surface, $message, $peer_version, $min_supported, $max_supported)` — delivered to
-the local client as a `$protocol_error` notify event, while the transaction completes
-successfully with **zero state writes**. A version-incompatible invite redeem therefore
-does not consume the invite: the peer can update and redeem the very same invite.
-Crypto/tamper and identity-verification failures remain hard aborts.
+A redeem from an older dialect therefore does not consume the invite: once the peer
+updates, it can redeem the very same invite. Crypto/tamper and identity-verification
+failures remain hard aborts.
 
-### The four-class change taxonomy
+When an e2e body is refused after a successful decode, the transaction still saves state.
+The decode advanced the session, and the sender's later messages depend on it.
 
-| Class | Change | Cost |
-|---|---|---|
-| A | add an optional field | new registered version + one dispatch branch (MINOR) |
-| B | new transaction | new single-version registry (MINOR) |
-| C | change/remove a field or semantics | breaking — parallel transaction or dual-accept window (MAJOR) |
-| D | evolve a signed artifact | new versioned metadef, verifiers fail-closed on unknown versions |
+An invite blob minted by a pre-break package (single `$n` name and an `$iv` invite
+version, no `$l`/`$t` identity name and type) is refused by `add_contact` before any state
+write: `INVITE_UNSUPPORTED: this invite predates principal identities`. The invite's `$v`
+is the crypto scheme, not a protocol version, so it is not read as a dialect.
 
-The binding rules (REG-1…6), the OSP declaration, the full registry index, and the wire-
-change PR checklist live in
-[`COMPATIBILITY.md`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/COMPATIBILITY.md).
+### State format
 
-## Message receipts (core 0.7.0)
+`core_format_version` is **2**. Import accepts exactly that stamp. Older blobs (format 1 or
+unstamped, i.e. pre-principal state) are refused rather than upgraded, because there is no
+state migration across the principal break.
 
-Delivery + read confirmations, capability-gated and **fail-closed**: a recipient emits
-`receive_receipt` pings (`$kind "delivered"` on arrival, `"read"` on its get/mark-read path)
-only when it advertises `core.receipts.emit` AND the sender positively advertises
-`core.receipts.receive` — so old clients exchange no receipt traffic at all and the sender's
-per-peer state is simply *unknown*, never *failed*. Details in
-[`COMPATIBILITY.md`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/COMPATIBILITY.md).
+## Message receipts
+
+Delivery and read confirmations. A recipient emits `receive_receipt` pings (`$kind
+"delivered"` on arrival, `"read"` on its get/mark-read path) when it advertises
+`core.receipts.emit` and the sender accepts receipts.
+
+A sender accepts receipts when it advertises `core.receipts.receive`. If its caps say nothing
+about receipts, a known dialect counts as accepting. Receipts name both identities, and a
+`"rejected"` receipt reports an inbound-check refusal (`identity_not_found` / `not_a_contact`).

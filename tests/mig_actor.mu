@@ -1,13 +1,9 @@
-// Migration test actor — the E2E per-connection migration FSM scenarios (spec §5).
+// Recovery test actor — current-protocol e2e recovery cells (decode seam, re-key
+// rotation API, atomicity, decode guard, capability reconcile, reload, key wipe).
 //
 // SPLIT from test_actor.mu deliberately (same reason as corpus_actor.mu): the
-// compiler bounds meta-stage type-level reduction PER COMPILED UNIT (1M steps).
-// test_actor loads BOTH heavy libraries a2a_messaging (139KB) AND a2a_notifications
-// (57KB) and already sits at the fuel ceiling. a2a_messaging has ZERO references to
-// a2a_notifications (the dep is one-way: notifications -> messaging), so a
-// migration/messaging-focused unit can drop a2a_notifications entirely and reclaim
-// its whole reduction budget — leaving ample room for the 0.9.0 migration surface
-// (mig_state_t/e2e_epoch_t stores, the FSM handlers in phase C, the §5.8 matrix).
+// compiler bounds meta-stage type-level reduction PER COMPILED UNIT (1M steps),
+// and test_actor's qa surface already sits near that ceiling.
 application actor loads libraries
     identity_proof_document,
     attestation_document,
@@ -88,58 +84,6 @@ application actor loads libraries
         // e2e hook reads, so the driver can exercise decrypt_and_commit's stage-vs-replace
         // decision (in the real inbound path) without wiring the full core FSM.
         qa_mig_pending is bool = FALSE.
-    }
-
-    // Phase-A compile/headroom probe + export/import round-trip for the three new
-    // migration stores (contact_migration / contact_e2e_epoch / mig_deferred).
-    // Seeds a synthetic FSM entry + epoch pin + deferred queue for a cid, exports,
-    // and reports what the blob carries; a companion trn re-imports a pre-0.9 blob
-    // (the fields absent) and reports the stores stay empty (= legacy, spec §5.1).
-    trn qa_mig_export_roundtrip _
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        cid = _new_id "qa mig peer".
-        nonce = _hex_string_to_binary "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf".
-        ep    = _hex_string_to_binary "c0c1c2c3c4c5c6c7c8c9cacbcccdcecf".
-        sid   = _hex_string_to_binary "d0d1d2d3d4d5d6d7d8d9dadbdcdddedf".
-        now   = (current_transaction_info::get_transaction_time())?.
-        // Seed all three stores directly (cross-library store write, as the qa
-        // setters in test_actor do for contact_pv/contact_caps).
-        a2a_messaging::contact_migration cid -> (
-            $phase -> "active", $initiator -> TRUE, $local_nonce -> nonce,
-            $peer_nonce -> nonce, $epoch -> ep, $session_id -> sid,
-            $local_bundle -> NIL, $local_fp -> NIL, $attempts -> 1, $updated -> now ).
-        a2a_messaging::contact_e2e_epoch cid -> ($epoch -> ep, $session_id -> sid).
-        a2a_messaging::mig_deferred cid -> [ ($text -> "queued", $wire_id -> "w1", $reply_to -> NIL, $date -> now) ].
-
-        blob = a2a_messaging::export_core_state NIL.
-        return transaction::success [ _return_data (
-            $has_migration -> ((blob $contact_migration) != NIL),
-            $has_epoch     -> ((blob $contact_e2e_epoch) != NIL),
-            $has_deferred  -> ((blob $mig_deferred) != NIL),
-            $phase         -> (((blob $contact_migration) as any) cid $phase),
-            $epoch_sid_present -> (((((blob $contact_e2e_epoch) as any) cid) $session_id) != NIL),
-            $deferred_len  -> (_count (((blob $mig_deferred) as any) cid|))
-        ) ].
-    }
-
-    // Pre-0.9 import: a blob WITHOUT the three fields must leave the stores empty
-    // (absence = legacy). We hand import_core_state a minimal blob and confirm.
-    trn qa_mig_import_legacy _
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        // A faithful pre-0.9 blob: the original-schema required fields (my_name,
-        // contacts, peer_ads) present, the three 0.9.0 migration fields ABSENT —
-        // exactly what a 0.8-era export looks like. Import must leave the migration
-        // stores empty (guarded reads skip absent fields; absence = legacy, §5.1).
-        a2a_messaging::import_core_state ( $format_version -> 1, $my_name -> "", $contacts -> (,), $peer_ads -> (,) ).
-        exp = a2a_messaging::export_core_state NIL.
-        probe = _new_id "qa legacy probe".
-        return transaction::success [ _return_data (
-            $migration_absent -> (((exp $contact_migration) as any) probe == NIL),
-            $epoch_absent     -> (((exp $contact_e2e_epoch) as any) probe == NIL),
-            $deferred_absent  -> (((exp $mig_deferred) as any) probe == NIL)
-        ) ].
     }
 
     trn qa_mig_import_pre_dr _
@@ -247,43 +191,11 @@ application actor loads libraries
         return transaction::success [ _return_data ($imported -> TRUE) ].
     }
 
-    // Force a LEGACY plaintext box (receive_message_tx) to a contact, BYPASSING e2e_route — lets the
-    // driver deliver a legacy inbound at a receiver regardless of the sender's route, to prove the
-    // §5.7 receive-side downgrade gate: refused at an EPOCH-pinned receiver, delivered at a
-    // seen-not-epoch one. Mirrors send_message's legacy box branch.
-    trn qa_send_legacy _:($contact -> cref: str, $text -> text: str)
-    {
-        target_id = a2a_messaging::resolve_contact cref.
-        wid = _str (_new_id "qa legacy").
-        // Direct send_encrypted_tx (no execute_transaction wrapper — the migration commit/confirm
-        // handlers relay this way too; the wrapper's generic would blow the unit's meta fuel).
-        return transaction::success [
-            encrypted_channel::send_encrypted_tx target_id (
-                $name -> "::a2a_messaging::receive_message",
-                $targ -> ($text -> text, $wire_id -> wid, $pv -> a2a_versions::wire_version,
-                          $message_kind -> a2a_protocol::message_kind_text) ),
-            _return_data ($sent_to -> target_id, $wire_id -> wid) ].
-    }
-
-    // Synthesize a box-only COMMITTED-INITIATOR FSM entry over an already-staged rotation (the
-    // guard-matrix implicit-confirm setup, without a live broker handshake). $session_id is read
-    // from the current staged slot so committed_match holds. $seen=TRUE makes it PRODUCTION-LIKE (a
-    // real migrating pair advertises cap_e2e ⇒ contact_e2e_seen is set by `committed`), which is
-    // exactly the state where do_ic must STILL fire (MigrationReview #3 do_ic-decoupling bug).
-    // NOTE: forgery-through-the-handler (bad-pv/tampered-emsig/wrong-$to/relay-rebox → ABORT) is NOT
-    // re-tested at the handler level — the mig_actor unit is at the meta-fuel ceiling (encrypt_to +
-    // send_encrypted_tx in one trn blows it), and the handler calls the SAME audited
-    // e2e::decode_migration_envelope the existing decode-GUARD section already exercises for all four
-    // forgeries; the happy round-trip proves the handler invokes it end-to-end and gates on $ok.
-
-    // §5.4 trigger-GATE test helpers (criterion-1 boundary). ISOLATED: advertising cap_e2e_migrate
-    // here does NOT touch the full suite's test_actor. qa_mig_should_trigger reads the PURE gate
-    // (no send) so we exercise fail-closed WITHOUT needing a registered peer.
     trn qa_init_caps _:($advertise -> adv: str[])
     {
         a2a_capabilities::init (
             $describe -> fn (_: any) -> a2a_capabilities::app_manifest_t
-            { return ($version -> 1, $app_id -> "mig.actor", $name -> "actor", $description -> "", $monitoring_status -> "off", $capabilities -> (,)). },
+            { return ($version -> 1, $app_id -> "mig.actor", $name -> "actor", $description -> "", $capabilities -> (,)). },
             $supported -> [], $handlers -> (,),
             $on_unknown -> fn (_: any) -> transaction::action::type[] { return []. },
             $authorizer -> NIL, $advertise -> adv,
@@ -296,24 +208,17 @@ application actor loads libraries
         a2a_messaging::learn_contact_version cid pv caps.
         return transaction::success [ _return_data ($ok -> TRUE) ].
     }
-    trn readonly qa_mig_should_trigger _:($cid -> cid: global_id) { return ($fire -> (a2a_messaging::mig_should_trigger cid)). }
     trn readonly qa_cap_state _:($cid -> cid: global_id)
     {
         pc = a2a_messaging::contact_caps cid.
         confirmed = a2a_messaging::contact_advertised_caps cid.
         exported = (a2a_messaging::export_core_state NIL) $contact_advertised_caps cid.
-        current is str = a2a_messaging::caps_fingerprint NIL.
-        peer_pv = a2a_messaging::contact_pv cid.
-        if peer_pv != NIL && peer_pv? >= 11
-        {
-            current -> (current + "|") + (_str (_value_id (a2a_messaging::get_self_command_catalog NIL))).
-        }
+        current is str = a2a_messaging::peer_catalog_fingerprint cid.
         return (
             $caps -> (pc == NIL ?? [] ; pc?),
             $confirmed -> (confirmed == NIL ?? "" ; confirmed?),
             $confirmed_persisted -> (exported != NIL && exported? == (confirmed == NIL ?? "" ; confirmed?)),
-            $current -> current,
-            $pinned -> (a2a_messaging::e2e_pinned cid)
+            $current -> current
         ).
     }
     trn qa_clear_cap_ack _:($cid -> cid: global_id)
@@ -325,87 +230,6 @@ application actor loads libraries
     trn readonly qa_receipt_gate _:($cid -> cid: global_id)
     { return ($enabled -> (a2a_messaging::receipt_gate cid)). }
 
-    // core 0.10 born-DR probe/override. A pair established through a real invite handshake presents a
-    // v2 (bundle-carrying) AD, so core marks it born-DR (contact_born_dr=TRUE) — correctly INELIGIBLE
-    // for migration (B2 invariant). qa_mig_born_dr reads that marker; qa_mig_clear_born_dr deletes it,
-    // turning the just-handshaked pair into a genuinely PRE-EXISTING LEGACY session (as if it had been
-    // registered from a v1 AD before DR) so the proactive-trigger paths (advertise_migrate / sweep) can
-    // be exercised end-to-end against a legacy pair. No crypto state touched — only the eligibility flag.
-    trn readonly qa_mig_born_dr _:($cid -> cid: global_id) { return ($born_dr -> ((a2a_messaging::contact_born_dr cid) == TRUE)). }
-    trn qa_mig_clear_born_dr _:($cid -> cid: global_id)
-    {
-        delete a2a_messaging::contact_born_dr cid.
-        return transaction::success [ _return_data ($born_dr -> ((a2a_messaging::contact_born_dr cid) == TRUE)) ].
-    }
-
-    // §5.6 sweep test helpers. Force an `offered` FSM entry (real snapshot, via mig_offer_actions —
-    // discard the send) so the sweep has something to re-drive; and set $attempts to exercise the cap.
-    trn qa_mig_force_offered _:($cid -> cid: global_id)
-    {
-        sc a2a_messaging::mig_offer_actions cid -- ( -> a) { }   // side-effect: writes contact_migration=offered
-        return transaction::success [ _return_data ($ok -> TRUE) ].
-    }
-    trn qa_mig_set_attempts _:($cid -> cid: global_id, $n -> n: int)
-    {
-        st = a2a_messaging::contact_migration cid.
-        a2a_messaging::contact_migration cid -> ( $phase -> ((st?) $phase), $initiator -> ((st?) $initiator),
-            $local_nonce -> ((st?) $local_nonce), $peer_nonce -> ((st?) $peer_nonce), $epoch -> ((st?) $epoch),
-            $session_id -> ((st?) $session_id), $local_bundle -> ((st?) $local_bundle), $local_fp -> ((st?) $local_fp),
-            $attempts -> n, $updated -> ((st?) $updated) ).
-        return transaction::success [ _return_data ($ok -> TRUE) ].
-    }
-    // Simulate my published bundle rotating since the snapshot: corrupt $local_fp so it no longer
-    // matches the live produce-fp (drives the sweep's §5.4-5 supersession path).
-    trn qa_mig_corrupt_fp _:($cid -> cid: global_id)
-    {
-        st = a2a_messaging::contact_migration cid.
-        bogus is bin = _hash_code_to_binary (_value_id ($x -> "bogus-rotated-fp")).
-        a2a_messaging::contact_migration cid -> ( $phase -> ((st?) $phase), $initiator -> ((st?) $initiator),
-            $local_nonce -> ((st?) $local_nonce), $peer_nonce -> ((st?) $peer_nonce), $epoch -> ((st?) $epoch),
-            $session_id -> ((st?) $session_id), $local_bundle -> ((st?) $local_bundle), $local_fp -> bogus,
-            $attempts -> ((st?) $attempts), $updated -> ((st?) $updated) ).
-        return transaction::success [ _return_data ($ok -> TRUE) ].
-    }
-
-    // Phase D §5.6 flush test helpers. Inject a 3-message mig_deferred queue for `cid` (via the
-    // import path — REPLACE-if-present, leaves the active pin untouched), read the queued wire_ids
-    // in order, and invoke the real flush (drain FIFO + clear via a2a_messaging::flush_mig_deferred_actions).
-    trn qa_mig_inject_deferred _:($cid -> cid: global_id)
-    {
-        now = (current_transaction_info::get_transaction_time())?.
-        reply_command is a2a_protocol::reply_ref_t+ = ($wire_id -> "origin", $sentence -> 2).
-        reply_result is a2a_protocol::reply_ref_t+ = ($wire_id -> "w1", $sentence -> NIL).
-        q is a2a_messaging::deferred_msg_t[] = [
-            ($text -> "m0", $wire_id -> "w0", $reply_to -> NIL, $date -> now,
-             $message_kind -> a2a_protocol::message_kind_text),
-            ($text -> "{\"command\":\"m1\"}", $wire_id -> "w1",
-             $reply_to -> reply_command, $date -> now,
-             $message_kind -> a2a_protocol::message_kind_command),
-            ($text -> "{\"result\":\"m2\"}", $wire_id -> "w2",
-             $reply_to -> reply_result, $date -> now,
-             $message_kind -> a2a_protocol::message_kind_command_result) ].
-        a2a_messaging::mig_deferred cid -> q.
-        return transaction::success [ _return_data ($injected -> 3) ].
-    }
-    trn readonly qa_mig_deferred_ids _:($cid -> cid: global_id)
-    {
-        ids is str[] = [].
-        q = a2a_messaging::mig_deferred cid.
-        if q != NIL { sc q? -- ( -> m) { ids (_count ids|) -> (m $wire_id). } }
-        return ($ids -> ids, $count -> (_count ids|)).
-    }
-    trn qa_mig_flush _:($cid -> cid: global_id)
-    {
-        order is str = "".
-        queued is int = 0.
-        q = a2a_messaging::mig_deferred cid.
-        if q != NIL { queued -> (_count q?|).  sc q? -- ( -> m) { order -> order + (m $wire_id) + ",". } }
-        acts is transaction::action::type[] = a2a_messaging::flush_mig_deferred_actions cid.
-        action_count = _count acts|.
-        acts action_count -> _return_data ($flushed -> queued, $actions -> action_count, $order -> order).
-        return transaction::success acts.
-    }
-
     // Evidence probe for the existing E2E redrive mechanism: retain one fully
     // typed v10 message, then invoke the production redrive path unchanged.
     trn qa_typed_redrive _:($cid -> cid: global_id)
@@ -414,9 +238,10 @@ application actor loads libraries
         reply is a2a_protocol::reply_ref_t+ = ($wire_id -> "typed-origin", $sentence -> 3).
         inner = _write ($text -> "{\"result\":\"typed-redrive\"}", $wire_id -> "typed-redrive-w",
             $reply_to -> reply, $pv -> a2a_versions::wire_version,
-            $message_kind -> a2a_protocol::message_kind_command_result).
+            $message_kind -> a2a_protocol::message_kind_command_result,
+            $from_name -> "self", $to_name -> "self").
         delete a2a_messaging::unacked_e2e cid.
-        a2a_messaging::unacked_note cid "m" "typed-redrive-w" inner now.
+        a2a_messaging::unacked_note cid "m" "typed-redrive-w" inner now (a2a_messaging::names_key "self" "self").
         acts is transaction::action::type[] = a2a_messaging::redrive_unacked_actions cid.
         acts (_count acts|) -> _return_data ($actions -> (_count acts|)).
         return transaction::success acts.
@@ -467,21 +292,15 @@ application actor loads libraries
     // ---- Cross-library atomicity gate (spec §5.5 / plan B gate 5, blocks C/D) ----
     // Within ONE transaction: write ADAPT-library state (e2e m_staged via
     // stage_outbound_rotation), write CORE-library state (a2a_messaging
-    // contact_migration), queue an ACTION (a send), then ABORT. If the toolchain
-    // gives cross-library atomic rollback, a subsequent read sees NEITHER write
-    // (and the action never fired). If it does NOT, §5.5 handlers must switch to
-    // explicit prepare/commit records — so this gate's result decides phase C's shape.
+    // contact_pv), then ABORT. With cross-library atomic rollback a subsequent
+    // read sees NEITHER write — the property the re-key and receive paths rely on.
     trn qa_atomicity_abort _:($cid -> cid: global_id, $peer -> peer_blob: bin)
     {
         peer = (_read_or_abort peer_blob) safe address_document_types::t_e2e_bundle.
-        now = (current_transaction_info::get_transaction_time())?.
         // 1) ADAPT-library state write (e2e packet state):
         sid = e2e::stage_outbound_rotation cid peer.
         // 2) CORE-library state write (a2a_messaging packet state):
-        a2a_messaging::contact_migration cid -> (
-            $phase -> "offered", $initiator -> TRUE, $local_nonce -> sid,
-            $peer_nonce -> NIL, $epoch -> NIL, $session_id -> NIL,
-            $local_bundle -> NIL, $local_fp -> NIL, $attempts -> 1, $updated -> now ).
+        a2a_messaging::contact_pv cid -> 99.
         // 3) ABORT the whole tx AFTER both cross-library writes. Any transaction::action
         //    (send / _save_state) would ride the success return, which is never reached — so
         //    a queued action is inherently discarded on abort (MUFL actions fire ONLY on
@@ -502,69 +321,12 @@ application actor loads libraries
         abort ("fault-injection: inner dispatch aborts after self-heal replace (ok=" + (_str (r $ok)) + ")") when TRUE.
         return transaction::success [ _return_data ($ok -> (r $ok)) ].
     }
-    // ---- Phase-C §5.2 helpers (election + epoch determinism) ----
-    trn readonly qa_mig_initiator _:($peer -> peer: global_id)
-    { return ($initiator -> (a2a_messaging::mig_initiator peer), $mycid -> (_get_container_id())). }
-    trn readonly qa_mig_epoch _:($lo -> lo: global_id, $hi -> hi: global_id, $nlo -> nlo: bin, $nhi -> nhi: bin, $flo -> flo: bin, $fhi -> fhi: bin)
-    { return ($epoch -> (a2a_messaging::mig_epoch lo hi nlo nhi flo fhi)). }
-    trn readonly qa_mig_bundle_fp _
-    { return ($fp -> (a2a_messaging::e2e_bundle_fp (address_document::produce_my_address_document()))). }
-
-    // Trigger an OFFER to a contact (invokes mig_offer_actions: persists offered + sends).
-    trn qa_mig_trigger_offer _:($peer -> peer: global_id)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        actions is transaction::action::type[] = a2a_messaging::mig_offer_actions peer.
-        actions (_count actions|) -> (transaction::action::return_data ($kind -> $data, $payload -> ($triggered -> TRUE))).
-        actions (_count actions|) -> (transaction::action::return_data ($kind -> $save_state)).
-        return transaction::success actions.
-    }
-    // Re-send the STORED offer byte-identically from the initiator's FSM snapshot
-    // (simulates the sweep retransmit / a broker duplicate — same nonce, same bundle).
-    trn qa_mig_resend_offer _:($peer -> peer: global_id)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        st = a2a_messaging::contact_migration peer.
-        s = _read_or_abort (((st?) $local_bundle)?).
-        return transaction::success [
-            encrypted_channel::send_encrypted_tx peer (
-                $name -> a2a_messaging::e2e_migrate_offer_tx,
-                $targ -> ( $ad -> (s $ad), $cert -> (s $cert), $root_profile -> (s $root_profile),
-                           $cp_binding -> (s $cp_binding), $nonce -> ((st?) $local_nonce), $peer_nonce -> NIL,
-                           $pv -> a2a_versions::wire_version, $caps -> (a2a_capabilities::self_cap_ids NIL) ) ),
-            (transaction::action::return_data ($kind -> $data, $payload -> ($resent -> TRUE))) ].
-    }
-    // Read the FSM entry for a contact (phase / epoch / initiator).
-    trn readonly qa_mig_state _:($cid -> cid: global_id)
-    {
-        st = a2a_messaging::contact_migration cid.
-        return (
-            $present   -> (st != NIL),
-            $phase     -> ((st == NIL ?? "" ; ((st?) $phase))),
-            $epoch     -> ((st == NIL ?? NIL ; ((st?) $epoch))),
-            $initiator -> ((st == NIL ?? FALSE ; ((st?) $initiator)))
-        ).
-    }
-    // Read the committed-epoch pin (contact_e2e_epoch) + the advertisement pin (contact_e2e_seen).
-    trn readonly qa_mig_pin _:($cid -> cid: global_id)
-    {
-        ep = a2a_messaging::contact_e2e_epoch cid.
-        epb is bin+ = NIL.
-        esid is bin+ = NIL.
-        if ep != NIL { epb -> (ep?) $epoch.  esid -> (ep?) $session_id. }
-        return (
-            $pinned     -> (ep != NIL),
-            $epoch      -> epb,
-            $session_id -> esid,
-            $seen       -> ((a2a_messaging::contact_e2e_seen cid) == TRUE)
-        ).
-    }
 
     // Read both libraries' state for `cid` AFTER the aborted tx: both must be absent.
     trn readonly qa_atomicity_check _:($cid -> cid: global_id)
     {
         return (
-            $core_present  -> ((a2a_messaging::contact_migration cid) != NIL),
+            $core_present  -> ((a2a_messaging::contact_pv cid) != NIL),
             $adapt_present -> ((e2e::staged_session_id cid) != NIL)
         ).
     }

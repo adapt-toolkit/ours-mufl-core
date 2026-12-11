@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # COMPILE-ONLY regression guard (no broker, no driver): compile fatcompile_actor.mu — which loads
-# the heavy daemon-side libs TOGETHER (a2a_messaging migration surface + a2a_cluster) through the
+# the daemon-side core libs TOGETHER (a2a_messaging + a2a_protocol + a2a_capabilities, the daemon mix) through the
 # __t_wrapper meta path — against THIS core. Producing a .muflo IS the pass. Guards against a
 # migration-core change re-inflating per-unit meta-stage reduction past the 1M-step ceiling for a
 # multi-heavy-lib packet (the class of failure that broke the ours-mcp daemon build @ 7a14d65 via
@@ -33,7 +33,7 @@ config script
 }
 CFG
 cd "$BUILD"
-echo "compiling fatcompile_actor (a2a_messaging + a2a_cluster) against $CORE_DIR core…"
+echo "compiling fatcompile_actor (daemon library mix) against $CORE_DIR core…"
 MUFL_STDLIB_PATH="$STDLIB" "$COMPILE" -mp "$AT/meta" -mp "$AT/transactions" fatcompile_actor.mu 2>&1 \
   | grep -vE "Unused symbol|browser_attestation|identity_proof_document_impl" | tail -6
 if ls ./*.muflo >/dev/null 2>&1; then echo "FATCOMPILE: OK (heavy-lib combo compiles under the meta-fuel ceiling)"; exit 0

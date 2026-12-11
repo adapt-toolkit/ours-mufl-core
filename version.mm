@@ -17,10 +17,10 @@ library version
 
     // This MUST be updated every time we update ANY code in the shared core.
     //
-    // 0.14.0 — ACK-ledgered runtime command-catalog refresh for established
-    // contacts, with wire v11 as positive parser evidence.
+    // 1.0.0 — principal identities: named contact rows, names on the wire,
+    // wire v12 as the only dialect, state format 2.
     hidden {
-        core_version = create_version 0 14 0.
+        core_version = create_version 1 0 0.
     }
 
     fn get_core_version(_) = core_version.

@@ -9,14 +9,11 @@ trimmed version of the same pattern.
 
 Four things every host actor must get right:
 
-1. **The application is named `actor`.** Two wire-visible inbound transaction names are
-   fixed as `::actor::accept_contact` and `::actor::receive_message` (compatibility with
-   pre-migration clients — see the header of
-   [`a2a_messaging.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_messaging.mm)).
-   A peer's `send_message` delivers to `::actor::receive_message`, so your application
-   must carry that name and ship a one-line shim that delegates to
-   `a2a_messaging::handle_receive_message`. All newer inbound legs (invite redeem,
-   files, restore) are library-routed and need no shim.
+1. **The application is named `actor`.** Host-side transactions (`export_state`,
+   `import_state`, your inbox views) are addressed `::actor::<name>` by the SDK and the
+   test drivers. Every wire-visible inbound transaction (invite redeem, messages, files,
+   receipts, removal notices) is library-routed `::a2a_messaging::<name>`, so the host
+   ships **no** delegating shims.
 2. **Init wiring.** `key_storage`, `encrypted_channel`, and `a2a_messaging` each take an
    `init` call in your actor's `hidden` block: the first two need the `_read_or_abort`
    deserialization primitive; `a2a_messaging::init` additionally takes your storage
@@ -101,9 +98,6 @@ Four things every host actor must get right:
            ).
        }
 
-       // The core's send_message delivers to the legacy ::actor::receive_message name;
-       // this shim routes it into the core receive handler (→ on_message_received hook).
-       trn receive_message args: any { return a2a_messaging::handle_receive_message args. }
        trn readonly list_incoming_messages _ { return ($inbox -> inbox). }
 
        // Version probe: the compiled-in core version, observable at runtime.
@@ -149,6 +143,6 @@ Success markers:
 - Compiler ends with `SAVED TO FILE: <…muflo>`.
 - `ls *.muflo` shows exactly one unit (a new hash — the old one is gone).
 
-For what the hooks feed into — deferred sends, degraded contacts, restore — see
+For what the hooks feed into — sends, receives, and contacts without an address document — see
 [Messaging](../how-it-works/messaging.md). Next:
 [04 · Connect & message](./04-connect-and-message.md).

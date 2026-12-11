@@ -23,23 +23,20 @@ Your `config.mufl` loads it with `config_load #"core"`. The full setup is in
 
 ## Modules at a glance
 
-Seven `.mm` libraries and one config export. See [Modules](../reference/modules.md) for
+Six `.mm` libraries and one config export. See [Modules](../reference/modules.md) for
 per-module purpose and source links.
 
 | File | Role |
 |------|------|
-| [`a2a_protocol.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_protocol.mm) | Wire shapes (invites, certs, profiles) and verification helpers |
+| [`a2a_protocol.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_protocol.mm) | Wire shapes (invites, contacts, reply references) |
 | [`a2a_messaging.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_messaging.mm) | Invite, contact, send/receive message, and send/receive file transactions |
 | [`a2a_capabilities.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_capabilities.mm) | App manifest, verb dispatch, well-known capabilities |
-| [`a2a_cluster.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_cluster.mm) | Child lifecycle, host-local contact book, cluster management |
-| [`a2a_monitoring.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_monitoring.mm) | Monitoring copy receiver (CP side) |
-| [`a2a_control.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_control.mm) | Control-plane transport |
 | [`version.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/version.mm) | Core version, readable at runtime via `get_core_version` |
 
 Source: [`README.md`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/README.md).
 
 ## Next steps
 
-- [Identity: roots & roles](./identity.md) — delegation hierarchy and verification
+- [Identity](./identity.md) — address documents and bundle verification
 - [Invites & contacts](./invites-and-contacts.md) — ephemeral-key invite and redeem flow
-- [Messaging](./messaging.md) — send, receive, and contact-restore
+- [Messaging](./messaging.md) — send and receive

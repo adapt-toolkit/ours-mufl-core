@@ -94,18 +94,22 @@ uses. For what the three legs of the invite redeem do on the wire, see
      // compiled-in core version is observable at runtime
      console.log('core version:', ro(A, '::actor::get_version').Reduce('core').Visualize());
 
-     // 1. A mints an invite
-     const m = await mutate(A, '::a2a_messaging::generate_invite', { name: 'Bob' });
+     // 0. each side exposes the identity that will act (name + actor type)
+     await mutate(A, '::a2a_messaging::expose_identity', { name: 'alice', type: 'human' });
+     await mutate(B, '::a2a_messaging::expose_identity', { name: 'bob', type: 'agent' });
+
+     // 1. A mints an invite as its identity 'alice'
+     const m = await mutate(A, '::a2a_messaging::generate_invite', { identity: 'alice', name: 'Bob' });
      const invite = Buffer.from(m.Reduce('invite').GetBinary());
      ok(invite.length > 0, 'generate_invite returned an invite blob');
 
      // 2. B redeems it
-     await mutate(B, '::a2a_messaging::add_contact', { invite: binv(B, invite), name: 'Alice' });
+     await mutate(B, '::a2a_messaging::add_contact', { identity: 'bob', invite: binv(B, invite), name: 'Alice' });
      await sleep(5000);
 
      // 3. RECEIVER-side: both contact books list the other
-     const lcA = ro(A, '::a2a_messaging::list_contacts').Visualize();
-     const lcB = ro(B, '::a2a_messaging::list_contacts').Visualize();
+     const lcA = ro(A, '::a2a_messaging::list_contacts', { identity: 'alice' }).Visualize();
+     const lcB = ro(B, '::a2a_messaging::list_contacts', { identity: 'bob' }).Visualize();
      ok(new RegExp(B.cid).test(lcA), 'A list_contacts includes B cid');
      ok(new RegExp(A.cid).test(lcB), 'B list_contacts includes A cid');
 

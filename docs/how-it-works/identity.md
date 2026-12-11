@@ -1,56 +1,49 @@
-# Identity: roots & roles
+# Identity
 
-An identity in ours.network is either a **root** — a self-sovereign keypair — or a **delegated
-role** anchored to a root. A root's `delegation_cert` field is `NIL`; detection is structural,
-not a flag. A role carries a signed `delegation_cert_t` that binds the role's container id and
-address-document hash to its root, signed by the root's keys.
+A **principal** is one MUFL packet: one keypair, one container id (the principal CID) and one
+signed **address document** (AD) holding the key list and, for end-to-end capable packets, the
+public E2E bundle. An **identity** is a named member of exactly one principal: a name plus an
+actor type. Identities have no keys of their own, and there is no certificate, delegation or
+hierarchy between a principal and its identities, or between principals.
 
-Source: [`a2a_protocol.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_protocol.mm).
+Source: [`a2a_messaging.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_messaging.mm).
 
-## Delegation verification
+## Exposure
 
-When a peer presents its identity during invite redemption, verify the full chain with
-`verify_peer_delegation`:
+The host creates identities locally. An identity becomes part of the principal's protocol state
+only at its first ADAPT operation, when the host runs `expose_identity {$name, $type}`:
 
-```
-fn verify_peer_delegation (
-    peer_cid:    global_id,
-    peer_ad_hash: hash_code,
-    cert:         delegation_cert_t,
-    rp:           root_profile_t
-) -> contact_root_t
-```
+- `exposed_identities` maps each exposed name to its actor type and is exported with the
+  principal state.
+- Exposing the same name with the same type again is a no-op; a different type aborts with
+  `IDENTITY_TYPE_MISMATCH`, because an identity's type is fixed for its life.
+- The actor type is free-form descriptive metadata (`agent`, `human`, `application` or any
+  custom string such as `printer`). It is stored and sent exactly as given; there is no type
+  registry and nothing grants or restricts anything based on it.
+- Invite operations act as one exposed identity (`$identity`); an unexposed name aborts with
+  `NAME_NOT_EXPOSED`.
+- `remove_identity {$name}` drops the exposure together with the invites that identity minted and
+  the redemptions it started.
 
-The root profile carries the root's key list, so no prior knowledge of the root is needed. On
-success the function returns a `contact_root_t` (root container id, root name, role id) to store
-beside the contact. Any mismatch — wrong version, mismatched cid, bad signature — aborts.
+## Bundle verification
 
-## Control-plane governance (§3c)
+During invite redemption each side sends an identity bundle: the principal's AD plus the acting
+identity's `$name` and `$type`. The receiver checks it with `verify_identity_bundle` before any
+registration write:
 
-Two verifiers support the optional non-enforcing governance edge between a root and its control
-plane:
+1. **cid-bind** — the AD's container id must equal the authenticated sender (`$from` of the
+   framework-signed envelope).
+2. **proof of possession** — `process_address_document` verifies the AD's self-signature and
+   internal consistency, and aborts on a forged or inconsistent document.
 
-- **`verify_cp_attestation`** — verifies the CP's signed attestation that it governs a given
-  root. Requires the caller to have run `process_address_document` on the CP's address document
-  first.
-- **`verify_root_cp_binding`** — verifies the root's self-signed edge naming the CP, domain-
-  separated by `cp_attestation_context_tag`. The authoritative monitoring gate remains the
-  6-digit bind ceremony; these verifiers let peers TOFU-pin the governance edge without an extra
-  round-trip.
-
-Source: [`a2a_protocol.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_protocol.mm).
+Peers authenticate principals, not identities: the name and type are what the sending principal
+says about its own identity, inside the encrypted payload.
 
 ## Wire shapes and the structural-records rule
 
-All identity wire shapes are MUFL record types defined in `a2a_protocol.mm`. The key protocol
-guarantee is: moving a shape between libraries never changes its bytes; renaming or retyping a
-`$field` does. Field names are the version boundary. Example shapes:
-
-```
-metadef delegation_cert_t: ($c -> delegation_core_t, $s -> crypto_signature).
-metadef root_profile_t:    ($p -> root_profile_core_t, $s -> crypto_signature).
-metadef root_cp_binding_t: ($c -> root_cp_binding_core_t, $s -> crypto_signature).
-```
+All wire shapes are MUFL record types. The key protocol guarantee is: moving a shape between
+libraries never changes its bytes; renaming or retyping a `$field` does. Field names are the
+version boundary. See [Versioning](./versioning.md).
 
 The invite shape carries no identity keys — identity material moves inside the encrypted
 two-message redeem hop (see [Invites & contacts](./invites-and-contacts.md)).

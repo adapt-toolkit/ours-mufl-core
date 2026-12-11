@@ -2,12 +2,11 @@
 // M2 loopback test suite for the core-3.0 ephemeral-invite redeem flow.
 // Asserts RECEIVER-SIDE outcomes (state), per the Critic requirement.
 //
-// T/V/RC-series only — the a2a_notifications N-series moved to notif.mjs (its own
-// compiled unit, notif_actor.mu). The shared wrapper/packet bootstrap + the
+// T/V/RC-series. The shared wrapper/packet bootstrap + the
 // mk/wire/mutate/ro/binv/mkPacket/sleep/log helpers live in ./test_common.mjs.
 import { resolve } from 'node:path';
 import * as fs from 'node:fs';
-import { createHarness, mk } from './test_common.mjs';
+import { createHarness, hasLinkCommand, mk } from './test_common.mjs';
 
 const BROKER_URL = process.env.BROKER_URL || 'ws://127.0.0.1:9790';
 const UNIT_DIR = resolve('.');
@@ -18,31 +17,14 @@ const isT = (s) => /true/i.test(String(s));
 
 let wrapper, mutate, ro, binv, mkPacket, sleep, log;
 const st = (id) => { const s = ro(id, '::actor::qa_state', undefined); return {
-  c: +s.Reduce('n_contacts').Visualize(), p: +s.Reduce('n_peer_ads').Visualize(),
-  pi: +s.Reduce('n_pending_invites').Visualize(), pr: +s.Reduce('n_pending_redemptions').Visualize(),
-  cr: +s.Reduce('n_contact_roots').Visualize(),
-  prs: +s.Reduce('n_pending_restores').Visualize(), rr: +s.Reduce('n_restore_replies').Visualize(),
-  dq: +s.Reduce('n_deferred').Visualize() }; };
-const lc = (id) => ro(id, '::a2a_messaging::list_contacts', undefined).Visualize();
+  c: +s.Reduce('n_contacts').Visualize(), p: +s.Reduce('n_peer_ads').Visualize(), rows: +s.Reduce('n_rows').Visualize(),
+  pi: +s.Reduce('n_pending_invites').Visualize(), pr: +s.Reduce('n_pending_redemptions').Visualize() }; };
+const lc = (id, identity = 'self') => ro(id, '::a2a_messaging::list_contacts', { identity }).Visualize();
 const adBlob = (id) => Buffer.from(ro(id, '::actor::qa_export_ad', undefined).Reduce('ad').GetBinary());
 const setName = (id, n) => mutate(id, '::a2a_messaging::set_my_name', { name: n });
-
-async function delegate(root, role, roleName) {
-  const roleAd = Buffer.from(ro(role, '::actor::export_address_document', undefined).GetBinary());
-  const signed = await mutate(root, '::actor::sign_delegation', { role_ad: binv(root, roleAd), role_id: roleName });
-  const cert = Buffer.from(signed.Reduce('cert').GetBinary());
-  const prof = await mutate(root, '::actor::export_root_profile', {});
-  const profBlob = Buffer.from(prof.Reduce('profile').GetBinary());
-  const rootAd = Buffer.from(ro(root, '::actor::export_address_document', undefined).GetBinary());
-  // Also mint the v1-AD-bound cert: the root signs a delegation over the role's
-  // DOWN-LEVELLED (bundle-less) AD, so a cross-version (0.11.2) peer that hashes
-  // the v1 AD it receives finds a matching $role_ad_hash. This is the daemon's
-  // real sa() flow — sign_delegation takes any AD blob, so we hand it the v1 one.
-  const roleAdV1 = Buffer.from((await mutate(role, '::actor::export_v1_address_document', {})).Reduce('ad').GetBinary());
-  const signedV1 = await mutate(root, '::actor::sign_delegation', { role_ad: binv(root, roleAdV1), role_id: roleName });
-  const certV1 = Buffer.from(signedV1.Reduce('cert').GetBinary());
-  await mutate(role, '::actor::set_delegation', { cert: binv(role, cert), root_ad: binv(role, rootAd), root_profile: binv(role, profBlob), cert_v1: binv(role, certV1) });
-}
+// The redeemer's per-redemption attempt id from an add_contact result (undefined
+// when the build under test does not return one).
+const attemptOf = (r) => { try { const v = r.Reduce('attempt'); return /^[0-9A-F]{64}$/i.test(v.Visualize()) ? v.Visualize() : undefined; } catch { return undefined; } };
 
 async function main() {
   const h = await createHarness({ brokerUrl: BROKER_URL, unitDir: UNIT_DIR, logTag: 't' });
@@ -56,11 +38,11 @@ async function main() {
   // ---------- T1 happy-flat ----------
   CUR = 'T1 happy-flat';
   console.log('\n=== T1 happy-flat ===');
-  let m = await mutate(I, '::a2a_messaging::generate_invite', { name: 'TheResponder' });
+  let m = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: 'TheResponder' });
   const blob1 = Buffer.from(m.Reduce('invite').GetBinary());
   ok(m.Reduce('mode').Visualize() === 'one_time', `absent mode defaults to the $one_time enum`);
   ok(st(I).pi === 1, `inviter has 1 pending_invite after mint`);
-  await mutate(R, '::a2a_messaging::add_contact', { invite: binv(R, blob1), name: 'MyInviter' });
+  await mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, blob1), name: 'MyInviter' });
   await sleep(5000);
   const i1 = st(I); const r1 = st(R);
   log(`I=${JSON.stringify(i1)} R=${JSON.stringify(r1)}`);
@@ -71,11 +53,11 @@ async function main() {
   ok(new RegExp(I.cid).test(lc(R)), `responder list_contacts includes inviter cid`);
   ok(new RegExp(R.cid).test(lc(I)), `inviter list_contacts includes responder cid`);
   // bidirectional encrypted_channel round-trip
-  const smIR = await mutate(I, '::a2a_messaging::send_message', { contact: R.cid, text: 'msg-I-to-R' });
+  const smIR = await mutate(I, '::a2a_messaging::send_message', { identity: 'self', contact: R.cid, text: 'msg-I-to-R' });
   const msgWireIR = smIR.Reduce('wire_id').Visualize();
   await sleep(2500);
   ok(/msg-I-to-R/.test(ro(R, '::actor::list_incoming_messages', undefined).Visualize()), `send_message I→R round-trips over encrypted_channel`);
-  await mutate(R, '::a2a_messaging::send_message', { contact: I.cid, text: 'msg-R-to-I' });
+  await mutate(R, '::a2a_messaging::send_message', { identity: 'self', contact: I.cid, text: 'msg-R-to-I' });
   await sleep(2500);
   ok(/msg-R-to-I/.test(ro(I, '::actor::list_incoming_messages', undefined).Visualize()), `send_message R→I round-trips over encrypted_channel`);
 
@@ -85,19 +67,19 @@ async function main() {
     let unsupported = false;
     try {
       await mutate(I, '::a2a_messaging::send_message',
-        { contact: R.cid, text: '{"command":"ping","arguments":{}}', message_kind: 'command' });
+        { identity: 'self', contact: R.cid, text: '{"command":"ping","arguments":{}}', message_kind: 'command' });
     } catch (e) { unsupported = /does not advertise command support/i.test(String(e)); }
     ok(unsupported, `command producer fails closed before SEND when the peer catalog is absent`);
 
     await mutate(I, '::actor::qa_set_contact_command_catalog', { cid: R.cid, catalog });
     const command = await mutate(I, '::a2a_messaging::send_message',
-      { contact: R.cid, text: '{"command":"ping","arguments":{}}', message_kind: 'command' });
+      { identity: 'self', contact: R.cid, text: '{"command":"ping","arguments":{}}', message_kind: 'command' });
     const commandWire = command.Reduce('wire_id').Visualize();
     await sleep(2500);
     const rin = ro(R, '::actor::list_incoming_messages', undefined).Visualize();
     ok(/command/.test(rin) && /ping/.test(rin), `v10 command kind/body reach the ordinary receive hook`);
 
-    await mutate(R, '::a2a_messaging::send_message', {
+    await mutate(R, '::a2a_messaging::send_message', { identity: 'self',
       contact: I.cid, text: '{"ok":true,"result":"pong"}', message_kind: 'command_result',
       reply_to: { wire_id: commandWire }
     });
@@ -107,7 +89,7 @@ async function main() {
       `v10 command_result preserves kind and reply_to correlation`);
 
     let invalidKind = false;
-    try { await mutate(I, '::a2a_messaging::send_message', { contact: R.cid, text: '{}', message_kind: 'future_kind' }); }
+    try { await mutate(I, '::a2a_messaging::send_message', { identity: 'self', contact: R.cid, text: '{}', message_kind: 'future_kind' }); }
     catch (e) { invalidKind = /value set|message_kind|runtime mismatch/i.test(String(e)); }
     ok(invalidKind, `unknown local message kind is rejected by the enum boundary before SEND`);
   }
@@ -121,8 +103,8 @@ async function main() {
     const catB = '{"commands":[{"name":"b.ping","input_schema":{}}]}';
     await mutate(CA, '::actor::qa_set_command_catalog', { catalog: catA });
     await mutate(CB, '::actor::qa_set_command_catalog', { catalog: catB });
-    const ci = await mutate(CA, '::a2a_messaging::generate_invite', { name: 'CatalogB' });
-    await mutate(CB, '::a2a_messaging::add_contact', { invite: binv(CB, Buffer.from(ci.Reduce('invite').GetBinary())), name: 'CatalogA' });
+    const ci = await mutate(CA, '::a2a_messaging::generate_invite', { identity: 'self', name: 'CatalogB' });
+    await mutate(CB, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(CB, Buffer.from(ci.Reduce('invite').GetBinary())), name: 'CatalogA' });
     await sleep(5000);
     const seenA = ro(CA, '::actor::qa_get_command_catalogs', { cid: CB.cid }).Visualize();
     const seenB = ro(CB, '::actor::qa_get_command_catalogs', { cid: CA.cid }).Visualize();
@@ -139,12 +121,18 @@ async function main() {
     ok(/a\.ping/.test(restoredCatalogs) && /b\.ping/.test(restoredCatalogs) && !/changed\./.test(restoredCatalogs),
       `actual export→import round-trip restores both opaque command catalogs`);
 
+    // Format boundary (C5a): pre-principal state blobs are refused, not upgraded;
+    // the current-format round-trip above is the positive pairing.
     const CL = mk('catalog-legacy');
     await mkPacket(CL, 'catalog-legacy-seed');
-    await mutate(CL, '::actor::qa_import_legacy_core', {});
-    const absentCatalogs = ro(CL, '::actor::qa_get_command_catalogs', { cid: CA.cid }).Visualize();
-    ok(!/commands/.test(absentCatalogs),
-      `legacy core import with both catalog fields absent keeps compatible empty defaults`);
+    const nameBefore = ro(CL, '::actor::export_state', undefined).Visualize();
+    for (const [fmt, label] of [[null, 'unstamped (format 0)'], [1, 'format 1']]) {
+      const err = await mutate(CL, '::actor::qa_import_legacy_core', { fmt }).then(() => '', (e) => String(e.message || e));
+      ok(/predates principal identities/.test(err), `FB: a ${label} core blob is refused at import (${err.split('\n')[0].slice(0, 120)})`);
+    }
+    ok(ro(CL, '::actor::export_state', undefined).Visualize() === nameBefore, 'FB: the refused imports changed no state');
+    const futErr = await mutate(CL, '::actor::qa_import_legacy_core', { fmt: 3 }).then(() => '', (e) => String(e.message || e));
+    ok(/newer than this code/.test(futErr), 'FB: a newer-format blob is refused with the upgrade message');
 
     // Existing-contact refresh: unlike the fresh handshake above, these peers
     // establish with empty catalogs and only then add/change/remove commands.
@@ -153,8 +141,8 @@ async function main() {
     await setName(CU, 'CatalogUpdateA'); await setName(CV, 'CatalogUpdateB');
     await mutate(CU, '::actor::qa_init_caps', { advertise: [] });
     await mutate(CV, '::actor::qa_init_caps', { advertise: [] });
-    const cui = await mutate(CU, '::a2a_messaging::generate_invite', { name: 'CatalogUpdateB' });
-    await mutate(CV, '::a2a_messaging::add_contact', {
+    const cui = await mutate(CU, '::a2a_messaging::generate_invite', { identity: 'self', name: 'CatalogUpdateB' });
+    await mutate(CV, '::a2a_messaging::add_contact', { identity: 'self',
       invite: binv(CV, Buffer.from(cui.Reduce('invite').GetBinary())), name: 'CatalogUpdateA'
     });
     await sleep(5000);
@@ -236,20 +224,14 @@ async function main() {
     await setName(OLD, 'CatalogOldPeer'); await setName(NEW, 'CatalogOldSender');
     await mutate(OLD, '::actor::qa_init_caps', { advertise: [] });
     await mutate(NEW, '::actor::qa_init_caps', { advertise: [] });
-    const oldInvite = await mutate(NEW, '::a2a_messaging::generate_invite', { name: 'CatalogOldPeer' });
-    await mutate(OLD, '::a2a_messaging::add_contact', {
+    const oldInvite = await mutate(NEW, '::a2a_messaging::generate_invite', { identity: 'self', name: 'CatalogOldPeer' });
+    await mutate(OLD, '::a2a_messaging::add_contact', { identity: 'self',
       invite: binv(OLD, Buffer.from(oldInvite.Reduce('invite').GetBinary())), name: 'CatalogOldSender'
     });
     await sleep(5000);
-    await mutate(NEW, '::actor::qa_set_contact_pv', { cid: OLD.cid, pv: 10 });
-    await mutate(NEW, '::actor::qa_set_command_catalog', {
-      catalog: '{"commands":[{"name":"v11.only","input_schema":{}}]}'
-    });
-    await mutate(NEW, '::a2a_messaging::reconcile_advertise', {});
-    await sleep(2500);
-    let oldSeen = ro(OLD, '::actor::qa_get_command_catalogs', { cid: NEW.cid }).Visualize();
-    ok(!/v11\.only/.test(oldSeen), `catalog refresh does not target a peer without positive v11 evidence`);
-    await mutate(NEW, '::actor::qa_set_contact_pv', { cid: OLD.cid, pv: 11 });
+    // (The "no positive v11 evidence" half was removed with the v12 floor: every
+    // contact speaks the current dialect.)
+    let oldSeen = '';
     await mutate(NEW, '::actor::qa_set_command_catalog', {
       catalog: '{"commands":[{"name":"v11.upgraded","input_schema":{}}]}'
     });
@@ -260,7 +242,7 @@ async function main() {
 
   // ---------- T1 file round-trip (send_file both directions) ----------
   const sfIR = await mutate(I, '::a2a_messaging::send_file',
-    { contact: R.cid, filename: 'hello.png', mime: 'image/png', data: binv(I, Buffer.from('\x89PNG\r\n\x1a\nDATA')) });
+    { identity: 'self', contact: R.cid, filename: 'hello.png', mime: 'image/png', data: binv(I, Buffer.from('\x89PNG\r\n\x1a\nDATA')) });
   const fileWireIR = sfIR.Reduce('wire_id').Visualize();
   await sleep(2500);
   {
@@ -271,24 +253,15 @@ async function main() {
     ok(new RegExp(fileWireIR).test(rf), `send_file I→R: stored wire_id matches the send return`);
   }
   await mutate(R, '::a2a_messaging::send_file',
-    { contact: I.cid, filename: 'reply.txt', mime: 'text/plain', data: binv(R, Buffer.from('hi')) });
+    { identity: 'self', contact: I.cid, filename: 'reply.txt', mime: 'text/plain', data: binv(R, Buffer.from('hi')) });
   await sleep(2500);
   ok(/reply\.txt/.test(ro(I, '::actor::list_incoming_files', undefined).Visualize()),
     `send_file R→I: inviter received file reply.txt`);
 
-  // ---------- T1 file monitoring summary (metadata-only; never the bytes) ----------
-  {
-    const r = await mutate(I, '::actor::qa_file_summary',
-      { filename: 'hello.png', mime: 'image/png', data: binv(I, Buffer.from('ABCDE')) });
-    const summary = r.Reduce('summary').Visualize();
-    ok(summary === '[file] hello.png (image/png, 5 B)', `file monitor summary is metadata-only: "${summary}"`);
-    ok(!/ABCDE/.test(summary), `file monitor summary never carries the file bytes`);
-  }
-
   // ---------- T1 cross-kind reply (one shared wire_id namespace) ----------
   // A MESSAGE replying to a FILE: reply_to points at the file's wire_id (from I→R).
   await mutate(R, '::a2a_messaging::send_message',
-    { contact: I.cid, text: 'reply-to-file', reply_to: { wire_id: fileWireIR } });
+    { identity: 'self', contact: I.cid, text: 'reply-to-file', reply_to: { wire_id: fileWireIR } });
   await sleep(2500);
   {
     const im = ro(I, '::actor::list_incoming_messages', undefined).Visualize();
@@ -297,7 +270,7 @@ async function main() {
   }
   // A FILE replying to a MESSAGE: reply_to points at the message's wire_id (from I→R).
   await mutate(R, '::a2a_messaging::send_file',
-    { contact: I.cid, filename: 'answer.bin', mime: 'application/octet-stream',
+    { identity: 'self', contact: I.cid, filename: 'answer.bin', mime: 'application/octet-stream',
       data: binv(R, Buffer.from('Z')), reply_to: { wire_id: msgWireIR } });
   await sleep(2500);
   {
@@ -317,7 +290,7 @@ async function main() {
     await setName(PI, 'PublicInviter'); await setName(PA, 'PublicA');
     await setName(PB, 'PublicB'); await setName(PC, 'PublicC');
 
-    const pub = await mutate(PI, '::a2a_messaging::generate_invite', { mode: 'public' });
+    const pub = await mutate(PI, '::a2a_messaging::generate_invite', { identity: 'self', mode: 'public' });
     const pubBlob = Buffer.from(pub.Reduce('invite').GetBinary());
     const pubId = pub.Reduce('invite_id').Visualize();
     ok(pub.Reduce('mode').Visualize() === 'public' && isT(pub.Reduce('reusable').Visualize()),
@@ -328,8 +301,8 @@ async function main() {
     ok(new RegExp(pubId).test(listed) && /public/.test(listed),
       `pending state + list_invites preserve the $public enum`);
 
-    await mutate(PA, '::a2a_messaging::add_contact', { invite: binv(PA, pubBlob) });
-    await mutate(PB, '::a2a_messaging::add_contact', { invite: binv(PB, pubBlob) });
+    await mutate(PA, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(PA, pubBlob) });
+    await mutate(PB, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(PB, pubBlob) });
     await sleep(5000);
     ok(new RegExp(PA.cid).test(lc(PI)) && new RegExp(PB.cid).test(lc(PI)),
       `two distinct peers redeem the same $public invite`);
@@ -337,7 +310,7 @@ async function main() {
 
     const beforeInvalid = st(PI).pi;
     let invalidRejected = false;
-    try { await mutate(PI, '::a2a_messaging::generate_invite', { mode: 'future_mode' }); }
+    try { await mutate(PI, '::a2a_messaging::generate_invite', { identity: 'self', mode: 'future_mode' }); }
     catch (e) { invalidRejected = /value set|match|mode|argument|cast/i.test(String(e)); }
     ok(invalidRejected && st(PI).pi === beforeInvalid,
       `unknown present mode is rejected by the closed enum with no invite minted`);
@@ -347,7 +320,7 @@ async function main() {
       `revoke_invite reports the stored $public enum`);
     ok(st(PI).pi === 0, `revocation removes the reusable invite`);
     const rejBefore = PI.rejects.length;
-    await mutate(PC, '::a2a_messaging::add_contact', { invite: binv(PC, pubBlob) });
+    await mutate(PC, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(PC, pubBlob) });
     await sleep(3000);
     ok(PI.rejects.slice(rejBefore).some((x) => /already-redeemed|Unknown or already/.test(x)) &&
        !new RegExp(PI.cid).test(lc(PC)), `revoked $public invite cannot admit another peer`);
@@ -361,7 +334,7 @@ async function main() {
     await mkPacket(DP, 'durable-public-seed');
     await mkPacket(DR, 'durable-redeemer-seed');
     await setName(DP, 'DurableInviter'); await setName(DR, 'DurableRedeemer');
-    const minted = await mutate(DP, '::a2a_messaging::generate_invite', { mode: 'public' });
+    const minted = await mutate(DP, '::a2a_messaging::generate_invite', { identity: 'self', mode: 'public' });
     const durableBlob = Buffer.from(minted.Reduce('invite').GetBinary());
     const durableId = minted.Reduce('invite_id').Visualize();
     let mismatchRejected = false;
@@ -383,7 +356,7 @@ async function main() {
     await mutate(DP2, '::actor::import_state', DP2.pw.packet.ParseValue(new Uint8Array(saved)));
     ok(st(DP2).pi === 1, `repeated byte-identical import is idempotent`);
 
-    await mutate(DR, '::a2a_messaging::add_contact', { invite: binv(DR, durableBlob) });
+    await mutate(DR, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(DR, durableBlob) });
     await sleep(5000);
     ok(new RegExp(DR.cid).test(lc(DP2)), `the exact pre-export blob redeems after Serialize → ParseValue → import`);
 
@@ -395,17 +368,17 @@ async function main() {
     await mutate(DP3, '::actor::import_state', DP3.pw.packet.ParseValue(new Uint8Array(revokedSaved)));
     ok(st(DP3).pi === 0, `post-revoke snapshot cannot resurrect public authority`);
 
-    const oldStyle = await mutate(DP3, '::a2a_messaging::generate_invite', { mode: 'public' });
+    const oldStyle = await mutate(DP3, '::a2a_messaging::generate_invite', { identity: 'self', mode: 'public' });
     ok(oldStyle.Reduce('invite_id').Visualize() !== '', `old-export fallback probe minted public authority`);
     await mutate(DP3, '::actor::qa_import_without_public_fields', {});
-    ok(st(DP3).pi === 0, `format-1 export without additive public fields recovers no invites`);
+    ok(st(DP3).pi === 0, `an export without the public-invite fields recovers no invites`);
   }
 
   // ---------- T3 single-use (reuse blob1, already consumed) ----------
   CUR = 'T3 single-use';
   console.log('\n=== T3 single-use ===');
   const before = st(I); const rej0 = I.rejects.length;
-  await mutate(R, '::a2a_messaging::add_contact', { invite: binv(R, blob1), name: 'again' });
+  await mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, blob1), name: 'again' });
   await sleep(3000);
   const after = st(I);
   ok(I.rejects.slice(rej0).some((x) => /already-redeemed|Unknown or already/.test(x)), `2nd leg-1 for the same invite_id aborts "already-redeemed" at inviter`);
@@ -414,7 +387,7 @@ async function main() {
   // ---------- T4 invalid-then-valid (bad box must NOT consume) ----------
   CUR = 'T4 invalid-then-valid';
   console.log('\n=== T4 invalid-then-valid ===');
-  m = await mutate(I, '::a2a_messaging::generate_invite', { name: 'P4' });
+  m = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: 'P4' });
   const blob4 = Buffer.from(m.Reduce('invite').GetBinary());
   const piAfterMint = st(I).pi; const rejb = I.rejects.length;
   await mutate(R, '::actor::qa_leg1_badbox', { invite: binv(R, blob4) });
@@ -422,14 +395,14 @@ async function main() {
   ok(I.rejects.slice(rejb).some((x) => /Decryption failed|crypto box|read/i.test(x)), `bad box: inviter leg-2 aborts at decrypt`);
   ok(st(I).pi === piAfterMint, `bad box did NOT consume the invite (pi=${st(I).pi}, was ${piAfterMint})`);
   // now redeem the SAME invite validly
-  await mutate(R, '::a2a_messaging::add_contact', { invite: binv(R, blob4), name: 'P4ok' });
+  await mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, blob4), name: 'P4ok' });
   await sleep(5000);
   ok(st(I).pi === piAfterMint - 1, `valid redeem after the bad box consumed the invite (pi=${st(I).pi})`);
 
   // ---------- T5 tamper (state-unchanged form) ----------
   CUR = 'T5 tamper';
   console.log('\n=== T5 tamper ===');
-  m = await mutate(I, '::a2a_messaging::generate_invite', { name: 'P5' });
+  m = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: 'P5' });
   const blob5 = Buffer.from(m.Reduce('invite').GetBinary());
   const s5 = st(I); const rej5 = I.rejects.length;
   await mutate(R, '::actor::qa_leg1_badbox', { invite: binv(R, blob5) });
@@ -441,7 +414,7 @@ async function main() {
   // ---------- T6 cid-bind leg-2 (foreign AD) ----------
   CUR = 'T6 cid-bind-leg2';
   console.log('\n=== T6 cid-bind leg-2 ===');
-  m = await mutate(I, '::a2a_messaging::generate_invite', { name: 'P6' });
+  m = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: 'P6' });
   const blob6 = Buffer.from(m.Reduce('invite').GetBinary());
   const s6 = st(I); const rej6 = I.rejects.length;
   await mutate(R, '::actor::qa_leg1_foreign_ad', { invite: binv(R, blob6), foreign_ad: binv(R, adBlob(F)) });
@@ -452,7 +425,7 @@ async function main() {
   // ---------- T7 PoP leg-2 (forged AD) ----------
   CUR = 'T7 PoP-leg2';
   console.log('\n=== T7 PoP leg-2 ===');
-  m = await mutate(I, '::a2a_messaging::generate_invite', { name: 'P7' });
+  m = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: 'P7' });
   const blob7 = Buffer.from(m.Reduce('invite').GetBinary());
   const s7 = st(I); const rej7 = I.rejects.length;
   await mutate(R, '::actor::qa_leg1_forged_ad', { invite: binv(R, blob7) });
@@ -468,34 +441,34 @@ async function main() {
     const fk = await mutate(I, '::actor::qa_mint_fake_invite', { inviter_cid: I.cid });
     const fblob = Buffer.from(fk.Reduce('blob').GetBinary());
     const fid = fk.Reduce('invite_id').Visualize();
-    const ac = await mutate(R, '::a2a_messaging::add_contact', { invite: binv(R, fblob), name: 'leg3' });
+    const ac = await mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, fblob), name: 'leg3' });
     await sleep(2500); // I's leg-2 aborts (unknown invite) → no real leg-3 → R's pend stays live
     const rpk = ac.Reduce('resp_eph_pub');
-    return { fid, rpk };
+    return { fid, rpk, att: attemptOf(ac) };
   }
   // T8a unexpected-inviter: a DIFFERENT sender (F) → R aborts on the inviter-cid pin
   {
-    const { fid, rpk } = await liveRedemption();
+    const { fid, rpk, att } = await liveRedemption();
     const rejx = R.rejects.length; const sR = st(R);
-    await mutate(F, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, resp_eph_pub: rpk, mode: 'real', foreign_ad: binv(F, adBlob(F)) });
+    await mutate(F, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: att, resp_eph_pub: rpk, mode: 'real', foreign_ad: binv(F, adBlob(F)) });
     await sleep(3000);
     ok(R.rejects.slice(rejx).some((x) => /unexpected inviter/i.test(x)), `leg-3 sender-pin: completion from a non-inviter aborts`);
     ok(st(R).c === sR.c, `leg-3 unexpected-inviter registered nothing`);
   }
   // T8b cid-bind leg-3: real inviter (I) sends a FOREIGN AD → R aborts cid-bind
   {
-    const { fid, rpk } = await liveRedemption();
+    const { fid, rpk, att } = await liveRedemption();
     const rejx = R.rejects.length; const sR = st(R);
-    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, resp_eph_pub: rpk, mode: 'foreign', foreign_ad: binv(I, adBlob(F)) });
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: att, resp_eph_pub: rpk, mode: 'foreign', foreign_ad: binv(I, adBlob(F)) });
     await sleep(3000);
     ok(R.rejects.slice(rejx).some((x) => /does not belong to the sender/.test(x)), `leg-3 cid-bind: inviter AD (cid≠sender) aborts`);
     ok(st(R).c === sR.c, `leg-3 cid-bind registered nothing`);
   }
   // T8c PoP leg-3: real inviter (I) sends a FORGED AD (cid ok) → R aborts in process_address_document
   {
-    const { fid, rpk } = await liveRedemption();
+    const { fid, rpk, att } = await liveRedemption();
     const rejx = R.rejects.length; const sR = st(R);
-    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, resp_eph_pub: rpk, mode: 'forged', foreign_ad: binv(I, adBlob(F)) });
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: att, resp_eph_pub: rpk, mode: 'forged', foreign_ad: binv(I, adBlob(F)) });
     await sleep(3000);
     ok(R.rejects.slice(rejx).some((x) => /authoriz|signature|process|key/i.test(x)), `leg-3 PoP: forged inviter AD aborts in process_address_document`);
     ok(st(R).c === sR.c, `leg-3 PoP registered nothing`);
@@ -504,8 +477,8 @@ async function main() {
   // ---------- T9 export-secrecy ----------
   CUR = 'T9 export-secrecy';
   console.log('\n=== T9 export-secrecy ===');
-  const oneTime9 = await mutate(I, '::a2a_messaging::generate_invite', { name: 'P9' });
-  const public9 = await mutate(I, '::a2a_messaging::generate_invite', { mode: 'public' });
+  const oneTime9 = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: 'P9' });
+  const public9 = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', mode: 'public' });
   const exp = ro(I, '::actor::qa_export_core', undefined).Reduce('core');
   const expStr = exp.Serialize ? Buffer.from(exp.Serialize()).toString('latin1') : '';
   const expVis = exp.Visualize();
@@ -521,31 +494,10 @@ async function main() {
     `durable key projection contains matching public keys only`);
   ok(!/PRIVKEY|SECRETKEY/i.test(durableKeysVis), `Visualize does not render raw invite secret material`);
 
-  // ---------- T2 happy-role (chain verified BOTH legs) ----------
-  CUR = 'T2 happy-role';
-  console.log('\n=== T2 happy-role ===');
-  const rA = mk('rootA'); const lA = mk('roleA'); const rB = mk('rootB'); const lB = mk('roleB');
-  await mkPacket(rA, 'eph-t-rootA-1'); await mkPacket(lA, 'eph-t-roleA-1');
-  await mkPacket(rB, 'eph-t-rootB-1'); await mkPacket(lB, 'eph-t-roleB-1');
-  await sleep(1200);
-  await setName(rA, 'RootA'); await setName(lA, 'RoleA'); await setName(rB, 'RootB'); await setName(lB, 'RoleB');
-  await delegate(rA, lA, 'RoleA'); await delegate(rB, lB, 'RoleB');
-  log('delegations done');
-  const rm = await mutate(lA, '::a2a_messaging::generate_invite', { name: 'RoleB' });
-  const rblob = Buffer.from(rm.Reduce('invite').GetBinary());
-  await mutate(lB, '::a2a_messaging::add_contact', { invite: binv(lB, rblob), name: 'PeerRoleA' });
-  await sleep(5500);
-  const sA = st(lA); const sB = st(lB);
-  log(`roleA=${JSON.stringify(sA)} roleB=${JSON.stringify(sB)}`);
-  ok(sA.c >= 1 && sA.p >= 1, `role inviter registered role responder`);
-  ok(sB.c >= 1 && sB.p >= 1, `role responder registered role inviter (receiver-side)`);
-  ok(sA.cr >= 1, `leg-2: inviter pinned responder's root linkage (contact_roots=${sA.cr})`);
-  ok(sB.cr >= 1, `leg-3: responder pinned inviter's root linkage (contact_roots=${sB.cr})`);
-
   // ---------- T10 import migration (state round-trips; pending_invites reset) ----------
   CUR = 'T10 migration';
   console.log('\n=== T10 import migration ===');
-  await mutate(I, '::a2a_messaging::generate_invite', { name: 'P10' }); // leave an outstanding invite
+  await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: 'P10' }); // leave an outstanding invite
   const exported = ro(I, '::actor::export_state', undefined);
   fs.writeFileSync(resolve(UNIT_DIR, 'mig.bin'), Buffer.from(exported.Serialize()));
   const I2 = mk('I2'); await mkPacket(I2, 'eph-t-I2-mig'); await sleep(1000);
@@ -559,156 +511,37 @@ async function main() {
   ok(new RegExp(R.cid).test(lc(I2)), `imported state includes the original contact (responder)`);
   // version-0 path: strip the stamp from a re-exported blob → still imports.
   const exp0 = ro(I2, '::actor::export_state', undefined);
-  ok(exp0.Reduce('core').Reduce('format_version').Visualize() === '1', `re-export carries the stamp`);
+  ok(exp0.Reduce('core').Reduce('format_version').Visualize() === '2', `re-export carries the stamp`);
 
-  // ---------- T11a format stamp + restore-state export hygiene ----------
+  // ---------- T11a format stamp + export hygiene ----------
   CUR = 'T11a format-stamp';
   console.log('\n=== T11a format stamp + export hygiene ===');
   {
     const core = ro(I, '::actor::qa_export_core', undefined).Reduce('core');
     const vis = core.Visualize();
     ok(/format_version/.test(vis), `export_core_state carries a format_version stamp`);
-    ok(core.Reduce('format_version').Visualize() === '1', `format_version == 1`);
-    ok(!/pending_restore_keys/.test(vis), `export has NO pending_restore_keys (INV-4)`);
-    ok(!/pending_restore_reply_keys/.test(vis), `export has NO pending_restore_reply_keys (INV-4)`);
-    ok(/deferred_msgs/.test(vis), `export carries deferred_msgs`);
+    ok(core.Reduce('format_version').Visualize() === '2', `format_version == 2`);
+    ok(!/pending_restore|deferred_msgs/.test(vis), `export carries no contact-restore state (restore was removed)`);
   }
 
-  // ---------- T11b degraded contact: defer + 3-leg restore + flush ----------
-  CUR = 'T11b restore';
-  console.log('\n=== T11b degraded-contact restore ===');
+  // ---------- T11b a contact without an address document is refused plainly ----------
+  // Contact restore was removed (no migration or old-state import can produce such a
+  // contact); a send must abort with the plain reason instead of queueing.
+  CUR = 'T11b no-address-document';
+  console.log('\n=== T11b send to a contact without an address document ===');
   {
-    // I ↔ R are established contacts (T1). Simulate a breaking-change migration
-    // outcome on I: contacts survive, peer_ads dropped.
-    await mutate(I, '::actor::qa_strip_peer_ads', {});
-    const s0 = st(I);
-    ok(s0.c >= 1 && s0.p === 0, `strip: I keeps contacts (${s0.c}) with no peer_ads`);
-
-    // Deferred send: queues + fires leg 0; restore legs run; both sides notify.
-    const evI = I.events.length, evR = R.events.length;
-    const dm = await mutate(I, '::a2a_messaging::send_message', { contact: R.cid, text: 'queued-while-degraded' });
-    ok(dm.Reduce('deferred').Visualize() === 'TRUE' || /true/i.test(dm.Reduce('deferred').Visualize()), `send to degraded contact reports deferred`);
-    const dg = ro(I, '::a2a_messaging::list_degraded_contacts', undefined);
-    ok(new RegExp(R.cid).test(dg.Visualize()), `list_degraded_contacts includes the degraded contact`);
-    ok(/queued/.test(dg.Visualize()) && /attempts/.test(dg.Visualize()), `list_degraded_contacts carries attempts+queued fields`);
-    const lq = ro(I, '::a2a_messaging::list_deferred_queues', undefined);
-    ok(new RegExp(R.cid).test(lq.Visualize()) && /degraded/.test(lq.Visualize()), `list_deferred_queues shows the non-empty queue with its degraded flag`);
-    await sleep(6000);
-    const s1 = st(I);
-    ok(s1.p >= 1, `restore re-established R's AD at I (peer_ads=${s1.p})`);
-    ok(s1.prs === 0, `restore consumed I's pending_restores`);
-    ok(st(R).rr === 0, `restore consumed R's reply record`);
-    ok(I.events.slice(evI).includes('contact_restored'), `I notified contact_restored`);
-    ok(R.events.slice(evR).includes('contact_restored'), `R notified contact_restored`);
-
-    // Host-driven flush: drain the deferred queue, message arrives at R.
-    const fl = await mutate(I, '::a2a_messaging::flush_deferred', { contact: R.cid });
-    ok(+fl.Reduce('flushed').Visualize() === 1, `flush_deferred drained 1 message`);
-    await sleep(2500);
-    ok(/queued-while-degraded/.test(ro(R, '::actor::list_incoming_messages', undefined).Visualize()), `deferred message delivered after restore`);
-    ok(st(I).dq === 0, `deferred queue cleared`);
-    ok(!(new RegExp(R.cid)).test(ro(I, '::a2a_messaging::list_degraded_contacts', undefined).Visualize()), `contact no longer listed degraded after restore`);
-    ok(!(new RegExp(R.cid)).test(ro(I, '::a2a_messaging::list_deferred_queues', undefined).Visualize()), `deferred queue gone after flush`);
-
-    // Channel fully healthy again, both directions.
-    await mutate(R, '::a2a_messaging::send_message', { contact: I.cid, text: 'post-restore-R-to-I' });
-    await sleep(2500);
-    ok(/post-restore-R-to-I/.test(ro(I, '::actor::list_incoming_messages', undefined).Visualize()), `R→I works after restore (one-sided loss: R replaced I's AD)`);
-  }
-
-  // ---------- T11c both-sides degraded + host sweep ----------
-  CUR = 'T11c both-degraded';
-  console.log('\n=== T11c both-sides degraded + sweep ===');
-  {
-    await mutate(I, '::actor::qa_strip_peer_ads', {});
-    await mutate(R, '::actor::qa_strip_peer_ads', {});
-    ok(st(I).p === 0 && st(R).p === 0, `both sides stripped`);
-    const sw = await mutate(I, '::a2a_messaging::restore_degraded_contacts', {});
-    ok(+sw.Reduce('requested').Visualize() >= 1, `sweep requested restore for I's degraded contacts`);
-    await mutate(R, '::a2a_messaging::restore_degraded_contacts', {});
-    await sleep(7000);
-    ok(st(I).p >= 1, `I restored (both-degraded, symmetric handshakes)`);
-    ok(st(R).p >= 1, `R restored (both-degraded)`);
-    await mutate(I, '::a2a_messaging::send_message', { contact: R.cid, text: 'after-double-restore' });
-    await sleep(2500);
-    ok(/after-double-restore/.test(ro(R, '::actor::list_incoming_messages', undefined).Visualize()), `channel healthy after double restore`);
-  }
-
-  // ---------- T11d restore gates: foreign requester + unsolicited response ----------
-  CUR = 'T11d restore-gates';
-  console.log('\n=== T11d restore gates ===');
-  {
-    // Foreign requester: F is NOT a contact of R → SILENT ignore (no reply, no
-    // reject, no reply-record).
-    const rrBefore = st(R).rr; const fRej = F.rejects.length;
-    await mutate(F, '::actor::qa_send_restore_request', { target: R.cid });
-    await sleep(3000);
-    ok(st(R).rr === rrBefore, `foreign restore request left NO reply record at R`);
-    ok(st(F).p === 0 || true, `foreign requester gained nothing`); // F never had R's AD
-    ok(!F.rejects.slice(fRej).some((x) => /restore/i.test(x)), `R sent NO error reply (silent ignore — knowledge does not leak)`);
-
-    // Unsolicited leg 1 at I (no pending_restores entry for F) → rejected, no state change.
-    const sI = st(I); const rejI = I.rejects.length;
-    await mutate(F, '::actor::qa_send_fake_restore_response', { target: I.cid });
-    await sleep(3000);
-    ok(I.rejects.slice(rejI).some((x) => /Unsolicited restore response/.test(x)), `unsolicited restore response rejected at I`);
-    const sI2 = st(I);
-    ok(sI2.c === sI.c && sI2.p === sI.p, `unsolicited response mutated nothing`);
-  }
-
-  // ---------- T11e restore adversarial: wrong-rid leg 1 + leg-0 non-destructiveness ----------
-  CUR = 'T11e restore-adversarial';
-  console.log('\n=== T11e restore adversarial (rid-mismatch + leg-0 non-destructive) ===');
-  {
-    // (a) rid-mismatch leg 1, seen by a non-contact (F): F fires a restore
-    // request at R (R silently ignores it since F is not R's contact, so F's
-    // own pending_restores[R.cid] entry stays live, unconsumed). R then answers
-    // F with a FRESH, unrelated rid via qa_send_fake_restore_response — F DOES
-    // have a live pending entry keyed by R.cid, so the "Unsolicited restore
-    // response" gate passes, but the rid the fake reply carries (freshly
-    // random-minted) can never match F's stored rid → deterministic
-    // rid-mismatch rejection that mutates nothing.
-    const fRejBefore = F.rejects.length;
-    await mutate(F, '::actor::qa_send_restore_request', { target: R.cid });
-    await sleep(3000);
-    const fMid = st(F);
-    ok(fMid.prs >= 1, `F has a live pending_restores entry toward R (silently ignored by R)`);
-    await mutate(R, '::actor::qa_send_fake_restore_response', { target: F.cid });
-    await sleep(3000);
-    ok(F.rejects.slice(fRejBefore).some((x) => /does not match the outstanding request/.test(x)), `wrong-rid leg 1 rejected at F ("does not match the outstanding request")`);
-    const fAfter = st(F);
-    ok(fAfter.p === fMid.p, `wrong-rid leg 1 installed no peer_ads at F (p=${fAfter.p})`);
-    ok(fAfter.prs === fMid.prs, `F's pending_restores entry survives the rejected reply unchanged (a failed gate consumes nothing, prs=${fAfter.prs})`);
-
-    // (b) leg 0 from a REAL, healthy contact (I, R — established via T11b) is
-    // non-destructive, and a repeat request REPLACES the outstanding reply
-    // record instead of accumulating it: fire two leg-0s from I at R
-    // back-to-back (no network round trip between them). I's own
-    // pending_restores[R.cid] is overwritten to the SECOND rid synchronously,
-    // long before either leg-1 reply can return over the loopback broker, so
-    // the first (now-stale) leg-1 deterministically rid-mismatches at I, and
-    // only the second request's leg 1/2 round-trip completes.
-    const rBefore = st(R); const iBefore = st(I); const iRejBefore = I.rejects.length;
-    await mutate(I, '::actor::qa_send_restore_request', { target: R.cid });
-    await mutate(I, '::actor::qa_send_restore_request', { target: R.cid });
-    await sleep(3000);
-    const rMid = st(R);
-    ok(rMid.c === rBefore.c && rMid.p === rBefore.p, `leg 0 (x2) from a known contact is non-destructive at R (c=${rMid.c},p=${rMid.p})`);
-    // rr is 1 while the surviving handshake is in flight and 0 once its leg 2
-    // lands — both are legal here depending on loopback timing. The
-    // accumulation property is that TWO requests never yield TWO records.
-    ok(rMid.rr <= 1, `second leg-0 REPLACED R's reply record, not accumulated (rr=${rMid.rr})`);
+    const N1 = mk('N1'); const N2 = mk('N2');
+    await mkPacket(N1, 'noad-01'); await mkPacket(N2, 'noad-02'); await sleep(600);
+    const ni = await mutate(N1, '::a2a_messaging::generate_invite', { identity: 'self', name: 'N2' });
+    await mutate(N2, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(N2, Buffer.from(ni.Reduce('invite').GetBinary())) });
     await sleep(5000);
-    const rAfter = st(R); const iAfter = st(I);
-    ok(rAfter.c === rBefore.c && rAfter.p === rBefore.p, `R's state still unchanged once the round trip completes (c=${rAfter.c},p=${rAfter.p})`);
-    ok(rAfter.rr === 0, `R's reply record consumed once the surviving (second) leg 1/2 round-trips (rr=${rAfter.rr})`);
-    ok(I.rejects.slice(iRejBefore).some((x) => /does not match the outstanding request/.test(x)), `the FIRST (superseded) leg-1 reply is rejected at I ("does not match the outstanding request")`);
-    ok(iAfter.c === iBefore.c && iAfter.p === iBefore.p, `I's state unchanged in count after the race (c=${iAfter.c},p=${iAfter.p})`);
-
-    // Channel still fully healthy after the double-restore race.
-    await mutate(I, '::a2a_messaging::send_message', { contact: R.cid, text: 'post-T11e-I-to-R' });
-    await sleep(2500);
-    ok(/post-T11e-I-to-R/.test(ro(R, '::actor::list_incoming_messages', undefined).Visualize()), `channel healthy after the T11e restore race`);
+    await mutate(N1, '::actor::qa_strip_peer_ads', {});
+    let err = '';
+    try { await mutate(N1, '::a2a_messaging::send_message', { identity: 'self', contact: N2.cid, text: 'no-ad' }); } catch (e) { err = String(e?.message ?? e); }
+    ok(/Contact has no address document\./.test(err), `send_message to a contact without an address document aborts plainly (${err.split('\n')[0]})`);
+    err = '';
+    try { await mutate(N1, '::a2a_messaging::send_file', { identity: 'self', contact: N2.cid, filename: 'x.txt', mime: 'text/plain', data: binv(N1, Buffer.from('x')) }); } catch (e) { err = String(e?.message ?? e); }
+    ok(/Contact has no address document\./.test(err), `send_file to a contact without an address document aborts plainly`);
   }
 
   // ================= V-series: versioned type registry (core 0.5.0) =========
@@ -729,88 +562,61 @@ async function main() {
   const capsOf = (id, cid) => ro(id, '::actor::qa_contact_pv_of', { cid }).Reduce('caps').Visualize();
   const nameOfContact = (id, cid) => ro(id, '::actor::qa_contact_name', { cid }).Reduce('name').Visualize();
 
-  // ---------- V1 legacy v2 leg-1 (the 0.2.0 incident shape: no $name) ----------
-  CUR = 'V1 legacy-v2-leg1';
-  console.log('\n=== V1 legacy v2 leg-1 (no $name — THE incident shape) ===');
-  m = await mutate(VI, '::a2a_messaging::generate_invite', {});   // NO assigned name — the incident precondition
-  const blobV1 = Buffer.from(m.Reduce('invite').GetBinary());
+  // ---------- V0 a pre-break INVITE blob is refused by add_contact ----------
+  // qa_make_prebreak_invite builds the exact main@484a18a invite record
+  // ($d,$c,$n,$k,$v,$iv=1,$m; no $l/$t). The redeemer refuses it before any
+  // state write with a clear message; nothing is sent to the inviter.
+  CUR = 'V0 prebreak-invite-blob';
+  console.log('\n=== V0 pre-break invite blob refused by add_contact ===');
   {
-    const before = st(VI); const rejB = VI.rejects.length; const legRejB = VL.rejects.length;
-    await mutate(VL, '::actor::qa_send_versioned_leg1', { invite: binv(VL, blobV1), shape: 'v2', name: '' });
-    await sleep(4000);
-    const after = st(VI);
-    ok(VI.rejects.length === rejB, `v2 leg-1: inviter did NOT abort (no EVAL_ERROR reject) — the incident is dead`);
-    ok(after.pi === before.pi - 1, `v2 leg-1: invite consumed (pi ${before.pi}→${after.pi})`);
-    ok(after.c === before.c + 1, `v2 leg-1: responder registered as contact (c ${before.c}→${after.c})`);
-    ok(nameOfContact(VI, VL.cid) === VL.cid, `v2 leg-1: no $name → contact named by sender cid (typed v2 branch)`);
-    ok(pvOf(VI, VL.cid) === '2', `v2 leg-1: contact_pv learned as 2 (shape-inferred)`);
-    ok(VL.rejects.slice(legRejB).some((x) => /Unsolicited completion|Redemption ephemeral key/.test(x)),
-      `v2 leg-1: inviter DID send leg-3 (arrived at the emulated legacy responder)`);
+    const pre = Buffer.from(ro(VI, '::actor::qa_make_prebreak_invite', undefined).GetBinary());
+    const beforeR = st(VLU); const beforeI = st(VI); const errB = VI.errEvents.length;
+    let err = '';
+    try { await mutate(VLU, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(VLU, pre) }); } catch (e) { err = String(e?.message ?? e).split('\n')[0]; }
+    ok(/INVITE_UNSUPPORTED/.test(err) && /predates principal identities/.test(err), `V0: add_contact refuses the pre-break invite with a clear message (${err})`);
+    await sleep(1500);
+    const afterR = st(VLU);
+    ok(afterR.pr === beforeR.pr && afterR.c === beforeR.c && afterR.rows === beforeR.rows && afterR.p === beforeR.p,
+      `V0: redeemer state unchanged (no pending redemption, contact, row or address document)`);
+    ok(st(VI).c === beforeI.c && VI.errEvents.length === errB, `V0: nothing reached the inviter`);
   }
 
-  // ---------- V2 legacy v3 leg-1 ($name honored) ----------
-  CUR = 'V2 legacy-v3-leg1';
-  console.log('\n=== V2 legacy v3 leg-1 ($name, no $pv) ===');
-  m = await mutate(VI, '::a2a_messaging::generate_invite', {});
-  const blobV2 = Buffer.from(m.Reduce('invite').GetBinary());
-  {
-    const rejB = VI.rejects.length;
-    await mutate(VL3, '::actor::qa_send_versioned_leg1', { invite: binv(VL3, blobV2), shape: 'v3', name: 'LegacyBob' });
-    await sleep(4000);
-    ok(VI.rejects.length === rejB, `v3 leg-1: no abort at inviter`);
-    ok(nameOfContact(VI, VL3.cid) === 'LegacyBob', `v3 leg-1: $name honored (typed v3 branch)`);
-    ok(pvOf(VI, VL3.cid) === '3', `v3 leg-1: contact_pv learned as 3 (shape-inferred)`);
-  }
-
-  // ---------- V3 v5 leg-1 ($pv stamped + $caps piggyback) ----------
-  CUR = 'V3 v5-leg1';
-  console.log('\n=== V3 v5 leg-1 ($pv + $caps) ===');
-  m = await mutate(VI, '::a2a_messaging::generate_invite', {});
-  const blobV3 = Buffer.from(m.Reduce('invite').GetBinary());
-  {
-    const rejB = VI.rejects.length;
-    await mutate(VL5, '::actor::qa_send_versioned_leg1', { invite: binv(VL5, blobV3), shape: 'v5', name: 'NewCarol' });
-    await sleep(4000);
-    ok(VI.rejects.length === rejB, `v5 leg-1: no abort at inviter`);
-    ok(nameOfContact(VI, VL5.cid) === 'NewCarol', `v5 leg-1: $name honored (typed v5 branch)`);
-    ok(pvOf(VI, VL5.cid) === '5', `v5 leg-1: contact_pv learned as 5 ($pv stamped)`);
-    ok(/core\.notifications/.test(String(capsOf(VI, VL5.cid))), `v5 leg-1: piggybacked $caps learned into contact_caps`);
-  }
-
-  // ---------- V4 Additions A+B: below-floor leg-1 → error-as-data to inviter ----------
-  CUR = 'V4 too-old-leg1 (Additions A/B)';
-  console.log('\n=== V4 below-floor leg-1 ($pv=1) → inviter error-as-data, invite NOT consumed ===');
-  m = await mutate(VI, '::a2a_messaging::generate_invite', {});
-  const blobV4 = Buffer.from(m.Reduce('invite').GetBinary());
-  {
+  // ---------- V1-V4 old dialects at leg 1: refused as data, nothing consumed ----------
+  // Wire 12 is the only dialect (min_wire_version 12). Every older leg-1 shape —
+  // the PREBREAK v11 body (main@484a18a producer field set), v5, v3, v2 and a $pv=1 body — reaches the
+  // inviter, surfaces one $protocol_error peer_version_unsupported to its client,
+  // and consumes nothing (no contact, no row, the invite stays redeemable).
+  const oldShapes = [['V1 prebreak-v11-leg1', VL, 'v11', 'OldDee', '11'], ['V2 v5-leg1', VL5, 'v5', 'OldCarol', '5'],
+    ['V3 v3-leg1', VL3, 'v3', 'OldBob', '0'], ['V3b v2-leg1', VL, 'v2', '', '0'], ['V4 too-old-leg1 (Additions A/B)', VLU, 'too_old', '', '1']];
+  m = await mutate(VI, '::a2a_messaging::generate_invite', { identity: 'self' });
+  const blobOld = Buffer.from(m.Reduce('invite').GetBinary());
+  for (const [cur, who, shape, name, pv] of oldShapes) {
+    CUR = cur;
+    console.log(`\n=== ${cur}: ${shape} leg-1 refused as data ===`);
     const before = st(VI); const rejB = VI.rejects.length; const errB = VI.errEvents.length;
-    await mutate(VLU, '::actor::qa_send_versioned_leg1', { invite: binv(VLU, blobV4), shape: 'too_old', name: '' });
-    await sleep(4000);
+    await mutate(who, '::actor::qa_send_versioned_leg1', { invite: binv(who, blobOld), shape, name });
+    await sleep(3000);
     const after = st(VI);
-    ok(VI.rejects.length === rejB, `A: inviter did NOT abort/rollback on a below-floor peer (no reject)`);
+    ok(VI.rejects.length === rejB, `${shape}: inviter did NOT abort (error-as-data, no reject)`);
     const errs = VI.errEvents.slice(errB);
-    ok(errs.length === 1, `A: exactly one $protocol_error event surfaced to the inviter's client`);
     const e = errs[0] ?? {};
-    ok(e.code === 'peer_version_unsupported', `A: error-as-data code is peer_version_unsupported (got ${e.code})`);
-    ok(e.surface === 'sir' && e.peerVersion === '1' && e.minSupported === '2',
-      `A: typed error carries surface=sir peer_version=1 min_supported=2`);
-    ok(e.context === 'invite_redeem', `B: context marks the invite second phase (invite_redeem)`);
-    ok(/An invite you created was accepted by a peer running an unsupported \(too old\) protocol version/.test(e.message)
-      && /update their client/.test(e.message),
-      `B: inviter-facing message is the clear human-readable wording`);
-    ok(after.pi === before.pi && after.c === before.c && after.p === before.p,
-      `B: NO state consumed (invite intact, no contact registered)`);
-    // The same invite redeems fine once the peer "updates" (proves not consumed).
-    await mutate(VLU, '::actor::qa_send_versioned_leg1', { invite: binv(VLU, blobV4), shape: 'v3', name: 'UpdatedPeer' });
-    await sleep(4000);
-    ok(st(VI).pi === before.pi - 1, `B: SAME invite redeems after the peer updates (invite was not consumed)`);
-    ok(nameOfContact(VI, VLU.cid) === 'UpdatedPeer', `B: post-update redeem registered the contact normally`);
+    ok(errs.length === 1 && e.code === 'peer_version_unsupported' && e.surface === 'sir',
+      `${shape}: one $protocol_error peer_version_unsupported on surface sir (got ${errs.length} ${e.code} ${e.surface})`);
+    ok(e.peerVersion === pv && e.minSupported === '12', `${shape}: error carries peer_version=${pv} min_supported=12 (got ${e.peerVersion}/${e.minSupported})`);
+    ok(e.context === 'invite_redeem' && /unsupported \(too old\) protocol version/.test(e.message) && /update their client/.test(e.message),
+      `${shape}: inviter-facing message is the clear invite-redeem wording`);
+    ok(after.pi === before.pi && after.c === before.c && after.p === before.p && after.rows === before.rows,
+      `${shape}: NO state consumed (invite intact, no contact, no row, no address document)`);
   }
-
-  // NOTE: V5 CAP-1 (the notify client's capability gate — notify_register denied
-  // on positive missing-cap evidence) exercises the a2a_notifications library and
-  // the alice/nsvc notify nodes, so it moved to notif.mjs with the N-series (this
-  // messaging-only unit no longer loads a2a_notifications).
+  // Positive pairing: the SAME invite redeems normally with the current dialect.
+  CUR = 'V4 too-old-leg1 (Additions A/B)';
+  {
+    const before = st(VI);
+    await mutate(VLU, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(VLU, blobOld), name: 'UpdatedPeer' });
+    await sleep(4500);
+    ok(st(VI).pi === before.pi - 1 && st(VI).c === before.c + 1, `current dialect: the SAME invite redeems after the refusals (it was never consumed)`);
+    ok(pvOf(VI, VLU.cid) === '12', `current dialect: inviter learned contact_pv=12`);
+  }
 
   // ---------- V6 $pv stamping on message traffic + passive learning ----------
   // Uses the T1 pair (I↔R, MUTUAL contacts from the real 0.5.0 redeem): both
@@ -820,43 +626,29 @@ async function main() {
   CUR = 'V6 pv-stamp';
   console.log('\n=== V6 $pv stamp on send_message + passive learning at the receiver ===');
   {
-    await mutate(I, '::a2a_messaging::send_message', { contact: R.cid, text: 'v5-stamped-msg' });
+    await mutate(I, '::a2a_messaging::send_message', { identity: 'self', contact: R.cid, text: 'v5-stamped-msg' });
     await sleep(2500);
     ok(/v5-stamped-msg/.test(ro(R, '::actor::list_incoming_messages', undefined).Visualize()),
       `stamped $targ delivers normally (receiver tolerant of the added $pv)`);
-    ok(pvOf(R, I.cid) === '11', `responder learned contact_pv=11 (wire-11 leg-3 + stamped messages)`);
-    ok(pvOf(I, R.cid) === '11', `inviter learned contact_pv=11 (real current-build leg-1)`);
+    ok(pvOf(R, I.cid) === '12', `responder learned contact_pv=12 (wire-12 leg-3 + stamped messages)`);
+    ok(pvOf(I, R.cid) === '12', `inviter learned contact_pv=12 (real current-build leg-1)`);
   }
 
-  // ---------- V7 upgrade-later + monotonic learning (owner scenario) ----------
-  // A contact was v2 at invite time (V1 proves a real v2 leg-1 learns
-  // contact_pv=2; the emulated legacy responder has no reverse channel, so that
-  // v2-era state is ARRANGED here on the channel-connected T1 pair). Then the
-  // peer "upgrades": its first v5-STAMPED ordinary message must re-learn
-  // contact_pv 2→5 through handle_receive_message (ongoing learning, not
-  // invite-time-only). Finally a stale/replayed v2-SHAPE (unstamped) legacy
-  // message must NOT downgrade the learned pv nor clobber learned v5 caps.
-  CUR = 'V7 upgrade+monotonic';
-  console.log('\n=== V7 upgrade-later re-learn + monotonic (no downgrade by legacy traffic) ===');
+  // ---------- V7 passive version learning on ordinary e2e traffic ----------
+  // An arranged stale learned dialect is re-learned from the next ordinary
+  // (e2e, stamped) message — ongoing learning, not invite-time-only. Old and
+  // unstamped bodies never touch learned state (VB covers that refusal).
+  CUR = 'V7 passive-learning';
+  console.log('\n=== V7 passive version learning on ordinary e2e traffic ===');
   {
     await mutate(I, '::actor::qa_set_contact_pv', { cid: R.cid, pv: 2 });
     await mutate(I, '::actor::qa_set_contact_caps', { cid: R.cid, caps: [] });  // v2-era: nothing advertised
-    ok(pvOf(I, R.cid) === '2', `arranged: contact recorded as v2-era (the state a real v2 leg-1 yields, per V1)`);
-    // The upgrade: the peer's next ORDINARY message is v5-stamped.
-    await mutate(R, '::a2a_messaging::send_message', { contact: I.cid, text: 'post-upgrade-hello' });
+    ok(pvOf(I, R.cid) === '2', `arranged: a stale learned dialect`);
+    await mutate(R, '::a2a_messaging::send_message', { identity: 'self', contact: I.cid, text: 'post-upgrade-hello' });
     await sleep(2500);
     ok(/post-upgrade-hello/.test(ro(I, '::actor::list_incoming_messages', undefined).Visualize()),
       `post-upgrade stamped message delivered`);
-    ok(pvOf(I, R.cid) === '11', `UPGRADE: first stamped ordinary message re-learned contact_pv 2→11 (ongoing learning)`);
-    // Learned v5 caps (as the next bundle exchange would set), then stale legacy traffic.
-    await mutate(I, '::actor::qa_set_contact_caps', { cid: R.cid, caps: ['core.notifications'] });
-    await mutate(R, '::actor::qa_send_legacy_message', { target: I.cid, text: 'stale-legacy-msg' });
-    await sleep(2500);
-    ok(/stale-legacy-msg/.test(ro(I, '::actor::list_incoming_messages', undefined).Visualize()),
-      `legacy (pre-wire_id, unstamped) message still delivers`);
-    ok(pvOf(I, R.cid) === '11', `MONOTONIC: unstamped v2-shape message did NOT downgrade the learned pv`);
-    ok(/core\.notifications/.test(String(capsOf(I, R.cid))),
-      `MONOTONIC: learned v5 caps NOT clobbered by legacy traffic`);
+    ok(pvOf(I, R.cid) === '12', `the first stamped ordinary e2e message re-learned contact_pv 2→12`);
   }
 
   // ================= RC-series: receipts (core 0.7.0, Rev 2 spec) ==========
@@ -868,7 +660,7 @@ async function main() {
   console.log('\n=== RC1 receipts baseline (no caps → zero receipt traffic, zero failures) ===');
   {
     const rejI = I.rejects.length; const rejR = R.rejects.length; const c0 = rcount(I);
-    await mutate(I, '::a2a_messaging::send_message', { contact: R.cid, text: 'rc1-no-receipts' });
+    await mutate(I, '::a2a_messaging::send_message', { identity: 'self', contact: R.cid, text: 'rc1-no-receipts' });
     await sleep(2500);
     ok(/rc1-no-receipts/.test(ro(R, '::actor::list_incoming_messages', undefined).Visualize()), 'RC1: message delivered');
     ok(rcount(I) === c0, 'RC1: NO receipt emitted (peer caps absent → gate closed, the new↔old cell)');
@@ -882,7 +674,7 @@ async function main() {
     await mutate(R, '::actor::qa_init_caps', { advertise: ['core.receipts.emit', 'core.receipts.receive'] });
     await mutate(R, '::actor::qa_set_contact_caps', { cid: I.cid, caps: ['core.receipts.receive'] });
     const c0 = rcount(I); const rejI = I.rejects.length;
-    const sm = await mutate(I, '::a2a_messaging::send_message', { contact: R.cid, text: 'rc2-confirm-me' });
+    const sm = await mutate(I, '::a2a_messaging::send_message', { identity: 'self', contact: R.cid, text: 'rc2-confirm-me' });
     rcWid = sm.Reduce('wire_id').Visualize();
     await sleep(3000);
     ok(rcount(I) === c0 + 1, 'RC2: exactly ONE delivered receipt arrived at the sender');
@@ -906,7 +698,7 @@ async function main() {
   console.log('\n=== RC4 read receipt (auto on the get/mark-read path) ===');
   {
     const c0 = rcount(I);
-    await mutate(R, '::actor::qa_mark_read', { contact: I.cid, wire_ids: [rcWid] });
+    await mutate(R, '::actor::qa_mark_read', { contact: I.cid, wire_ids: [rcWid], identity: 'self', remote: 'self' });
     await sleep(2500);
     ok(rcount(I) === c0 + 1, 'RC4: read receipt arrived');
     ok(String(rlog(I)).replace(/\s/g, '').includes('"kind"->"read"'), 'RC4: kind is "read"');
@@ -917,7 +709,7 @@ async function main() {
   {
     const c0 = rcount(I);
     const sf = await mutate(I, '::a2a_messaging::send_file',
-      { contact: R.cid, filename: 'rc5.bin', mime: 'application/octet-stream', data: binv(I, Buffer.from('RC5')) });
+      { identity: 'self', contact: R.cid, filename: 'rc5.bin', mime: 'application/octet-stream', data: binv(I, Buffer.from('RC5')) });
     const fwid = sf.Reduce('wire_id').Visualize();
     await sleep(3000);
     ok(rcount(I) === c0 + 1 && String(rlog(I)).includes(fwid), 'RC5: delivered receipt for the FILE wire_id');
@@ -928,7 +720,7 @@ async function main() {
   {
     await mutate(R, '::actor::qa_init_caps', { advertise: ['core.receipts.receive'] });  // emit dropped
     const c0 = rcount(I);
-    await mutate(I, '::a2a_messaging::send_message', { contact: R.cid, text: 'rc6-silent' });
+    await mutate(I, '::a2a_messaging::send_message', { identity: 'self', contact: R.cid, text: 'rc6-silent' });
     await sleep(2500);
     ok(/rc6-silent/.test(ro(R, '::actor::list_incoming_messages', undefined).Visualize()), 'RC6: message still delivered');
     ok(rcount(I) === c0, 'RC6: no receipt after the emitter toggled off');
@@ -949,48 +741,34 @@ async function main() {
   }
 
   CUR = 'RC8 stale-caps self-heal';
-  console.log('\n=== RC8 hybrid gate: stale caps + learned pv>=7 → receipts fire (the upgrade fix) ===');
+  console.log('\n=== RC8 caps silent on receipts + a learned dialect → receipts fire ===');
   {
     await mutate(R, '::actor::qa_init_caps', { advertise: ['core.receipts.emit', 'core.receipts.receive'] });
-    await mutate(R, '::actor::qa_set_contact_caps', { cid: I.cid, caps: ['core.notifications'] });  // stale pre-receipts caps (no opinion)
-    await mutate(R, '::actor::qa_set_contact_pv', { cid: I.cid, pv: 7 });
+    await mutate(R, '::actor::qa_set_contact_caps', { cid: I.cid, caps: ['app.example'] });  // stale pre-receipts caps (no opinion)
+    await mutate(R, '::actor::qa_set_contact_pv', { cid: I.cid, pv: 12 });
     const c0 = rcount(I);
-    await mutate(I, '::a2a_messaging::send_message', { contact: R.cid, text: 'rc8-selfheal' });
+    await mutate(I, '::a2a_messaging::send_message', { identity: 'self', contact: R.cid, text: 'rc8-selfheal' });
     await sleep(3000);
-    ok(rcount(I) === c0 + 1, 'RC8: delivered receipt fired despite stale caps (pv>=7 implied receive)');
+    ok(rcount(I) === c0 + 1, 'RC8: delivered receipt fired with caps silent on receipts (learned dialect implies receive)');
     await mutate(I, '::actor::qa_set_contact_caps', { cid: R.cid, caps: [] });
-    await mutate(I, '::actor::qa_set_contact_pv', { cid: R.cid, pv: 7 });
+    await mutate(I, '::actor::qa_set_contact_pv', { cid: R.cid, pv: 12 });
     ok(ro(I, '::actor::qa_receipt_expectation', { cid: R.cid }).Reduce('state').Visualize() === 'expected',
-      'RC8: expectation = expected via pv>=7 (caps silent)');
+      'RC8: expectation = expected via the learned dialect (caps silent)');
   }
 
   CUR = 'RC9 explicit opt-out';
   console.log('\n=== RC9 hybrid gate: caps WITH receipts opinion but no receive → strict opt-out ===');
   {
     await mutate(R, '::actor::qa_set_contact_caps', { cid: I.cid, caps: ['core.receipts.emit'] });  // opinion, no receive
-    await mutate(R, '::actor::qa_set_contact_pv', { cid: I.cid, pv: 7 });
+    await mutate(R, '::actor::qa_set_contact_pv', { cid: I.cid, pv: 12 });
     const c0 = rcount(I);
-    await mutate(I, '::a2a_messaging::send_message', { contact: R.cid, text: 'rc9-optout' });
+    await mutate(I, '::a2a_messaging::send_message', { identity: 'self', contact: R.cid, text: 'rc9-optout' });
     await sleep(2500);
     ok(rcount(I) === c0, 'RC9: NO receipt — explicit caps opinion without receive wins over pv (opt-out respected)');
   }
 
-  CUR = 'RC10 old peer stays silent';
-  console.log('\n=== RC10 hybrid gate: no caps opinion + pv 5 (old peer) → silent ===');
-  {
-    await mutate(R, '::actor::qa_set_contact_caps', { cid: I.cid, caps: [] });
-    const c0 = rcount(I);
-    // the OLD peer's message must itself carry the old dialect: the receiver
-    // learns pv from THIS message before gating (that's the self-heal), so a
-    // current-build send_message (stamps 7) cannot emulate a pv-5 peer.
-    await mutate(I, '::actor::qa_send_stamped_message', { target: R.cid, text: 'rc10-oldpeer', pv: 5, wire_id: 'rc10-w1' });
-    await sleep(2500);
-    ok(rcount(I) === c0, 'RC10: NO receipt toward a pv-5 peer (old clients stay silent, zero noise)');
-    await mutate(I, '::actor::qa_set_contact_caps', { cid: R.cid, caps: [] });
-    await mutate(I, '::actor::qa_set_contact_pv', { cid: R.cid, pv: 5 });
-    ok(ro(I, '::actor::qa_receipt_expectation', { cid: R.cid }).Reduce('state').Visualize() === 'unknown',
-      'RC10: expectation = unknown toward a pv-5 peer');
-  }
+  // RC10 (a pv-5 peer stays silent) was removed with the v12 floor: an older
+  // dialect cannot be a contact (establishment refuses it, see V1-V4).
 
   // ---------- DW receive-side E2E dedup/redrive window ----------
   CUR = 'DW bounded receive dedup';
@@ -1044,14 +822,10 @@ async function main() {
     ok(+ro(F, '::actor::qa_dedup_state', { contact: I.cid }).Reduce('count').Visualize() === 50,
       'DW6: normalized current-shape import is restart-safe');
 
-    await mutate(F, '::actor::qa_dedup_import', { contact: I.cid, wire_ids: importIds, legacy: true });
-    imported = ro(F, '::actor::qa_dedup_state', { contact: I.cid });
-    ok(+imported.Reduce('count').Visualize() === 50 && imported.Reduce('ids').Visualize().includes('import-26') &&
-       imported.Reduce('ids').Visualize().includes('import-75'),
-      'DW7: old str[] import shape normalizes to newest 50');
-    await mutate(F, '::actor::qa_dedup_restart', {});
-    ok(+ro(F, '::actor::qa_dedup_state', { contact: I.cid }).Reduce('count').Visualize() === 50,
-      'DW7: normalized str[] import is restart-safe');
+    // The pre-H bare-string shape is gone with the format boundary: refused.
+    const dw7 = await mutate(F, '::actor::qa_dedup_import', { contact: I.cid, wire_ids: importIds, legacy: true }).then(() => '', (e) => String(e.message || e));
+    ok(dw7 !== '' && +ro(F, '::actor::qa_dedup_state', { contact: I.cid }).Reduce('count').Visualize() === 50,
+      'DW7: the old str[] delivered_wire shape is refused and the current window is unchanged');
 
     // 64-character normal IDs approximate production IDs. Measure the actual
     // serialized delivered_wire list and prove >50 traffic plateaus.
@@ -1071,45 +845,724 @@ async function main() {
       `DW8: 50 serialized normal entries stay low-tens-of-KiB and plateau (${size50}→${size75} bytes)`);
   }
 
-  // ---------- CN contact naming after an AD introduction ----------
-  CUR = 'CN contact naming';
-  console.log('\n=== CN AD introduction adopts only a CID fallback name ===');
+  // ---------- NI named identities, actor types and exposure (C2) ----------
+  CUR = 'NI named identities';
+  console.log('\n=== NI named identities, actor types and exposure ===');
   {
-    const N = mk('N'); const C = mk('C'); const P = mk('P');
-    await mkPacket(N, 'name-node-01');
-    await mkPacket(C, 'name-controller-02');
-    await mkPacket(P, 'name-peer-03');
-    await sleep(1200);
-    await setName(N, 'Node');
-    await setName(C, 'ControllerSelf');
-    await setName(P, 'PeerReal');
+    const A = mk('A'); const B = mk('B');
+    await mkPacket(A, 'ni-principal-a', { expose: false });
+    await mkPacket(B, 'ni-principal-b', { expose: false });
+    await sleep(800);
+    const fails = async (fn) => { try { await fn(); return ''; } catch (e) { return String(e?.message ?? e).split('\n')[0]; } };
 
-    const ni = await mutate(N, '::a2a_messaging::generate_invite', { name: 'ControllerAlias' });
-    await mutate(C, '::a2a_messaging::add_contact',
-      { invite: binv(C, Buffer.from(ni.Reduce('invite').GetBinary())), name: 'NodeAlias' });
+    // generate-requires-exposed
+    let err = await fails(() => mutate(A, '::a2a_messaging::generate_invite', { identity: 'planner' }));
+    ok(/NAME_NOT_EXPOSED/.test(err), `NI: generate_invite for an unexposed name aborts NAME_NOT_EXPOSED (${err})`);
+    const ex = await mutate(A, '::a2a_messaging::expose_identity', { name: 'planner', type: 'agent' });
+    ok(isT(ex.Reduce('created').Visualize()), 'NI: expose_identity creates the exposure');
+    const ex2 = await mutate(A, '::a2a_messaging::expose_identity', { name: 'planner', type: 'agent' });
+    ok(!isT(ex2.Reduce('created').Visualize()), 'NI: expose_identity is idempotent for the same (name, type)');
+    err = await fails(() => mutate(A, '::a2a_messaging::expose_identity', { name: 'planner', type: 'human' }));
+    ok(/IDENTITY_TYPE_MISMATCH/.test(err), `NI: re-exposing with another actor type aborts (${err})`);
+    err = await fails(() => mutate(A, '::a2a_messaging::expose_identity', { name: 'x', type: '' }));
+    ok(/INVALID_ACTOR_TYPE/.test(err), `NI: an empty actor type aborts INVALID_ACTOR_TYPE (${err})`);
+
+    // invite-carries-name-type
+    const gi = await mutate(A, '::a2a_messaging::generate_invite', { identity: 'planner', name: 'Messenger' });
+    ok(gi.Reduce('identity').Visualize() === 'planner', 'NI: generate_invite succeeds once the name is exposed');
+    const blobA = Buffer.from(gi.Reduce('invite').GetBinary());
+    const raw = ro(A, '::actor::qa_invite_fields', { invite: binv(A, blobA) }).Reduce('raw');
+    const field = (k) => { try { return raw.Reduce(k).Visualize(); } catch { return undefined; } };
+    ok(field('l') === 'planner' && field('t') === 'agent', `NI: invite blob carries $l=planner and $t=agent (${field('l')}/${field('t')})`);
+    const rawVis = raw.Visualize();
+    // The positive "l" match proves the key rendering, so the absence checks are meaningful.
+    ok(/"l"->"planner"/.test(rawVis) && !/"n"->/.test(rawVis) && !/"iv"->/.test(rawVis),
+      `NI: invite blob carries no $n and no $iv (${rawVis.replace(/\s+/g, ' ').slice(0, 200)})`);
+    ok(/"local"->"planner"/.test(ro(A, '::a2a_messaging::list_invites', undefined).Visualize()), 'NI: the pending invite is tagged with its owning identity');
+
+    // redeem with an unexposed identity aborts; a CUSTOM actor type survives unchanged
+    err = await fails(() => mutate(B, '::a2a_messaging::add_contact', { identity: 'messenger', invite: binv(B, blobA) }));
+    ok(/NAME_NOT_EXPOSED/.test(err), `NI: add_contact as an unexposed name aborts NAME_NOT_EXPOSED (${err})`);
+    await mutate(B, '::a2a_messaging::expose_identity', { name: 'messenger', type: 'printer' });
+    const ac = await mutate(B, '::a2a_messaging::add_contact', { identity: 'messenger', invite: binv(B, blobA) });
+    ok(ac.Reduce('identity').Visualize() === 'messenger' && ac.Reduce('inviter_name').Visualize() === 'planner'
+      && ac.Reduce('inviter_type').Visualize() === 'agent', 'NI: add_contact reports both identities and the inviter type from the blob');
     await sleep(5000);
-    await mutate(N, '::actor::qa_init_connect', {});
-    await mutate(N, '::a2a_messaging::set_proxy_pending', { code: '123456', proxy: C.cid });
-    await mutate(N, '::a2a_messaging::verify_proxy_code', { code: '123456', sender: C.cid });
+    const accA = A.contactEvents.find((e) => e.event === 'contact_accepted');
+    const addB = B.contactEvents.find((e) => e.event === 'contact_added');
+    ok(accA && accA.identity === 'planner' && accA.remoteName === 'messenger' && accA.remoteType === 'printer',
+      `NI: inviter learns the redeemer's name and custom type verbatim (${JSON.stringify(accA)})`);
+    ok(addB && addB.identity === 'messenger' && addB.remoteName === 'planner' && addB.remoteType === 'agent',
+      `NI: redeemer learns the inviter's name and type from leg 3 (${JSON.stringify(addB)})`);
 
-    const pAd = adBlob(P);
-    await mutate(C, '::actor::qa_send_ingest_descriptor',
-      { target: N.cid, peer_ad: binv(C, pAd), peer_name: '' });
-    await sleep(1800);
-    ok(new RegExp(`\"name\"->\"${P.cid}\"`).test(lc(N)),
-      'CN1: nameless introduction initially uses the peer CID fallback');
+    // same principal: an identity cannot redeem an invite of its own principal
+    await mutate(A, '::a2a_messaging::expose_identity', { name: 'reviewer', type: 'agent' });
+    const own = await mutate(A, '::a2a_messaging::generate_invite', { identity: 'planner' });
+    err = await fails(() => mutate(A, '::a2a_messaging::add_contact', { identity: 'reviewer', invite: binv(A, Buffer.from(own.Reduce('invite').GetBinary())) }));
+    ok(/SAME_PRINCIPAL/.test(err), `NI: redeeming an invite of the same principal aborts SAME_PRINCIPAL (${err})`);
 
-    await mutate(C, '::actor::qa_send_ingest_descriptor',
-      { target: N.cid, peer_ad: binv(C, pAd), peer_name: 'PeerReal' });
-    await sleep(1800);
-    ok(/"name"->"PeerReal"/.test(lc(N)),
-      'CN2: later AD introduction replaces the CID fallback with the real peer name');
+    // remove_identity drops the exposure and the invites it minted
+    const rm = await mutate(A, '::a2a_messaging::remove_identity', { name: 'planner' });
+    ok(isT(rm.Reduce('removed').Visualize()) && +rm.Reduce('invites_revoked').Visualize() >= 1,
+      'NI: remove_identity drops the exposure and revokes the invites it minted');
+    ok(!/"planner"/.test(ro(A, '::a2a_messaging::list_exposed_identities', undefined).Visualize())
+      && !/"local"->"planner"/.test(ro(A, '::a2a_messaging::list_invites', undefined).Visualize()),
+      'NI: neither the exposure nor its invites remain');
+    err = await fails(() => mutate(A, '::a2a_messaging::generate_invite', { identity: 'planner' }));
+    ok(/NAME_NOT_EXPOSED/.test(err), 'NI: a removed identity can no longer mint invites');
+    const rm2 = await mutate(A, '::a2a_messaging::remove_identity', { name: 'planner' });
+    ok(!isT(rm2.Reduce('removed').Visualize()), 'NI: remove_identity is idempotent');
+    ok(/"reviewer"->"agent"/.test(ro(A, '::actor::export_state', undefined).Visualize()), 'NI: exposure is part of the exported principal state');
+  }
 
-    await mutate(C, '::actor::qa_send_ingest_descriptor',
-      { target: N.cid, peer_ad: binv(C, adBlob(C)), peer_name: 'ControllerSelf' });
-    await sleep(1800);
-    ok(/"name"->"ControllerAlias"/.test(lc(N)) && !/"name"->"ControllerSelf"/.test(lc(N)),
-      'CN3: an explicit invite name is preserved on re-introduction');
+  // ---------- NI-3 leg-3 must repeat the identity the blob named ----------
+  {
+    const fk = await mutate(I, '::actor::qa_mint_fake_invite', { inviter_cid: I.cid });
+    const fblob = Buffer.from(fk.Reduce('blob').GetBinary());
+    const fid = fk.Reduce('invite_id').Visualize();
+    const ac3 = await mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, fblob), name: 'leg3name' });
+    await sleep(2500);
+    const rejx = R.rejects.length; const sR = st(R);
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: attemptOf(ac3), resp_eph_pub: ac3.Reduce('resp_eph_pub'), mode: 'mismatch', foreign_ad: binv(I, adBlob(F)) });
+    await sleep(3000);
+    ok(R.rejects.slice(rejx).some((x) => /Completion identity does not match the invite/.test(x)), 'NI: leg 3 naming another identity than the blob aborts');
+    ok(st(R).c === sR.c && st(R).pr === sR.pr, 'NI: the mismatching leg 3 registered and consumed nothing');
+    const added0 = R.contactEvents.length;
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: attemptOf(ac3), resp_eph_pub: ac3.Reduce('resp_eph_pub'), mode: 'match', foreign_ad: binv(I, adBlob(F)) });
+    await sleep(3000);
+    const ev3 = R.contactEvents.slice(added0).find((e) => e.event === 'contact_added');
+    ok(ev3 && ev3.remoteName === 'Fake' && ev3.remoteType === 'agent' && ev3.identity === 'self',
+      `NI: the matching leg 3 completes (${JSON.stringify(ev3)})`);
+  }
+
+  // ---------- CP concurrent redemptions of one public invite by two identities ----------
+  // Two identities of ONE principal redeem the SAME public blob before either leg 3
+  // arrives. Each attempt must keep its own identity, ephemeral key and completion
+  // on the redeemer, and the inviter must register both, each for its own identity.
+  CUR = 'CP concurrent public redemptions';
+  console.log('\n=== CP concurrent public redemptions by two local identities ===');
+  {
+    const P = mk('P'); const Q = mk('Q');
+    await mkPacket(P, 'cp-publisher-01'); await mkPacket(Q, 'cp-redeemer-02');
+    await sleep(800);
+    await mutate(P, '::a2a_messaging::expose_identity', { name: 'publisher', type: 'application' });
+    await mutate(Q, '::a2a_messaging::expose_identity', { name: 'alpha', type: 'agent' });
+    await mutate(Q, '::a2a_messaging::expose_identity', { name: 'beta', type: 'human' });
+    const pub = await mutate(P, '::a2a_messaging::generate_invite', { identity: 'publisher', mode: 'public' });
+    const pubBlob = Buffer.from(pub.Reduce('invite').GetBinary());
+    const qRej0 = Q.rejects.length;
+    const ra = await mutate(Q, '::a2a_messaging::add_contact', { identity: 'alpha', invite: binv(Q, pubBlob) });
+    const rb = await mutate(Q, '::a2a_messaging::add_contact', { identity: 'beta', invite: binv(Q, pubBlob) });
+    ok(attemptOf(ra) && attemptOf(rb) && attemptOf(ra) !== attemptOf(rb), 'CP: each redemption gets its own attempt id');
+    ok(st(Q).pr === 2, `CP: both attempts are pending at once before leg 3 (pr=${st(Q).pr})`);
+    await sleep(7000);
+    const added = Q.contactEvents.filter((e) => e.event === 'contact_added');
+    const accepted = P.contactEvents.filter((e) => e.event === 'contact_accepted');
+    const has = (evs, local, remote, type) => evs.some((e) => e.identity === local && e.remoteName === remote && e.remoteType === type);
+    ok(has(added, 'alpha', 'publisher', 'application') && has(added, 'beta', 'publisher', 'application'),
+      `CP: the redeemer completes BOTH attempts, each for its own identity (${JSON.stringify(added)})`);
+    ok(has(accepted, 'publisher', 'alpha', 'agent') && has(accepted, 'publisher', 'beta', 'human'),
+      `CP: the inviter registers both redeeming identities with their own types (${JSON.stringify(accepted)})`);
+    ok(st(Q).pr === 0, `CP: no redemption is left pending (pr=${st(Q).pr})`);
+    ok(!Q.rejects.slice(qRej0).some((x) => /Decryption failed|crypto box|Unsolicited|does not match/i.test(x)),
+      `CP: no completion was rejected (${Q.rejects.slice(qRej0).join(' | ')})`);
+    ok(new RegExp(P.cid).test(lc(Q, 'alpha')) && new RegExp(P.cid).test(lc(Q, 'beta')) && new RegExp(Q.cid).test(lc(P, 'publisher')),
+      'CP: both principals hold each other as a contact of the acting identities');
+  }
+
+  // ---------- CP-2 removing one identity keeps the other identity's attempt ----------
+  {
+    await mutate(R, '::a2a_messaging::expose_identity', { name: 'gamma', type: 'agent' });
+    await mutate(R, '::a2a_messaging::expose_identity', { name: 'delta', type: 'agent' });
+    // A fake invite pinned to I: I never minted it, so its leg 2 aborts and only the
+    // crafted completions below can complete the attempts.
+    const fk = await mutate(I, '::actor::qa_mint_fake_invite', { inviter_cid: I.cid });
+    const fblob = Buffer.from(fk.Reduce('blob').GetBinary());
+    const fid = fk.Reduce('invite_id').Visualize();
+    const g = await mutate(R, '::a2a_messaging::add_contact', { identity: 'gamma', invite: binv(R, fblob) });
+    const d = await mutate(R, '::a2a_messaging::add_contact', { identity: 'delta', invite: binv(R, fblob) });
+    await sleep(2500);
+    const rm = await mutate(R, '::a2a_messaging::remove_identity', { name: 'gamma' });
+    ok(+rm.Reduce('redemptions_dropped').Visualize() === 1, 'CP: remove_identity drops exactly the removed identity\'s attempt');
+    const rejx = R.rejects.length; const added0 = R.contactEvents.length;
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: attemptOf(d), resp_eph_pub: d.Reduce('resp_eph_pub'), mode: 'match', foreign_ad: binv(I, adBlob(F)) });
+    await sleep(3000);
+    ok(R.contactEvents.slice(added0).some((e) => e.event === 'contact_added' && e.identity === 'delta' && e.remoteName === 'Fake'),
+      'CP: the other identity\'s attempt still completes after remove_identity');
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: attemptOf(g), resp_eph_pub: g.Reduce('resp_eph_pub'), mode: 'match', foreign_ad: binv(I, adBlob(F)) });
+    await sleep(3000);
+    ok(R.rejects.slice(rejx).some((x) => /Unsolicited completion/.test(x)), 'CP: the removed identity\'s attempt is gone (its completion is unsolicited)');
+  }
+
+  // ---------- NE non-empty identity description at received boundaries ----------
+  {
+    const fails = async (fn) => { try { await fn(); return ''; } catch (e) { return String(e?.message ?? e).split('\n')[0]; } };
+    for (const [l, t] of [['', 'agent'], ['someone', '']]) {
+      const ci = await mutate(I, '::actor::qa_mint_custom_invite', { inviter_cid: I.cid, l, t });
+      const err = await fails(() => mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, Buffer.from(ci.Reduce('blob').GetBinary())) }));
+      ok(/INVALID_INVITE/.test(err), `NE: an invite with name "${l}" and type "${t}" is refused (${err})`);
+    }
+  }
+
+  // ---------- NE-2 empty received identities leave valid pending state ----------
+  {
+    const fails = async (fn) => { try { await fn(); return ''; } catch (e) { return String(e?.message ?? e).split('\n')[0]; } };
+    // leg 1 with an EMPTY redeemer type: error-as-data at the inviter, invite kept.
+    const pubE = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: 'NE2' });
+    const pubEBlob = Buffer.from(pubE.Reduce('invite').GetBinary());
+    const piBefore = st(I).pi; const err0 = I.errEvents.length;
+    await mutate(F, '::actor::qa_send_versioned_leg1', { invite: binv(F, pubEBlob), shape: 'v10_empty_type', name: 'empty-type' });
+    await sleep(3000);
+    ok(I.errEvents.slice(err0).some((e) => e.code === 'payload_shape_unrecognized'), 'NE-2: an empty redeemer type is refused as error-as-data at the inviter');
+    ok(st(I).pi === piBefore, `NE-2: the invite stays pending (pi ${piBefore}→${st(I).pi})`);
+    // leg 1 of the CURRENT dialect without, or with a malformed, attempt id fails
+    // its gate: nothing consumed, nothing registered, no completion sent.
+    for (const [shape, diag] of [['v10_no_attempt', /Missing redemption attempt\./], ['v10_bad_attempt', /Invalid character in hex string/]]) {
+      const rej0 = I.rejects.length; const sI0 = st(I); const fAdd0 = F.contactEvents.length;
+      await mutate(F, '::actor::qa_send_versioned_leg1', { invite: binv(F, pubEBlob), shape, name: 'no-attempt' });
+      await sleep(3000);
+      ok(I.rejects.slice(rej0).some((x) => diag.test(x)),
+        `NE-2: ${shape} leg 1 fails its gate at the inviter (${I.rejects.slice(rej0).join(' | ').slice(0, 160)})`);
+      ok(st(I).pi === sI0.pi && st(I).c === sI0.c && st(I).p === sI0.p, `NE-2: ${shape} consumed and registered nothing`);
+      ok(F.contactEvents.length === fAdd0, `NE-2: ${shape} produced no completion`);
+    }
+    // ...and the same one-time invite is still redeemable by a valid redeemer.
+    const addY0 = I.contactEvents.length;
+    const Z = mk('Z'); await mkPacket(Z, 'ne2-redeemer-01'); await sleep(600);
+    await mutate(Z, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(Z, pubEBlob) });
+    await sleep(5000);
+    ok(I.contactEvents.slice(addY0).some((e) => e.event === 'contact_accepted' && e.remoteName === 'self' && e.cid === Z.cid)
+      && st(I).pi === piBefore - 1, 'NE-2: the invite is still redeemable after the refused legs (then consumed once)');
+    // leg 3 with an EMPTY inviter name: error-as-data at the redeemer, attempt kept,
+    // and a correct completion afterwards still lands.
+    const fk = await mutate(I, '::actor::qa_mint_fake_invite', { inviter_cid: I.cid });
+    const fid = fk.Reduce('invite_id').Visualize();
+    const acE = await mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, Buffer.from(fk.Reduce('blob').GetBinary())), name: 'ne2' });
+    await sleep(2500);
+    const prBefore = st(R).pr; const rErr0 = R.errEvents.length;
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: attemptOf(acE), resp_eph_pub: acE.Reduce('resp_eph_pub'), mode: 'empty', foreign_ad: binv(I, adBlob(F)) });
+    await sleep(3000);
+    ok(R.errEvents.slice(rErr0).some((e) => e.code === 'payload_shape_unrecognized'), 'NE-2: an empty inviter name in leg 3 is refused as error-as-data');
+    ok(st(R).pr === prBefore, `NE-2: the redemption attempt stays pending (pr ${prBefore}→${st(R).pr})`);
+    const added0 = R.contactEvents.length;
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: attemptOf(acE), resp_eph_pub: acE.Reduce('resp_eph_pub'), mode: 'match', foreign_ad: binv(I, adBlob(F)) });
+    await sleep(3000);
+    ok(R.contactEvents.slice(added0).some((e) => e.event === 'contact_added' && e.remoteName === 'Fake'), 'NE-2: the kept attempt still completes correctly afterwards');
+    // import boundary: an empty exposed name or type aborts; a custom type imports verbatim.
+    const Y = mk('Y'); await mkPacket(Y, 'ne2-import-01', { expose: false }); await sleep(600);
+    for (const [n, t] of [['', 'agent'], ['someone', '']]) {
+      const err = await fails(() => mutate(Y, '::actor::qa_import_exposure', { name: n, type: t }));
+      ok(/empty identity name or actor type/.test(err), `NE-2: importing exposure ("${n}" -> "${t}") aborts (${err})`);
+    }
+    await mutate(Y, '::actor::qa_import_exposure', { name: 'scanner', type: 'printer' });
+    ok(/"scanner"->"printer"/.test(ro(Y, '::a2a_messaging::list_exposed_identities', undefined).Visualize()), 'NE-2: a custom actor type imports verbatim');
+  }
+
+  // ---------- C5 catalog-per-name + reserved ours.link.* dispatch ----------
+  CUR = 'C5 catalog-per-name';
+  console.log('\n=== C5 catalog-per-name: per-name catalogs, per-peer snapshots, link dispatch ===');
+  {
+    const fails = async (f) => { try { await f(); return ''; } catch (e) { return String(e?.message ?? e).split('\n')[0]; } };
+    const A = mk('CNA'); const B = mk('CNB');
+    await mkPacket(A, 'c5-cat-A-01'); await mkPacket(B, 'c5-cat-B-02'); await sleep(1200);
+    await mutate(A, '::actor::qa_init_caps', { advertise: [] });
+    await mutate(B, '::actor::qa_init_caps', { advertise: [] });
+    for (const n of ['planner', 'reviewer', 'loner']) await mutate(A, '::a2a_messaging::expose_identity', { name: n, type: 'agent' });
+    await mutate(B, '::a2a_messaging::expose_identity', { name: 'messenger', type: 'application' });
+    const pCat = '{"commands":[{"name":"plan.make","input_schema":{}}]}';
+    const lCat = '{"commands":[{"name":"loner.secret","input_schema":{}}]}';
+    await mutate(A, '::actor::qa_set_command_catalog', { identity: 'planner', catalog: pCat });
+    await mutate(A, '::actor::qa_set_command_catalog', { identity: 'loner', catalog: lCat });
+    for (const who of ['planner', 'reviewer']) {
+      const g = await mutate(A, '::a2a_messaging::generate_invite', { identity: who });
+      await mutate(B, '::a2a_messaging::add_contact', { identity: 'messenger', invite: binv(B, Buffer.from(g.Reduce('invite').GetBinary())) });
+      await sleep(4500);
+    }
+    const seen = (remote) => ro(B, '::actor::qa_get_command_catalogs', { cid: A.cid, identity: 'messenger', remote }).Visualize();
+    ok(/plan\.make/.test(seen('planner')) && !/plan\.make/.test(seen('reviewer')),
+      `catalog-per-name: the invite legs carry the inviting NAME's catalog only (planner has it, reviewer none)`);
+    ok(!/loner\.secret/.test(ro(B, '::actor::qa_export_core', undefined).Visualize()),
+      'catalog-per-name: a name with no row to the peer never reaches it');
+    let err = await fails(() => mutate(B, '::a2a_messaging::send_message',
+      { identity: 'messenger', contact: 'reviewer', text: '{"command":"plan.make","arguments":{}}', message_kind: 'command' }));
+    ok(/does not advertise command support/.test(err), `catalog-per-name: a command to reviewer validates against reviewer's (absent) catalog (${err.slice(0, 80)})`);
+    const okSend = await mutate(B, '::a2a_messaging::send_message',
+      { identity: 'messenger', contact: 'planner', text: '{"command":"plan.make","arguments":{}}', message_kind: 'command' });
+    ok(okSend.Reduce('wire_id').Visualize().length > 0, 'catalog-per-name: the same command to planner is accepted');
+
+    // Per-peer snapshot on change: reviewer gains a catalog; planner's stays.
+    await mutate(A, '::actor::qa_set_command_catalog', { identity: 'reviewer', catalog: '{"commands":[{"name":"rev.check","input_schema":{}}]}' });
+    const rc = await mutate(A, '::a2a_messaging::reconcile_advertise', {});
+    ok(+rc.Reduce('capability_advertised').Visualize() === 1, 'catalog-per-name: one snapshot per peer after a per-name change');
+    await sleep(2500);
+    ok(/rev\.check/.test(seen('reviewer')) && /plan\.make/.test(seen('planner')) && !/rev\.check/.test(seen('planner')),
+      'catalog-per-name: the snapshot replaces per name (reviewer learns rev.check, planner keeps plan.make)');
+    const rc2 = await mutate(A, '::a2a_messaging::reconcile_advertise', {});
+    ok(+rc2.Reduce('capability_advertised').Visualize() === 0, 'catalog-per-name: the per-peer ACK settles the snapshot');
+    await mutate(A, '::actor::qa_set_command_catalog', { identity: 'planner', catalog: null });
+    await mutate(A, '::a2a_messaging::reconcile_advertise', {});
+    await sleep(2500);
+    ok(!/plan\.make/.test(seen('planner')) && /rev\.check/.test(seen('reviewer')), 'catalog-per-name: removing one name\'s catalog propagates for that name only');
+
+    // link-command-without-contact
+    CUR = 'C5 link-command-without-contact';
+    const inboxA = () => ro(A, '::actor::list_incoming_messages', undefined).Reduce('inbox');
+    const linkText = '{"command":"ours.link.request","arguments":{"link_id":"L1"}}';
+    await mutate(B, '::actor::qa_send_raw_command', { target: A.cid, from_name: 'bot', to_name: 'loner',
+      text: linkText, wire_id: 'c5-link-1' });
+    await sleep(2500);
+    const inbox = inboxA();
+    ok(hasLinkCommand(inbox, { wireId: 'c5-link-1', senderCid: B.cid, fromName: 'bot', recipient: 'loner', text: linkText }),
+      'link-command-without-contact: c5-link-1 reaches loner as an ours.link.request from bot with $link:true, without a row');
+    const before = inbox.Visualize();
+    await mutate(B, '::actor::qa_send_raw_command', { target: A.cid, from_name: 'bot', to_name: 'loner',
+      text: '{"command":"plan.make","arguments":{}}', wire_id: 'c5-link-2' });
+    await sleep(2500);
+    ok(inboxA().Visualize() === before, 'link-command-without-contact: any other command without a row is not delivered');
+    const rej = ro(B, '::actor::qa_receipts_log', undefined).Visualize();
+    ok(/c5-link-2/.test(rej) && /"code"->"not_a_contact"/.test(rej), 'link-command-without-contact: it is rejected with not_a_contact');
+  }
+
+  // ---------- RM removed hierarchy / monitoring / introduction surfaces ----------
+  // The identity hierarchy, monitoring, configuration, cluster and introduction
+  // transactions were deleted (principal-identities C1). Each must be unroutable,
+  // not merely refused, so no client can reach a leftover entry point.
+  // ================= C3: contact rows (v3 §9.2-9.4) =================
+  CUR = 'C3 name-contacts';
+  console.log('\n=== C3 name-contacts: two identities, one peer, per-row removal ===');
+  {
+    const fails = async (f) => { try { await f(); return ''; } catch (e) { return String(e?.message ?? e).split('\n')[0]; } };
+    const A = mk('NA'); const B = mk('NB');
+    await mkPacket(A, 'c3-name-A-01'); await mkPacket(B, 'c3-name-B-02'); await sleep(1200);
+    // Both sides advertise core.contact.removal (exchanged on the invite legs), so
+    // the removal-notice emission gate is open.
+    await mutate(A, '::actor::qa_init_caps', { advertise: ['core.contact.removal'] });
+    await mutate(B, '::actor::qa_init_caps', { advertise: ['core.contact.removal'] });
+    await mutate(A, '::a2a_messaging::expose_identity', { name: 'planner', type: 'agent' });
+    await mutate(A, '::a2a_messaging::expose_identity', { name: 'reviewer', type: 'agent' });
+    await mutate(B, '::a2a_messaging::expose_identity', { name: 'messenger', type: 'application' });
+    const redeem = async (who, opts = {}) => {
+      const g = await mutate(B, '::a2a_messaging::generate_invite', { identity: 'messenger', ...opts });
+      await mutate(A, '::a2a_messaging::add_contact', { identity: who, invite: binv(A, Buffer.from(g.Reduce('invite').GetBinary())) });
+      await sleep(4500);
+    };
+    await redeem('planner');
+    await redeem('reviewer');
+    ok(st(A).c === 1 && st(A).p === 1 && st(A).rows === 2, `NC: A holds two rows on ONE peer record (c=${st(A).c}, rows=${st(A).rows})`);
+    ok(st(B).c === 1 && st(B).rows === 2, `NC: B holds two rows on ONE peer record (c=${st(B).c}, rows=${st(B).rows})`);
+    const lp = lc(A, 'planner'); const lr = lc(A, 'reviewer');
+    ok(/"name"->"messenger"/.test(lp) && /"remote"->"messenger"/.test(lp) && /"type"->"application"/.test(lp) && new RegExp(B.cid).test(lp),
+      `NC: list_contacts(planner) returns its row {name, peer, remote, type} (${lp.replace(/\s+/g, ' ').slice(0, 220)})`);
+    ok(/"name"->"messenger"/.test(lr), 'NC: the same display name under two identities is allowed');
+    ok(/"via"->"invite_redeemed"/.test(lp), 'NC: the row carries its origin');
+    const lb = lc(B, 'messenger');
+    ok(/"name"->"planner"/.test(lb) && /"name"->"reviewer"/.test(lb) && /"type"->"agent"/.test(lb), 'NC: B names its rows after the remote identities');
+    ok(/"via"->"invite_one_time"/.test(lb), 'NC: the inviter row records the one-time origin');
+    const origins = ro(A, '::a2a_messaging::list_contact_origins', undefined).Visualize();
+    ok(/"identity"->"planner"/.test(origins) && /"identity"->"reviewer"/.test(origins), 'NC: list_contact_origins reports every row');
+
+    // contact-ref-resolution
+    CUR = 'C3 contact-ref-resolution';
+    let r = await mutate(A, '::a2a_messaging::rename_contact', { identity: 'planner', contact: 'messenger', name: 'msg-p' });
+    ok(r.Reduce('renamed').Visualize() === 'messenger' && r.Reduce('name').Visualize() === 'msg-p', 'CR: a display name resolves within its identity');
+    ok(/"name"->"messenger"/.test(lc(A, 'reviewer')), 'CR: renaming one identity\'s row leaves the other identity\'s row alone');
+    r = await mutate(A, '::a2a_messaging::rename_contact', { identity: 'reviewer', contact: `messenger@${B.cid}`, name: 'msg-r' });
+    ok(r.Reduce('name').Visualize() === 'msg-r', 'CR: name@<CID> resolves exactly');
+    r = await mutate(A, '::a2a_messaging::rename_contact', { identity: 'planner', contact: B.cid, name: 'msg-p2' });
+    ok(r.Reduce('name').Visualize() === 'msg-p2', 'CR: a bare CID with one row in that identity resolves');
+    let err = await fails(() => mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: A.cid, name: 'x' }));
+    ok(/AMBIGUOUS_DESTINATION/.test(err) && err.includes(`planner@${A.cid}`) && err.includes(`reviewer@${A.cid}`),
+      `CR: a bare CID with two rows is AMBIGUOUS_DESTINATION listing both addresses (${err.slice(0, 160)})`);
+    err = await fails(() => mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: 'nobody', name: 'x' }));
+    ok(/NO_SUCH_CONTACT/.test(err), `CR: an unknown ref is NO_SUCH_CONTACT (${err.slice(0, 120)})`);
+    err = await fails(() => mutate(A, '::a2a_messaging::rename_contact', { identity: 'planner', contact: 'msg-r', name: 'x' }));
+    ok(/NO_SUCH_CONTACT/.test(err), 'CR: another identity\'s display name does not resolve');
+    err = await fails(() => mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: 'reviewer', name: 'planner' }));
+    ok(/already held/.test(err), 'CR: rename refuses a display name another row of the same identity holds');
+    // An explicit address is resolved on its own, before display aliases: a row whose
+    // DISPLAY NAME spells another row's address cannot shadow (or make ambiguous) it.
+    await mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: 'reviewer', name: `planner@${A.cid}` });
+    r = await mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: `planner@${A.cid}`, name: 'pl-x' });
+    ok(r.Reduce('renamed').Visualize() === 'planner' && r.Reduce('remote_name').Visualize() === 'planner',
+      'CR: name@<CID> selects that address exactly even when another row\'s display name spells it');
+    r = await mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: `planner@${A.cid.toLowerCase()}`, name: 'planner' });
+    ok(r.Reduce('renamed').Visualize() === 'pl-x', 'CR: the CID part of name@<CID> matches in lower case');
+    r = await mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: `reviewer@${A.cid}`, name: 'reviewer' });
+    ok(r.Reduce('remote_name').Visualize() === 'reviewer' && r.Reduce('renamed').Visualize() === `planner@${A.cid}`, 'CR: the alias row is restored through its own address');
+    r = await mutate(A, '::a2a_messaging::rename_contact', { identity: 'planner', contact: B.cid.toLowerCase(), name: 'msg-p3' });
+    ok(r.Reduce('renamed').Visualize() === 'msg-p2', 'CR: a bare CID matches in lower case');
+    await mutate(A, '::a2a_messaging::rename_contact', { identity: 'planner', contact: 'msg-p3', name: 'msg-p2' });
+    // MISSING target: a valid address / bare CID with no such row fails NO_SUCH_CONTACT
+    // even when another row's display alias spells it — never reinterpreted as an alias.
+    await mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: 'reviewer', name: `ghost@${A.cid}` });
+    err = await fails(() => mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: `ghost@${A.cid}`, name: 'x' }));
+    ok(/NO_SUCH_CONTACT/.test(err), `CR: a missing explicit address is NO_SUCH_CONTACT, not the row aliased to it (${err.slice(0, 120)})`);
+    err = await fails(() => mutate(B, '::a2a_messaging::send_message', { identity: 'messenger', contact: `ghost@${A.cid}`, text: 'must-not-route' }));
+    ok(/NO_SUCH_CONTACT/.test(err), 'CR: the send path does not reinterpret a missing address as an alias');
+    let lbx = lc(B, 'messenger');
+    ok(lbx.includes(`"name"->"ghost@${A.cid}"`) && /"name"->"planner"/.test(lbx) && st(B).rows === 2,
+      'CR: the failed address lookups changed no row (the alias row keeps its name)');
+    const fakeCid = 'ab'.repeat(32);
+    await mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: `reviewer@${A.cid}`, name: fakeCid });
+    err = await fails(() => mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: fakeCid, name: 'x' }));
+    ok(/NO_SUCH_CONTACT/.test(err), `CR: a valid bare CID with no row is NO_SUCH_CONTACT, not the row aliased to it (${err.slice(0, 120)})`);
+    err = await fails(() => mutate(B, '::a2a_messaging::send_message', { identity: 'messenger', contact: fakeCid, text: 'must-not-route' }));
+    ok(/NO_SUCH_CONTACT/.test(err), 'CR: the send path does not reinterpret a missing CID as an alias');
+    lbx = lc(B, 'messenger');
+    ok(lbx.includes(`"name"->"${fakeCid}"`) && /"name"->"planner"/.test(lbx) && st(B).rows === 2,
+      'CR: the failed CID lookups changed no row');
+    // Not address/CID syntax (non-hex suffix): it is a display name and resolves as one.
+    const notAddr = `x@${'Z'.repeat(64)}`;
+    await mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: `reviewer@${A.cid}`, name: notAddr });
+    r = await mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: notAddr, name: 'reviewer' });
+    ok(r.Reduce('remote_name').Visualize() === 'reviewer', 'CR: a non-hex name@suffix is a display name and resolves as one');
+
+    // per-row removal keeps the session for the remaining row
+    CUR = 'C3 name-contacts';
+    const rm1 = await mutate(A, '::a2a_messaging::remove_contact', { identity: 'planner', contact: 'msg-p2' });
+    ok(!isT(rm1.Reduce('peer_forgotten').Visualize()) && isT(rm1.Reduce('notified').Visualize()) && isT(rm1.Reduce('key_material_retained').Visualize()),
+      'NC: removing a non-last row keeps the peer and the session, and notifies the named row');
+    ok(st(A).c === 1 && st(A).p === 1 && st(A).rows === 1, `NC: A keeps the peer record and the reviewer row (rows=${st(A).rows})`);
+    ok(lc(A, 'planner').indexOf(B.cid) < 0, 'NC: planner has no contact left');
+    await sleep(1500);
+    ok(st(B).rows === 1 && st(B).c === 1 && !/"name"->"planner"/.test(lc(B, 'messenger')) && /"name"->"reviewer"/.test(lc(B, 'messenger')),
+      `NC: the named notice drops only the matching row on the peer; its peer record survives (rows=${st(B).rows})`);
+    await mutate(B, '::a2a_messaging::send_message', { identity: 'messenger', contact: A.cid, text: 'c3-after-row-removal' });
+    await sleep(3000);
+    ok(/c3-after-row-removal/.test(ro(A, '::actor::list_incoming_messages', undefined).Visualize()), 'NC: a message still decrypts on the kept A-B session');
+    await mutate(A, '::a2a_messaging::send_message', { identity: 'reviewer', contact: 'msg-r', text: 'c3-a-to-b' });
+    await sleep(3000);
+    ok(/c3-a-to-b/.test(ro(B, '::actor::list_incoming_messages', undefined).Visualize()), 'NC: the interim send path resolves a row display name to its peer');
+
+    // last-row removal purges the peer on both sides
+    const rm2 = await mutate(A, '::a2a_messaging::remove_contact', { identity: 'reviewer', contact: 'msg-r' });
+    ok(isT(rm2.Reduce('peer_forgotten').Visualize()) && isT(rm2.Reduce('notified').Visualize()) && !isT(rm2.Reduce('key_material_retained').Visualize()),
+      'NC: removing the last row forgets the peer, notifies it and wipes the session');
+    ok(st(A).c === 0 && st(A).p === 0 && st(A).rows === 0, 'NC: A holds no peer record, address document or row');
+    await sleep(3000);
+    ok(st(B).c === 0 && st(B).p === 0 && st(B).rows === 0, `NC: the notice purged every row of A on B (c=${st(B).c}, rows=${st(B).rows})`);
+    err = await fails(() => mutate(A, '::a2a_messaging::send_message', { identity: 'reviewer', contact: B.cid, text: 'gone' }));
+    ok(/NO_SUCH_CONTACT/.test(err), 'NC: a forgotten peer no longer resolves');
+
+    // collision within one identity gets a suffix; remove_identity drops rows
+    CUR = 'C3 collisions';
+    await redeem('planner');
+    await mutate(A, '::a2a_messaging::expose_identity', { name: 'third', type: 'agent' });
+    const coll0 = B.events.length;
+    await redeem('third', { name: 'planner' });
+    const lb2 = lc(B, 'messenger');
+    ok(/"name"->"planner"/.test(lb2) && /"name"->"planner 1"/.test(lb2), `CO: a colliding display name within one identity gets a suffix (${lb2.replace(/\s+/g, ' ').slice(0, 200)})`);
+    ok(B.events.slice(coll0).includes('contact_name_collision'), 'CO: the collision is surfaced');
+    ok(st(A).rows === 2 && st(A).c === 1, 'CO: A holds two rows (planner, third) on the peer');
+    const ri = await mutate(A, '::a2a_messaging::remove_identity', { name: 'third' });
+    ok(+ri.Reduce('contacts_removed').Visualize() === 1 && +ri.Reduce('peers_forgotten').Visualize() === 0 && st(A).rows === 1 && st(A).c === 1,
+      'CO: remove_identity drops its row and keeps a peer other rows still use');
+
+    // export/import round-trips the rows
+    CUR = 'C3 export-import';
+    const savedA = Buffer.from(ro(A, '::actor::export_state', undefined).Serialize());
+    const A2 = mk('NA2'); await mkPacket(A2, 'c3-name-A2-03'); await sleep(800);
+    await mutate(A2, '::actor::import_state', A2.pw.packet.ParseValue(new Uint8Array(savedA)));
+    ok(st(A2).rows === 1 && st(A2).c === 1 && /"name"->"messenger"/.test(lc(A2, 'planner')) && new RegExp(B.cid).test(lc(A2, 'planner')),
+      'EI: export/import round-trips the contact rows');
+    const row = (o) => ({ local: 'ghost', peer: B.cid, expose: true, remote: 'far', type: 'agent', dup: false, ...o });
+    err = await fails(() => mutate(A2, '::actor::qa_import_row', row({ expose: false })));
+    ok(/Imported contact row belongs to an identity that is not exposed/.test(err), `EI: a row whose identity is not exposed is refused (${err.slice(0, 140)})`);
+    ok(st(A2).rows === 1, 'EI: the refused import changed nothing');
+    err = await fails(() => mutate(A2, '::actor::qa_import_row', row({ remote: '' })));
+    ok(/empty identity, remote name, actor type or display name/.test(err), 'EI: a row with an empty remote name is refused');
+    err = await fails(() => mutate(A2, '::actor::qa_import_row', row({ type: '' })));
+    ok(/empty identity, remote name, actor type or display name/.test(err), 'EI: a row with an empty actor type is refused');
+    err = await fails(() => mutate(A2, '::actor::qa_import_row', row({ dup: true })));
+    ok(/share the display name "Far" within identity "ghost"/.test(err), `EI: two rows of one identity sharing a display name are refused (${err.slice(0, 120)})`);
+    ok(st(A2).rows === 1, 'EI: the refused imports changed nothing');
+    await mutate(A2, '::actor::qa_import_row', row({ type: 'printer' }));
+    ok(st(A2).rows === 1 && /"name"->"Far"/.test(lc(A2, 'ghost')) && /"type"->"printer"/.test(lc(A2, 'ghost')), 'EI: a consistent row imports, with a custom type verbatim');
+
+    const ri2 = await mutate(A, '::a2a_messaging::remove_identity', { name: 'planner' });
+    ok(+ri2.Reduce('peers_forgotten').Visualize() === 1 && st(A).c === 0 && st(A).rows === 0, 'CO: removing the last identity on a peer forgets the peer');
+    await sleep(3000);
+    ok(st(B).c === 0 && st(B).rows === 0, 'CO: remove_identity sent the removal notice for the forgotten peer');
+  }
+
+  // ================= C4a: names on the wire, inbound check, rejected receipts =================
+  CUR = 'C4 names-in-payload';
+  console.log('\n=== C4 names on the wire, inbound check, rejected receipts ===');
+  {
+    const fails = async (f) => { try { await f(); return ''; } catch (e) { return String(e?.message ?? e).split('\n')[0]; } };
+    const inboxOf = (id) => ro(id, '::actor::list_incoming_messages', undefined).Visualize();
+    const receiptsOf = (id) => ro(id, '::actor::qa_receipts_log', undefined).Visualize();
+    const unackedOf = (id, cid) => ro(id, '::actor::qa_unacked_ids', { contact: cid }).Reduce('ids').Visualize();
+    const caps = ['core.e2e', 'core.contact.removal', 'core.receipts.emit', 'core.receipts.receive'];
+    const pair = async (A, B, seedA, seedB, withCaps) => {
+      await mkPacket(A, seedA); await mkPacket(B, seedB); await sleep(1200);
+      if (withCaps) { await mutate(A, '::actor::qa_init_caps', { advertise: caps }); await mutate(B, '::actor::qa_init_caps', { advertise: caps }); }
+      await mutate(A, '::a2a_messaging::expose_identity', { name: 'planner', type: 'agent' });
+      await mutate(B, '::a2a_messaging::expose_identity', { name: 'messenger', type: 'application' });
+      const g = await mutate(B, '::a2a_messaging::generate_invite', { identity: 'messenger' });
+      await mutate(A, '::a2a_messaging::add_contact', { identity: 'planner', invite: binv(A, Buffer.from(g.Reduce('invite').GetBinary())) });
+      await sleep(4500);
+    };
+    // e2e pair (both advertise core.e2e -> pinned -> e2e route)
+    const A = mk('C4A'); const B = mk('C4B');
+    await pair(A, B, 'c4-A-01', 'c4-B-02', true);
+    const sm = await mutate(B, '::a2a_messaging::send_message', { identity: 'messenger', contact: 'planner', text: 'c4-hello' });
+    ok(sm.Reduce('route').Visualize() === 'e2e', `NP: the pair sends over e2e (${sm.Reduce('route').Visualize()})`);
+    await sleep(3000);
+    const ib = inboxOf(A);
+    ok(/c4-hello/.test(ib) && /"identity"->"planner"/.test(ib) && /"from_name"->"messenger"/.test(ib) && /"from_type"->"application"/.test(ib) && /"sender_name"->"messenger"/.test(ib),
+      `NP: the hook receives $identity planner, $from_name messenger, $from_type application and the row display name (${ib.replace(/\s+/g, ' ').slice(-260)})`);
+    await sleep(1500);
+    const rb = receiptsOf(B);
+    ok(/"kind"->"delivered"/.test(rb) && /"identity"->"messenger"/.test(rb) && /"from_name"->"planner"/.test(rb), 'NP: the delivered receipt names both ends');
+    ok(!new RegExp(sm.Reduce('wire_id').Visualize()).test(unackedOf(B, A.cid)), 'NP: the named delivered receipt clears exactly that send\'s retention');
+
+    CUR = 'C4 reject-then-accept';
+    const ev0 = A.events.length;
+    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'messenger', to_name: 'alice', text: 'to-alice', wire_id: 'c4-w-alice', named: true });
+    await sleep(3000);
+    ok(!/to-alice/.test(inboxOf(A)), 'RA: a message to an unexposed identity is not delivered');
+    ok(A.events.slice(ev0).includes('inbound_rejected'), 'RA: the receiver surfaces the rejection to its host');
+    let rb2 = receiptsOf(B);
+    ok(/"kind"->"rejected"/.test(rb2) && /"code"->"identity_not_found"/.test(rb2) && /c4-w-alice/.test(rb2) && /"from_name"->"alice"/.test(rb2),
+      `RA: the sender gets rejected/identity_not_found naming the operation (${rb2.replace(/\s+/g, ' ').slice(-300)})`);
+    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'stranger', to_name: 'planner', text: 'from-stranger', wire_id: 'c4-w-stranger', named: true });
+    await sleep(3000);
+    ok(!/from-stranger/.test(inboxOf(A)), 'RA: a message from a name with no row is not delivered');
+    rb2 = receiptsOf(B);
+    ok(/"code"->"not_a_contact"/.test(rb2) && /c4-w-stranger/.test(rb2), 'RA: the sender gets rejected/not_a_contact');
+    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: '', to_name: '', text: 'nameless', wire_id: 'c4-w-nameless', named: false });
+    await sleep(3000);
+    ok(!/nameless/.test(inboxOf(A)), 'RA: a nameless (pre-v11) message is rejected, not delivered');
+    await mutate(B, '::a2a_messaging::send_message', { identity: 'messenger', contact: 'planner', text: 'c4-after-rejects' });
+    await sleep(3000);
+    ok(/c4-after-rejects/.test(inboxOf(A)), 'RA: the next valid message is delivered and decrypted (the rejections saved the ratchet)');
+
+    CUR = 'C4 receipt-correlation';
+    const keep = await mutate(B, '::a2a_messaging::send_message', { identity: 'messenger', contact: 'planner', text: 'c4-keep' });
+    const keepWid = keep.Reduce('wire_id').Visualize();
+    // A forged receipt for that wire id but ANOTHER named operation must not clear it.
+    // (Sent before A's real delivered receipt can arrive is not guaranteed, so check
+    // with a wire id we control: retain one send while A cannot answer.)
+    await mutate(A, '::actor::qa_send_named_receipt', { target: B.cid, kind: 'rejected', wire_ids: ['c4-w-unrelated'], from_name: 'planner', to_name: 'messenger', code: 'not_a_contact' });
+    await sleep(2500);
+    ok(!new RegExp(keepWid).test(unackedOf(B, A.cid)), 'RC: the real named delivered receipt cleared the send');
+    const fill = await mutate(B, '::actor::qa_unacked_fill', { contact: A.cid, wire_ids: ['c4-w-retained'] });
+    await mutate(A, '::actor::qa_send_named_receipt', { target: B.cid, kind: 'rejected', wire_ids: ['c4-w-retained'], from_name: 'planner', to_name: 'other-identity', code: 'not_a_contact' });
+    await sleep(2500);
+    ok(/c4-w-retained/.test(unackedOf(B, A.cid)), 'RC: a receipt naming another operation does not clear the retention for that wire id');
+
+    // Same wire id, two valid named operations (C4 review #191). A holds two
+    // rows on B (planner, reviewer). Dedup is keyed by the named operation, so the
+    // same wire id addressed to the other row is a distinct delivery, while an
+    // exact duplicate is delivered once and re-acked with its own names.
+    CUR = 'C4 dedup-names';
+    await mutate(A, '::a2a_messaging::expose_identity', { name: 'reviewer', type: 'agent' });
+    {
+      const g = await mutate(B, '::a2a_messaging::generate_invite', { identity: 'messenger' });
+      await mutate(A, '::a2a_messaging::add_contact', { identity: 'reviewer', invite: binv(A, Buffer.from(g.Reduce('invite').GetBinary())) });
+      await sleep(4500);
+    }
+    const cnt = (v, re) => (v.match(re) || []).length;
+    const dupRcpt = (to) => cnt(receiptsOf(B).replace(/\s+/g, ''), new RegExp(`"from_name"->"${to}"[^)]*c4-w-dup|c4-w-dup[^)]*"from_name"->"${to}"`, 'g'));
+    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'messenger', to_name: 'planner', text: 'dup-to-planner', wire_id: 'c4-w-dup', named: true });
+    await sleep(2500);
+    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'messenger', to_name: 'reviewer', text: 'dup-to-reviewer', wire_id: 'c4-w-dup', named: true });
+    await sleep(2500);
+    ok(/dup-to-planner/.test(inboxOf(A)) && /dup-to-reviewer/.test(inboxOf(A)),
+      'DN: the same wire id to two different rows delivers both operations');
+    const rp1 = dupRcpt('planner'); const rr1 = dupRcpt('reviewer');
+    ok(rp1 >= 1 && rr1 >= 1, `DN: each operation is acked with its own names (planner=${rp1}, reviewer=${rr1})`);
+    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'messenger', to_name: 'planner', text: 'dup-to-planner', wire_id: 'c4-w-dup', named: true });
+    await sleep(2500);
+    ok(cnt(inboxOf(A), /dup-to-planner/g) === 1 && cnt(inboxOf(A), /dup-to-reviewer/g) === 1,
+      'DN: an exact duplicate is not delivered again');
+    ok(dupRcpt('planner') === rp1 + 1 && dupRcpt('reviewer') === rr1,
+      `DN: the exact duplicate is re-acked with its own names only (planner ${rp1}->${dupRcpt('planner')}, reviewer ${rr1}->${dupRcpt('reviewer')})`);
+
+    // File analogue: the shared delivered-dedup promise keyed by the named operation.
+    const filesOf = (id) => ro(id, '::actor::list_incoming_files', undefined).Visualize();
+    const fdupRcpt = (to) => cnt(receiptsOf(B).replace(/\s+/g, ''), new RegExp(`"from_name"->"${to}"[^)]*c4-wf-dup|c4-wf-dup[^)]*"from_name"->"${to}"`, 'g'));
+    await mutate(B, '::actor::qa_send_raw_e2e_file', { target: A.cid, from_name: 'messenger', to_name: 'planner', filename: 'fdup-planner.txt', wire_id: 'c4-wf-dup' });
+    await sleep(2500);
+    await mutate(B, '::actor::qa_send_raw_e2e_file', { target: A.cid, from_name: 'messenger', to_name: 'reviewer', filename: 'fdup-reviewer.txt', wire_id: 'c4-wf-dup' });
+    await sleep(2500);
+    ok(/fdup-planner/.test(filesOf(A)) && /fdup-reviewer/.test(filesOf(A)), 'DN: the same file wire id to two different rows delivers both files');
+    const fp1 = fdupRcpt('planner'); const fr1 = fdupRcpt('reviewer');
+    await mutate(B, '::actor::qa_send_raw_e2e_file', { target: A.cid, from_name: 'messenger', to_name: 'planner', filename: 'fdup-planner.txt', wire_id: 'c4-wf-dup' });
+    await sleep(2500);
+    ok(cnt(filesOf(A), /fdup-planner/g) === 1 && cnt(filesOf(A), /fdup-reviewer/g) === 1, 'DN: an exact duplicate file is not deposited again');
+    ok(fp1 >= 1 && fr1 >= 1 && fdupRcpt('planner') === fp1 + 1 && fdupRcpt('reviewer') === fr1,
+      `DN: the exact duplicate file is re-acked with its own names only (planner ${fp1}->${fdupRcpt('planner')}, reviewer ${fr1})`);
+
+    // An authenticated e2e notice naming a row B does not hold (C4 review #190):
+    // a contact no-op, but the decrypt advanced the session B's surviving rows use,
+    // so the transaction must save. Captured as the host would persist it, then a
+    // same-cid restart from that snapshot keeps the surviving rows working.
+    CUR = 'C4 noop-removal-durability';
+    B.captureSaves = true; B.saves = 0; B.lastSaved = null;
+    const rowsB0 = st(B).rows;
+    await mutate(A, '::actor::qa_send_raw_e2e_removal', { target: B.cid, from_name: 'ghost', to_name: 'messenger' });
+    await sleep(3000);
+    ok(st(B).rows === rowsB0 && st(B).c === 1, `NR0: a notice naming an absent row removes nothing (rows=${st(B).rows})`);
+    ok(B.saves >= 1, `NR0: the no-op removal transaction saves the advanced session (saves=${B.saves})`);
+    const liveB = Buffer.from(ro(B, '::actor::export_state', undefined).Serialize());
+    ok(B.lastSaved !== null && B.lastSaved.equals(liveB), 'NR0: the saved snapshot equals the live state after the notice (nothing left unsaved)');
+    B.captureSaves = false;
+    const snapB = B.lastSaved ?? liveB;
+    const cr = await h.restartFromSnapshot(B, 'c4-B-02', snapB);
+    ok(cr.Reduce('status').Visualize() === 'ok', `NR0: the snapshot's e2e sessions commit on restart (${cr.Reduce('status').Visualize()})`);
+    await sleep(1500);
+    ok(st(B).rows === rowsB0 && st(B).c === 1, 'NR0: the restarted receiver restores both rows from the snapshot');
+    const evR = B.events.length; B.traceEvents = true;
+    const ra = await mutate(A, '::a2a_messaging::send_message', { identity: 'planner', contact: 'messenger', text: 'c4-after-restart-a' });
+    await sleep(5000);
+    ok(/c4-after-restart-a/.test(inboxOf(B)) && !B.eventTrace.some((e) => /e2e_rekey|e2e_app_reject/.test(e)),
+      `NR0: after the restart, the surviving row receives on the restored session without a re-key (route=${ra.Reduce('route').Visualize()}, B events: ${B.events.slice(evR).join(',')})`);
+    B.traceEvents = false;
+    await mutate(B, '::a2a_messaging::send_message', { identity: 'messenger', contact: `reviewer@${A.cid}`, text: 'c4-after-restart-b' });
+    await sleep(3000);
+    ok(/c4-after-restart-b/.test(inboxOf(A)), 'NR0: after the restart, the receiver sends on the restored session');
+
+    // ---------- VB wire-12 boundary on authenticated inbound surfaces (C5a, Critic #229 R1) ----------
+    // Old (exact main@484a18a producer field set, $pv 11, no names), unstamped
+    // and nameless bodies on the e2e file, e2e removal and receipt surfaces have
+    // NO effect: no file deposit and no delivered receipt, no row removal, no
+    // receipt hook and no version learning. The e2e refusals still save the
+    // advanced ratchet. Each surface's current shape is the positive control.
+    CUR = 'VB wire12-boundary';
+    console.log('\n=== VB wire-12 boundary: file / removal / receipt ===');
+    const pvRaw = (id, cid) => ro(id, '::actor::qa_contact_pv_of', { cid }).Reduce('pv').Visualize();
+    for (const v of ['v11', 'unstamped', 'nameless']) {
+      const wid = `c5a-f-${v}`; const errB = A.errEvents.length;
+      A.captureSaves = true; A.saves = 0;
+      await mutate(B, '::actor::qa_send_variant', { target: A.cid, surface: 'file', variant: v, from_name: 'messenger', to_name: 'planner', wire_id: wid });
+      await sleep(2500);
+      const errs = A.errEvents.slice(errB);
+      ok(!filesOf(A).includes(wid) && !receiptsOf(B).includes(wid), `VB file ${v}: not deposited, no delivered receipt`);
+      ok(errs.length === 1 && errs[0].surface === 'fil' && errs[0].code === (v === 'nameless' ? 'payload_shape_unrecognized' : 'peer_version_unsupported'),
+        `VB file ${v}: one typed protocol error on surface fil (got ${errs.length} ${errs[0]?.surface} ${errs[0]?.code})`);
+      ok(A.saves >= 1, `VB file ${v}: the refusal saves the advanced ratchet (saves=${A.saves})`);
+      A.captureSaves = false;
+    }
+    await mutate(B, '::actor::qa_send_variant', { target: A.cid, surface: 'file', variant: 'v12', from_name: 'messenger', to_name: 'planner', wire_id: 'c5a-f-v12' });
+    await sleep(2500);
+    ok(filesOf(A).includes('c5a-f-v12') && receiptsOf(B).includes('c5a-f-v12'), 'VB file v12: the current shape delivers and is acked');
+
+    for (const v of ['v11', 'unstamped', 'nameless']) {
+      const rows0 = st(A).rows; const c0 = st(A).c; const errB = A.errEvents.length;
+      A.captureSaves = true; A.saves = 0;
+      await mutate(B, '::actor::qa_send_variant', { target: A.cid, surface: 'removal', variant: v, from_name: 'messenger', to_name: 'reviewer', wire_id: '' });
+      await sleep(2500);
+      ok(st(A).rows === rows0 && st(A).c === c0, `VB removal ${v}: no row removed (rows ${rows0}->${st(A).rows})`);
+      ok(A.errEvents.length === errB + 1 && A.errEvents[errB].surface === 'rmv', `VB removal ${v}: one typed protocol error on surface rmv`);
+      ok(A.saves >= 1, `VB removal ${v}: the refusal saves the advanced ratchet (saves=${A.saves})`);
+      A.captureSaves = false;
+    }
+
+    const pvA0 = pvRaw(A, B.cid);
+    for (const v of ['v11', 'unstamped', 'nameless']) {
+      const wid = `c5a-r-${v}`;
+      await mutate(B, '::actor::qa_send_variant', { target: A.cid, surface: 'receipt', variant: v, from_name: 'messenger', to_name: 'planner', wire_id: wid });
+      await sleep(2000);
+      ok(!receiptsOf(A).includes(wid), `VB receipt ${v}: ignored (no receipt hook)`);
+      ok(pvRaw(A, B.cid) === pvA0, `VB receipt ${v}: no version learning (pv stays ${pvA0}, got ${pvRaw(A, B.cid)})`);
+    }
+    await mutate(B, '::actor::qa_send_variant', { target: A.cid, surface: 'receipt', variant: 'v12', from_name: 'messenger', to_name: 'planner', wire_id: 'c5a-r-v12' });
+    await sleep(2000);
+    ok(receiptsOf(A).includes('c5a-r-v12'), 'VB receipt v12: the current shape reaches the receipt hook');
+
+    // Positive removal control LAST (it removes the reviewer row): the current
+    // named notice drops exactly that row.
+    {
+      const rows0 = st(A).rows;
+      await mutate(B, '::actor::qa_send_variant', { target: A.cid, surface: 'removal', variant: 'v12', from_name: 'messenger', to_name: 'reviewer', wire_id: '' });
+      await sleep(2500);
+      ok(st(A).rows === rows0 - 1 && st(A).c === 1, `VB removal v12: the current named notice drops exactly the named row (rows ${rows0}->${st(A).rows})`);
+    }
+
+    // ---------- FC first-contact-e2e (C5b) ----------
+    // A fresh invite pair that advertises NO capabilities: the very first message
+    // and the very first file ride e2e (there is no box path), the receiver
+    // replies on the established session, and the inbound check still applies.
+    CUR = 'C4 first-contact-e2e';
+    const L1 = mk('C4L1'); const L2 = mk('C4L2');
+    await pair(L1, L2, 'c4-L1-03', 'c4-L2-04', false);
+    const lsm = await mutate(L2, '::a2a_messaging::send_message', { identity: 'messenger', contact: 'planner', text: 'c4-first-e2e' });
+    ok(lsm.Reduce('route').Visualize() === 'e2e', `FC: the first message of a fresh caps-less pair rides e2e (${lsm.Reduce('route').Visualize()})`);
+    await sleep(2500);
+    ok(/c4-first-e2e/.test(inboxOf(L1)) && /"identity"->"planner"/.test(inboxOf(L1)), 'FC: the first message is delivered with names');
+    const lsf = await mutate(L2, '::a2a_messaging::send_file', { identity: 'messenger', contact: 'planner', filename: 'fc-first.txt', data: binv(L2, Buffer.from('fc')) });
+    ok(lsf.Reduce('route').Visualize() === 'e2e', 'FC: the first file rides e2e');
+    await sleep(2500);
+    ok(/fc-first\.txt/.test(ro(L1, '::actor::list_incoming_files', undefined).Visualize()), 'FC: the first file is delivered');
+    const lrp = await mutate(L1, '::a2a_messaging::send_message', { identity: 'planner', contact: 'messenger', text: 'c4-first-reply' });
+    await sleep(2500);
+    ok(lrp.Reduce('route').Visualize() === 'e2e' && /c4-first-reply/.test(inboxOf(L2)), 'FC: the receiver replies over e2e');
+    await mutate(L2, '::actor::qa_send_raw_msg', { target: L1.cid, from_name: 'messenger', to_name: 'alice', text: 'fc-to-alice', wire_id: 'c4-fc-alice', named: true });
+    await sleep(2500);
+    ok(!/fc-to-alice/.test(inboxOf(L1)) && /c4-fc-alice/.test(receiptsOf(L2)) && /"code"->"identity_not_found"/.test(receiptsOf(L2)),
+      'FC: the inbound check and rejected receipt apply on the first-contact e2e path');
+
+    // send paths take $identity
+    CUR = 'C4 name-routing';
+    let err = await fails(() => mutate(B, '::a2a_messaging::send_message', { identity: 'ghost', contact: 'planner', text: 'x' }));
+    ok(/NAME_NOT_EXPOSED/.test(err), 'NR: sending as an unexposed identity aborts NAME_NOT_EXPOSED');
+    err = await fails(() => mutate(B, '::a2a_messaging::send_message', { identity: 'messenger', contact: 'nobody', text: 'x' }));
+    ok(/NO_SUCH_CONTACT/.test(err), 'NR: an unknown contact of the sending identity aborts NO_SUCH_CONTACT');
+  }
+
+  CUR = 'RM removed surfaces';
+  console.log('\n=== RM removed surfaces are unroutable ===');
+  {
+    const X = mk('X'); await mkPacket(X, 'rm-surface-01'); await sleep(800);
+    // Returns the first error line when the call fails, '' when it succeeds. The
+    // assertion requires the runtime's own missing-transaction diagnostic for THIS
+    // exact name, so a parameter/cast error or a handler abort cannot pass.
+    const unroutable = (err, name) => err.includes(`Transaction ${name} is not valid for this container`);
+    const gone = async (name, args, readonly) => {
+      try {
+        if (readonly) ro(X, name, args); else await mutate(X, name, args);
+        return '';
+      } catch (e) { return String(e?.message ?? e).split('\n')[0]; }
+    };
+    for (const name of ['::a2a_messaging::list_contact_roots', '::a2a_messaging::get_monitoring_status',
+                        '::a2a_messaging::get_app_config', '::a2a_messaging::list_degraded_contacts',
+                        '::a2a_messaging::list_deferred_queues', '::a2a_messaging::list_e2e_pins']) {
+      const err = await gone(name, undefined, true);
+      ok(unroutable(err, name), `RM: readonly ${name} no longer exists (${err})`);
+    }
+    for (const [name, args] of [
+      ['::a2a_messaging::set_proxy_pending', { code: '123456', proxy: X.cid }],
+      ['::a2a_messaging::verify_proxy_code', { code: '123456', sender: X.cid }],
+      ['::a2a_messaging::disable_monitoring', {}],
+      ['::a2a_messaging::manage_root', { root_cid: X.cid }],
+      ['::a2a_messaging::introduce', { peer_a: X.cid, peer_b: X.cid }],
+      ['::a2a_messaging::sign_root_cp_binding', { proxy: X.cid }],
+      ['::a2a_messaging::host_clear_child_monitoring', {}],
+      ['::a2a_messaging::restore_degraded_contacts', {}],
+      ['::a2a_messaging::flush_deferred', { contact: X.cid }],
+      // C5b: the legacy receive surfaces and the migration FSM.
+      ['::actor::receive_message', { text: 'x' }],
+      ['::a2a_messaging::receive_message', { text: 'x' }],
+      ['::a2a_messaging::receive_file', { filename: 'x' }],
+      ['::a2a_messaging::receive_contact_removal', { reason: 'x' }],
+      ['::a2a_messaging::e2e_migrate_offer', {}],
+      ['::a2a_messaging::e2e_migrate_ack', {}],
+      ['::a2a_messaging::e2e_migrate_commit', {}],
+      ['::a2a_messaging::e2e_migrate_confirm', {}],
+      ['::a2a_messaging::flush_mig_deferred', { contact: X.cid }],
+      ['::a2a_messaging::advertise_migrate', {}],
+      ['::a2a_messaging::readvertise_on_upgrade', {}],
+      ['::a2a_messaging::sweep_e2e_migrations', {}],
+    ]) {
+      const err = await gone(name, args, false);
+      ok(unroutable(err, name), `RM: ${name} no longer exists (${err})`);
+    }
+    ok(!/delegation_cert|root_profile|contact_roots|monitoring_proxy|app_config/.test(ro(X, '::actor::export_state', undefined).Visualize()),
+      'RM: exported core state carries no hierarchy/monitoring/config fields');
+    ok(!/contact_migration|contact_e2e_epoch|contact_e2e_seen|contact_born_dr|mig_deferred/.test(ro(X, '::actor::export_state', undefined).Visualize()),
+      'RM: exported core state carries no migration fields');
   }
 
   console.log('\n================ SCORECARD ================');

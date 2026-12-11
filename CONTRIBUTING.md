@@ -23,10 +23,9 @@ requests are welcome; no separate CLA signing service is required.
 1. Open or comment on an issue first for anything non-trivial, so we can agree the approach before you write code.
 2. Keep PRs focused — one change per PR.
 3. Include tests for behavioural changes and update documentation affected by your change.
-4. **Wire changes** (anything a peer sends or receives) must follow the versioned
-   type registry rules and PR checklist in [COMPATIBILITY.md](./COMPATIBILITY.md) —
-   register a new versioned type, add a corpus fixture, note the Wire delta, bump
-   `version.mm`.
+4. **Wire changes** (anything a peer sends or receives) must follow the registry rules in
+   [the versioning page](./docs/how-it-works/versioning.md): change the registered shape in
+   `a2a_versions.mm`, add a corpus fixture, note the wire delta, bump `version.mm`.
 5. Read the contribution terms below; they apply when you submit your PR and later commits to it.
 6. Use clear commit messages; reference the issue number.
 
