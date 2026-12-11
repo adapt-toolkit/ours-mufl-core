@@ -335,15 +335,6 @@ library a2a_messaging loads libraries
         //   (peer, wire_id) on unknown < sent < delivered < read — duplicates
         //   and out-of-order arrivals collapse to no-ops.
         on_receipt_received is (any -> transaction::action::type[]) = fn (_: any) -> transaction::action::type[] { return []. }
-        // Optional core middleware at the successful message-send choke point.
-        // Integration modules install it without coupling messaging to them.
-        // Default no-op preserves every existing consumer.
-        post_send_middleware is (any -> transaction::action::type[]) = fn (_: any) -> transaction::action::type[] { return []. }
-        // Optional middleware fired once for EVERY contact row that goes away (local
-        // removal, a peer's named notice, a peer purge, remove_identity). Argument:
-        // ($identity, $peer, $remote) — the removed row key. Integrations drop the
-        // state they own for that row (C4b: notification handouts and tokens).
-        row_removed_middleware is (any -> transaction::action::type[]) = fn (_: any) -> transaction::action::type[] { return []. }
     }
 
     init = fn (_:(
@@ -364,21 +355,6 @@ library a2a_messaging loads libraries
         on_file_received -> file_received_cb.
         on_file_sent -> file_sent_cb.
         if receipt_cb != NIL { on_receipt_received -> receipt_cb?. }
-    }
-
-    // Separate from init so an integration importing a2a_messaging can install
-    // after the consumer has wired its ordinary storage hooks.
-    fn set_post_send_middleware (cb: (any -> transaction::action::type[])) -> nil
-    {
-        post_send_middleware -> cb.
-    }
-    fn set_row_removed_middleware (cb: (any -> transaction::action::type[])) -> nil
-    {
-        row_removed_middleware -> cb.
-    }
-    fn row_removed_actions (key: name_contact_key_t) -> transaction::action::type[]
-    {
-        return row_removed_middleware ($identity -> (key $local), $peer -> (key $peer), $remote -> (key $remote)).
     }
 
     // ---- shared action builders -------------------------------------------
@@ -1493,7 +1469,6 @@ library a2a_messaging loads libraries
                 $name -> receive_e2e_message_tx,
                 $targ -> ( $e2e_envelope -> (eenv $e2e_envelope), $emsignature -> (eenv $emsignature) ) ) ].
         sc on_message_sent ($target_id -> target_id, $identity -> identity, $to_name -> to_name, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a) { eacts (_count eacts|) -> a. }
-        sc post_send_middleware ($target_id -> target_id, $identity -> identity, $to_name -> to_name, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a) { eacts (_count eacts|) -> a. }
         // §4 observability: source $session_id from the ACTUAL envelope (NOT a re-read of
         // active_session_id — that would make the #1867 "session_id==pin" assertion CIRCULAR;
         // the real envelope id proves the app traversed the migrated session).
@@ -1644,10 +1619,6 @@ library a2a_messaging loads libraries
     fn apply_peer_removal_actions (sender_id: global_id) -> transaction::action::type[]
     {
         acts is transaction::action::type[] = [].
-        sc name_contacts -- (k -> ) ?? (k $peer) == sender_id
-        {
-            sc row_removed_actions k -- ( -> a) { acts (_count acts|) -> a. }
-        }
         purge_contact_state sender_id.
         sc on_contact_removed ($container_id -> sender_id) -- ( -> a)
         {
@@ -1675,7 +1646,6 @@ library a2a_messaging loads libraries
         old = name_contacts key.
         if old != NIL
         {
-            sc row_removed_actions key -- ( -> a) { acts (_count acts|) -> a. }
             delete name_contacts key.
         }
         left is int = 0.
@@ -1707,7 +1677,7 @@ library a2a_messaging loads libraries
         key is name_contact_key_t = ($local -> to_name, $peer -> sender_id, $remote -> from_name).
         row = name_contacts key.
         if row == NIL { return []. }
-        acts is transaction::action::type[] = row_removed_actions key.
+        acts is transaction::action::type[] = [].
         delete name_contacts key.
         left is int = 0.
         relabel is str = "".

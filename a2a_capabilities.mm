@@ -22,7 +22,6 @@ library a2a_capabilities loads libraries
     // ---- well-known capability ids ---------------------------------------
     // Open id space: "core.*" is reserved for protocol capabilities, apps use
     // "app.*". A new capability is just a new id — no wire change.
-    cap_notifications = "core.notifications". // NaaS node surface (a2a_notifications.mm; NOTIFICATIONS_CONTRACT.md) — reserved id, no control verbs in v1.
     // core 0.7.0 — message receipts (delivery + read), the emit/receive split
     // (COMPATIBILITY.md §receipts). PROTOCOL-surface ids with NO control verbs:
     // they gate receipt traffic (fail-CLOSED on absent caps — emitting to a
@@ -32,7 +31,7 @@ library a2a_capabilities loads libraries
     cap_receipts_receive = "core.receipts.receive". // "I consume receipts — send me yours"
 
     // core 0.8.0 — end-to-end encryption (Olm double-ratchet signed-message
-    // envelope). PROTOCOL-surface id with NO control verbs (cf. core.notifications):
+    // envelope). PROTOCOL-surface id with NO control verbs:
     // "I speak the e2e_signed_message envelope and publish an AD v2 $e2e_bundle."
     // Informational at wire 12 (every contact is e2e); never authz (REG-6).
     // Crypto + session state live in the adapt `e2e` library.

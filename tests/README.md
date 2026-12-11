@@ -77,7 +77,7 @@ write before lookup → decrypt → cid-bind → PoP) on both legs; **single-use
 consumes both per-side ephemeral stores; **INV-4** (ephemeral secrets never
 exported).
 
-The N-series (notifications) and the **V-series** follow the same pattern.
+The **V-series** follows the same pattern.
 V-series (wire-12 boundary): V0 a pre-break invite blob is refused by `add_contact`
 with no state change; V1–V4 older leg-1 bodies produce the **error-as-data**
 `$protocol_error` notify at the inviter, consume **nothing**, and the same invite

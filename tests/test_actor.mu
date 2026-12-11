@@ -1,5 +1,5 @@
 // Self-contained test actor for the core-3.0 ephemeral-invite suite
-// (T/V/RC-series; the a2a_notifications N-series moved to notif_actor.mu).
+// (T/V/RC-series).
 //
 // DERIVED locally for the core repo — it does NOT vendor any consumer/daemon
 // source. It loads only the shared core libraries this suite exercises
@@ -8,14 +8,9 @@
 // tiny inbox, export/import wrappers (migration scenario), and the
 // `qa_*` probe trns the driver uses to inject adversarial inputs and read state.
 //
-// It does NOT load a2a_notifications: the compiler bounds meta-stage type-level
-// reduction PER COMPILED UNIT (adapt src/eval/meta_reduction_fuel.h, 1M steps).
-// Loading BOTH a2a_messaging AND a2a_notifications, after the 0.9.0 migration
-// surface landed in a2a_messaging, tips this unit OVER the ceiling. a2a_messaging
-// has ZERO references to a2a_notifications (the dep is one-way), so the
-// notification tests split cleanly into notif_actor.mu (which loads both libs and
-// keeps the COMBINED core+notify export/import round-trip). This unit keeps only
-// the core-half export/import round-trip.
+// The compiler bounds meta-stage type-level reduction PER COMPILED UNIT (adapt
+// src/eval/meta_reduction_fuel.h, 1M steps), so focused cells live in separate
+// units (corpus/mig/migapp actors).
 //
 // The invite redeem flow, send_message and export/import do not depend on
 // a2a_capabilities init; only the advertise/receipt probes wire it. The redeem
@@ -123,9 +118,6 @@ application actor loads libraries
     // export/import wrappers (migration scenario): the core state under $core, as a
     // host would compose it. (The app inbox is not part of this suite's migration
     // assertions, so it is omitted to keep the fixture minimal.)
-    // CORE-ONLY (this unit no longer loads a2a_notifications): the COMBINED
-    // core+notify round-trip moved to notif_actor.mu/notif.mjs (the unit that
-    // loads both libraries). test_actor keeps only the core-half round-trip.
     trn readonly export_state _ { return ($core -> (a2a_messaging::export_core_state NIL)). }
     trn import_state data: any
     {

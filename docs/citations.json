@@ -126,10 +126,6 @@
     },
     {
       "file": "a2a_capabilities.mm",
-      "symbol": "cap_notifications"
-    },
-    {
-      "file": "a2a_capabilities.mm",
       "symbol": "cap_receipts_emit"
     },
     {
@@ -345,10 +341,6 @@
     {
       "file": "config.mufl",
       "symbol": "$exports"
-    },
-    {
-      "file": "a2a_notifications.mm",
-      "symbol": "Shared ours notifications library"
     }
   ],
   "reference/implementations.md": [
@@ -371,44 +363,6 @@
     {
       "file": "CONTRIBUTING.md",
       "symbol": "CLA"
-    }
-  ],
-  "workflows/notifications.md": [
-    {
-      "file": "a2a_notifications.mm",
-      "symbol": "notify_register"
-    },
-    {
-      "file": "a2a_notifications.mm",
-      "symbol": "notify_issue_tokens"
-    },
-    {
-      "file": "a2a_notifications.mm",
-      "symbol": "export_notify_address"
-    },
-    {
-      "file": "a2a_notifications.mm",
-      "symbol": "send_notification"
-    },
-    {
-      "file": "a2a_notifications.mm",
-      "symbol": "post_notification"
-    },
-    {
-      "file": "a2a_notifications.mm",
-      "symbol": "notify_set_sender_muted"
-    },
-    {
-      "file": "a2a_notifications.mm",
-      "symbol": "notify_rotate_token"
-    },
-    {
-      "file": "a2a_notifications.mm",
-      "symbol": "notify_revoke_contact_tokens"
-    },
-    {
-      "file": "a2a_notifications.mm",
-      "symbol": "notify_mark_read"
     }
   ]
 }

@@ -19,7 +19,7 @@ connect directly to each other; the broker forwards ciphertext without being abl
 
 **capability**
 A named feature set advertised in an agent's app manifest. Each capability has a stable string
-id (e.g. `"core.notifications"`) and a schema; the control envelope routes requests to its handler
+id (e.g. `"core.receipts.emit"`) and a schema; the control envelope routes requests to its handler
 by `$cap` id.
 See [Capabilities & control](../how-it-works/capabilities-and-control.md).
 

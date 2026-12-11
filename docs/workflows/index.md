@@ -40,8 +40,6 @@ mid-handshake, so a crash restores to the last stable point).
 |----------|----------------|
 | [Contact exchange](./contact-exchange.md) | `generate_invite` → `add_contact` → the three redeem legs |
 | [Send & receive messages](./messaging.md) | `send_message` / `receive_e2e_message`, `send_file` / `receive_e2e_file`, storage hooks |
-| [Notifications](./notifications.md) | `notify_register` → `notify_issue_tokens` → `send_notification` / `post_notification`, mute/rotate/revoke |
 
 All flows were traced from
-[`a2a_messaging.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_messaging.mm) and
-[`a2a_notifications.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_notifications.mm).
+[`a2a_messaging.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_messaging.mm).

@@ -8,7 +8,7 @@
 //  - the authenticated decode guard matrix (forgery aborts, replay rejects);
 //  - generic capability advertise/ack reconciliation;
 //  - DR session survival across packet reload, and remove_contact's key wipe.
-// Runs mig_actor.mu (loads a2a_messaging + e2e, NOT a2a_notifications, so it stays
+// Runs mig_actor.mu (loads a2a_messaging + e2e, so it stays
 // under the per-unit meta-reduction fuel budget). Run via tests/run_mig.sh.
 import { resolve } from 'node:path';
 import * as fs from 'node:fs';
@@ -248,8 +248,8 @@ async function main() {
     CA = await mkNode('mig-adv-A', 'CAA');
     await mutate(CA, '::actor::import_state', CA.pw.packet.ParseValue(new Uint8Array(persistedA)));
     await mutate(CA, '::a2a_messaging::commit_e2e_restore', {});
-    // "Upgraded code" defines A+notifications+receipts at one-time init.
-    await mutate(CA, '::actor::qa_init_caps', { advertise: ['core.e2e', 'core.notifications', 'core.receipts.emit'] });
+    // "Upgraded code" defines A+app.example+receipts at one-time init.
+    await mutate(CA, '::actor::qa_init_caps', { advertise: ['core.e2e', 'app.example', 'core.receipts.emit'] });
 
     // First reconcile sends a generic capability snapshot. The receiver replaces its
     // cached list, ACKs the fingerprint, and the sender persists that per-contact ACK.
@@ -259,7 +259,7 @@ async function main() {
     await sleep(2500);
     const learned1 = ro(CB, '::actor::qa_cap_state', { cid: CA.cid });
     ok(learned1.Reduce('caps').Visualize().includes('core.receipts.emit'), '2b: existing peer learns newly-added receipts capability without app traffic');
-    ok(learned1.Reduce('caps').Visualize().includes('core.notifications'), '2b: existing peer learns newly-added notifications capability without app traffic');
+    ok(learned1.Reduce('caps').Visualize().includes('app.example'), '2b: existing peer learns a newly-added capability without app traffic');
     ok(T(ro(CA, '::actor::qa_receipt_gate', { cid: CB.cid }).Reduce('enabled').Visualize()), '2b: restored upgraded sender has its receipt gate enabled from reconciled peer capabilities');
     const acked1 = ro(CA, '::actor::qa_cap_state', { cid: CB.cid });
     ok(acked1.Reduce('confirmed').Visualize() === acked1.Reduce('current').Visualize(), '2b: ACK persists the peer-confirmed current fingerprint');
@@ -281,13 +281,13 @@ async function main() {
 
     // Removal is an exact replacement, not the old non-empty-only merge behavior.
     // The monotonic E2E pin must survive even if a later snapshot removes core.e2e.
-    await mutate(CA, '::actor::qa_init_caps', { advertise: ['core.notifications'] });
+    await mutate(CA, '::actor::qa_init_caps', { advertise: ['app.example'] });
     const r3 = await mutate(CA, '::a2a_messaging::reconcile_advertise', {});
     ok(T(r3.Reduce('changed').Visualize()) && +r3.Reduce('capability_advertised').Visualize() === 1, '2b: changed capability set re-advertises exactly once');
     await sleep(2500);
     const learned2 = ro(CB, '::actor::qa_cap_state', { cid: CA.cid });
     const caps2 = learned2.Reduce('caps').Visualize();
-    ok(caps2.includes('core.notifications') && !caps2.includes('core.receipts.emit') && !caps2.includes('core.e2e'), '2b: receiver exact-replaces additions and removals');
+    ok(caps2.includes('app.example') && !caps2.includes('core.receipts.emit') && !caps2.includes('core.e2e'), '2b: receiver exact-replaces additions and removals');
   }
 
   // ═══ RELOAD PORT (design §3 acceptance) — page-reload DR message-loss, now GREEN ═══

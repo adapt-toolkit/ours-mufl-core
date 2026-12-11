@@ -64,9 +64,3 @@ jobs:
           export OURS_SDK_NODE_MODULES=/tmp/toolchain/node_modules
           export DEV_BROKER=/tmp/toolchain/node_modules/@adapt-toolkit/broker/dist/cli.js
           bash tests/run.sh
-      - name: Run the notifications suite
-        run: |
-          export ADAPT_TOOLKIT=/tmp/tk-shim
-          export OURS_SDK_NODE_MODULES=/tmp/toolchain/node_modules
-          export DEV_BROKER=/tmp/toolchain/node_modules/@adapt-toolkit/broker/dist/cli.js
-          bash tests/run_notif.sh

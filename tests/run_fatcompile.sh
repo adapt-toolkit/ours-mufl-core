@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # COMPILE-ONLY regression guard (no broker, no driver): compile fatcompile_actor.mu — which loads
-# the heavy daemon-side libs TOGETHER (a2a_messaging + a2a_notifications + a2a_capabilities, the daemon mix) through the
+# the daemon-side core libs TOGETHER (a2a_messaging + a2a_protocol + a2a_capabilities, the daemon mix) through the
 # __t_wrapper meta path — against THIS core. Producing a .muflo IS the pass. Guards against a
 # migration-core change re-inflating per-unit meta-stage reduction past the 1M-step ceiling for a
 # multi-heavy-lib packet (the class of failure that broke the ours-mcp daemon build @ 7a14d65 via

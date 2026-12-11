@@ -2,12 +2,8 @@
 // rotation API, atomicity, decode guard, capability reconcile, reload, key wipe).
 //
 // SPLIT from test_actor.mu deliberately (same reason as corpus_actor.mu): the
-// compiler bounds meta-stage type-level reduction PER COMPILED UNIT (1M steps).
-// test_actor loads BOTH heavy libraries a2a_messaging (139KB) AND a2a_notifications
-// (57KB) and already sits at the fuel ceiling. a2a_messaging has ZERO references to
-// a2a_notifications (the dep is one-way: notifications -> messaging), so a
-// messaging/e2e-focused unit can drop a2a_notifications entirely and reclaim
-// its whole reduction budget.
+// compiler bounds meta-stage type-level reduction PER COMPILED UNIT (1M steps),
+// and test_actor's qa surface already sits near that ceiling.
 application actor loads libraries
     identity_proof_document,
     attestation_document,

@@ -2,8 +2,7 @@
 // M2 loopback test suite for the core-3.0 ephemeral-invite redeem flow.
 // Asserts RECEIVER-SIDE outcomes (state), per the Critic requirement.
 //
-// T/V/RC-series only — the a2a_notifications N-series moved to notif.mjs (its own
-// compiled unit, notif_actor.mu). The shared wrapper/packet bootstrap + the
+// T/V/RC-series. The shared wrapper/packet bootstrap + the
 // mk/wire/mutate/ro/binv/mkPacket/sleep/log helpers live in ./test_common.mjs.
 import { resolve } from 'node:path';
 import * as fs from 'node:fs';
@@ -619,11 +618,6 @@ async function main() {
     ok(pvOf(VI, VLU.cid) === '12', `current dialect: inviter learned contact_pv=12`);
   }
 
-  // NOTE: V5 CAP-1 (the notify client's capability gate — notify_register denied
-  // on positive missing-cap evidence) exercises the a2a_notifications library and
-  // the alice/nsvc notify nodes, so it moved to notif.mjs with the N-series (this
-  // messaging-only unit no longer loads a2a_notifications).
-
   // ---------- V6 $pv stamping on message traffic + passive learning ----------
   // Uses the T1 pair (I↔R, MUTUAL contacts from the real 0.5.0 redeem): both
   // legs of that redeem were the stamped v5 shapes, and message $targs carry
@@ -750,7 +744,7 @@ async function main() {
   console.log('\n=== RC8 caps silent on receipts + a learned dialect → receipts fire ===');
   {
     await mutate(R, '::actor::qa_init_caps', { advertise: ['core.receipts.emit', 'core.receipts.receive'] });
-    await mutate(R, '::actor::qa_set_contact_caps', { cid: I.cid, caps: ['core.notifications'] });  // stale pre-receipts caps (no opinion)
+    await mutate(R, '::actor::qa_set_contact_caps', { cid: I.cid, caps: ['app.example'] });  // stale pre-receipts caps (no opinion)
     await mutate(R, '::actor::qa_set_contact_pv', { cid: I.cid, pv: 12 });
     const c0 = rcount(I);
     await mutate(I, '::a2a_messaging::send_message', { identity: 'self', contact: R.cid, text: 'rc8-selfheal' });

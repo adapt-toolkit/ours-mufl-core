@@ -17,7 +17,6 @@ The repo is a set of pure MUFL libraries with no standalone build. The modules:
 | `a2a_capabilities.mm` | The app manifest, the capability/verb envelope and dispatch, and the well-known capability ids. |
 | `a2a_protocol.mm` | Wire-facing shapes (invites, contacts, reply references, message kinds). |
 | `a2a_messaging.mm` | Contact and messaging transactions (generate invite, add/remove contact, send message, send file, inbound receive). |
-| `a2a_notifications.mm` | Notification service protocol: per-contact scoped tokens, WebPush bindings, issuance/rotation/revocation, receive-mute, and the bare signed-send notification ingest. |
 | `version.mm` | The core version, exposed via `get_core_version`. |
 | `config.mufl` | Exports the libraries above for `config_load #"core"`. |
 

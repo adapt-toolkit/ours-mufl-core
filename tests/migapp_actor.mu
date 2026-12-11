@@ -2,7 +2,7 @@
 //
 // A separate compiled unit because the compiler bounds meta-stage type-level
 // reduction PER COMPILED UNIT (~1M steps); this lean unit loads a2a_messaging
-// (NOT a2a_notifications) and only the qa surface its cells drive.
+// and only the qa surface its cells drive.
 application actor loads libraries
     identity_proof_document,
     attestation_document,

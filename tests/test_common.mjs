@@ -1,7 +1,6 @@
 // Shared driver harness for the loopback test suites.
 //
-// Extracted from test.mjs so both test.mjs (T/V/RC-series, messaging-only unit)
-// and notif.mjs (N-series, notifications unit) import ONE copy of the wrapper /
+// Extracted from test.mjs so the drivers (test/corpus/mig/migapp) import ONE copy of the wrapper /
 // packet bootstrap + the mk/wire/mutate/ro/binv/mkPacket/sleep/log helpers
 // instead of duplicating them. Each driver keeps its own tiny scorecard/ok/CUR
 // local (they differ in prose and are trivially cheap).
