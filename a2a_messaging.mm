@@ -2303,6 +2303,16 @@ library a2a_messaging loads libraries
         // `narrowed` is union-typed: backward compat is visible in this
         // binding's type; per-version reads go through the registry accessors.
         narrowed = (nr $payload)?.
+        // The redeemer's per-redemption attempt id, echoed in leg 3. Required for the
+        // current dialect and checked BEFORE any consume or registration: a missing
+        // or malformed attempt fails this gate and consumes nothing (the redeemer
+        // could not correlate a completion anyway). Older dialects carry none.
+        attempt_echo is global_id+ = NIL.
+        if (a2a_versions::sir_version_of payload) >= 10
+        {
+            abort "Missing redemption attempt." when (args $attempt) == NIL.
+            attempt_echo -> (args $attempt) safe global_id.
+        }
 
         // Identity verification takes the RAW payload: narrow() rebuilds the
         // record to the registered fields, and verify must keep seeing exactly
@@ -2409,7 +2419,7 @@ library a2a_messaging loads libraries
                     $invite_id -> invite_id,
                     // Echo the redeemer's attempt id so it can tell concurrent
                     // redemptions of one public invite apart (no inviter state).
-                    $attempt -> (args $attempt),
+                    $attempt -> attempt_echo,
                     $epk -> (kpi $public_key),
                     $v -> (rec? $scheme),
                     $data -> leg3_data,

@@ -1184,6 +1184,60 @@ async function main() {
     }
   }
 
+  // ---------- NE-2 empty received identities leave valid pending state ----------
+  {
+    const fails = async (fn) => { try { await fn(); return ''; } catch (e) { return String(e?.message ?? e).split('\n')[0]; } };
+    // leg 1 with an EMPTY redeemer type: error-as-data at the inviter, invite kept.
+    const pubE = await mutate(I, '::a2a_messaging::generate_invite', { identity: 'self', name: 'NE2' });
+    const pubEBlob = Buffer.from(pubE.Reduce('invite').GetBinary());
+    const piBefore = st(I).pi; const err0 = I.errEvents.length;
+    await mutate(F, '::actor::qa_send_versioned_leg1', { invite: binv(F, pubEBlob), shape: 'v10_empty_type', name: 'empty-type' });
+    await sleep(3000);
+    ok(I.errEvents.slice(err0).some((e) => e.code === 'payload_shape_unrecognized'), 'NE-2: an empty redeemer type is refused as error-as-data at the inviter');
+    ok(st(I).pi === piBefore, `NE-2: the invite stays pending (pi ${piBefore}→${st(I).pi})`);
+    // leg 1 of the CURRENT dialect without, or with a malformed, attempt id fails
+    // its gate: nothing consumed, nothing registered, no completion sent.
+    for (const [shape, diag] of [['v10_no_attempt', /Missing redemption attempt\./], ['v10_bad_attempt', /Invalid character in hex string/]]) {
+      const rej0 = I.rejects.length; const sI0 = st(I); const fAdd0 = F.contactEvents.length;
+      await mutate(F, '::actor::qa_send_versioned_leg1', { invite: binv(F, pubEBlob), shape, name: 'no-attempt' });
+      await sleep(3000);
+      ok(I.rejects.slice(rej0).some((x) => diag.test(x)),
+        `NE-2: ${shape} leg 1 fails its gate at the inviter (${I.rejects.slice(rej0).join(' | ').slice(0, 160)})`);
+      ok(st(I).pi === sI0.pi && st(I).c === sI0.c && st(I).p === sI0.p, `NE-2: ${shape} consumed and registered nothing`);
+      ok(F.contactEvents.length === fAdd0, `NE-2: ${shape} produced no completion`);
+    }
+    // ...and the same one-time invite is still redeemable by a valid redeemer.
+    const addY0 = I.contactEvents.length;
+    const Z = mk('Z'); await mkPacket(Z, 'ne2-redeemer-01'); await sleep(600);
+    await mutate(Z, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(Z, pubEBlob) });
+    await sleep(5000);
+    ok(I.contactEvents.slice(addY0).some((e) => e.event === 'contact_accepted' && e.remoteName === 'self' && e.cid === Z.cid)
+      && st(I).pi === piBefore - 1, 'NE-2: the invite is still redeemable after the refused legs (then consumed once)');
+    // leg 3 with an EMPTY inviter name: error-as-data at the redeemer, attempt kept,
+    // and a correct completion afterwards still lands.
+    const fk = await mutate(I, '::actor::qa_mint_fake_invite', { inviter_cid: I.cid });
+    const fid = fk.Reduce('invite_id').Visualize();
+    const acE = await mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, Buffer.from(fk.Reduce('blob').GetBinary())), name: 'ne2' });
+    await sleep(2500);
+    const prBefore = st(R).pr; const rErr0 = R.errEvents.length;
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: attemptOf(acE), resp_eph_pub: acE.Reduce('resp_eph_pub'), mode: 'empty', foreign_ad: binv(I, adBlob(F)) });
+    await sleep(3000);
+    ok(R.errEvents.slice(rErr0).some((e) => e.code === 'payload_shape_unrecognized'), 'NE-2: an empty inviter name in leg 3 is refused as error-as-data');
+    ok(st(R).pr === prBefore, `NE-2: the redemption attempt stays pending (pr ${prBefore}→${st(R).pr})`);
+    const added0 = R.contactEvents.length;
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: attemptOf(acE), resp_eph_pub: acE.Reduce('resp_eph_pub'), mode: 'match', foreign_ad: binv(I, adBlob(F)) });
+    await sleep(3000);
+    ok(R.contactEvents.slice(added0).some((e) => e.event === 'contact_added' && e.remoteName === 'Fake'), 'NE-2: the kept attempt still completes correctly afterwards');
+    // import boundary: an empty exposed name or type aborts; a custom type imports verbatim.
+    const Y = mk('Y'); await mkPacket(Y, 'ne2-import-01', { expose: false }); await sleep(600);
+    for (const [n, t] of [['', 'agent'], ['someone', '']]) {
+      const err = await fails(() => mutate(Y, '::actor::qa_import_exposure', { name: n, type: t }));
+      ok(/empty identity name or actor type/.test(err), `NE-2: importing exposure ("${n}" -> "${t}") aborts (${err})`);
+    }
+    await mutate(Y, '::actor::qa_import_exposure', { name: 'scanner', type: 'printer' });
+    ok(/"scanner"->"printer"/.test(ro(Y, '::a2a_messaging::list_exposed_identities', undefined).Visualize()), 'NE-2: a custom actor type imports verbatim');
+  }
+
   // ---------- RM removed hierarchy / monitoring / introduction surfaces ----------
   // The identity hierarchy, monitoring, configuration, cluster and introduction
   // transactions were deleted (principal-identities C1). Each must be unroutable,

@@ -364,6 +364,17 @@ application actor loads libraries
             // literal 5: this shape emulates a 0.5.0 sender (wire_version moved on).
             payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $name -> name, $pv -> 5, $caps -> ["core.notifications"])).
         }
+        // Current shape with an EMPTY actor type (the non-empty boundary).
+        // Valid current shape; the ENVELOPE omits $attempt ("v10_no_attempt") or
+        // carries a malformed one ("v10_bad_attempt").
+        if shape == "v10_no_attempt" || shape == "v10_bad_attempt"
+        {
+            payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $name -> name, $type -> "agent", $pv -> a2a_versions::wire_version, $caps -> [])).
+        }
+        if shape == "v10_empty_type"
+        {
+            payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $name -> name, $type -> "", $pv -> a2a_versions::wire_version, $caps -> [])).
+        }
         if shape == "too_old"
         {
             payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $pv -> 1)).
@@ -371,6 +382,16 @@ application actor loads libraries
         abort "qa_send_versioned_leg1: unknown shape " + shape when payload == NIL.
 
         data = _crypto_encrypt_message (kpr $secret_key) (inv $k) payload?.
+        if shape == "v10_bad_attempt"
+        {
+            return transaction::success [
+                transaction::action::send (inv $c) (
+                    $name -> "::a2a_messaging::submit_invite_response",
+                    $targ -> ($invite_id -> (inv $d), $attempt -> "not-a-correlation-id", $epk -> (kpr $public_key), $v -> (inv $v), $data -> data)
+                ),
+                _return_data ($sent -> TRUE, $shape -> shape)
+            ].
+        }
         return transaction::success [
             transaction::action::send (inv $c) (
                 $name -> "::a2a_messaging::submit_invite_response",
@@ -629,6 +650,22 @@ application actor loads libraries
     }
 
     // ---- core 0.13 contact_origin export/import QA ----
+    // Import a minimal core blob whose restored exposure maps `name` to `type`
+    // (empty values included) — drives the import-boundary non-empty check.
+    trn qa_import_exposure _:($name -> xn: str, $type -> xt: str)
+    {
+        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
+        exposure is (str ->> str) = (,).
+        exposure xn -> xt.
+        a2a_messaging::import_core_state (
+            $my_name -> "ExposureImported",
+            $exposed_identities -> exposure,
+            $contacts -> (,),
+            $peer_ads -> (,)
+        ).
+        return transaction::success [ _return_data ($imported -> TRUE), _save_state NIL ].
+    }
+
     // Import a MINIMAL legacy-shaped core blob that has NO $contact_origin at all —
     // the pre-0.13 case. Everything import_core_state treats as mandatory is present.
     trn qa_import_legacy_core _
@@ -772,7 +809,8 @@ application actor loads libraries
     // Crafted leg-3 as a BARE BOXED send to the responder's kept eph pubkey.
     // mode: "real" (sender-pin) | "foreign" (cid-bind leg-3) | "forged" (PoP leg-3)
     //     | "match" / "mismatch" (current shape naming the fake invite's identity
-    //       "Fake"/"agent" exactly, or a different identity name).
+    //       "Fake"/"agent" exactly, or a different identity name)
+    //     | "empty" (current shape with an EMPTY identity name).
     // A fake invite naming an arbitrary identity/type (empty values included), to
     // drive the redeemer's received-blob validation.
     trn qa_mint_custom_invite _:($inviter_cid -> icid: global_id, $l -> l: str, $t -> t: str)
@@ -794,9 +832,9 @@ application actor loads libraries
         if mode == "foreign" { ad -> (_read_or_abort fad). }
         if mode == "forged"  { ad -> ($version -> (my_ad $version), $identity -> (my_ad $identity), $authorizations -> (,)). }
         payload is bin = _write ($ad -> ad, $invite_id -> iid).
-        if mode == "match" || mode == "mismatch"
+        if mode == "match" || mode == "mismatch" || mode == "empty"
         {
-            payload -> (_write ($ad -> ad, $invite_id -> iid, $name -> (mode == "match" ?? "Fake" ; "NotFake"), $type -> "agent",
+            payload -> (_write ($ad -> ad, $invite_id -> iid, $name -> (mode == "match" ?? "Fake" ; (mode == "empty" ?? "" ; "NotFake")), $type -> "agent",
                                 $pv -> a2a_versions::wire_version, $caps -> [])).
         }
         data = _crypto_encrypt_message (kpi $secret_key) rpk payload.
