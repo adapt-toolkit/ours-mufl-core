@@ -142,6 +142,7 @@ application actor loads libraries
     {
         return (
             $n_contacts -> (_count a2a_messaging::contacts),
+            $n_rows -> (_count a2a_messaging::name_contacts),
             $n_peer_ads -> (_count a2a_messaging::peer_ads),
             $n_pending_invites -> (_count a2a_messaging::pending_invites),
             $n_pending_redemptions -> (_count a2a_messaging::pending_redemptions)
@@ -407,7 +408,7 @@ application actor loads libraries
         return transaction::success [ _return_data ($set -> TRUE), _save_state NIL ].
     }
 
-    // Force a contact's stored display name, bypassing register_contact —
+    // Force a contact's stored display name, bypassing register_row (peer label only) —
     // simulates a pre-uniqueness book (or a hypothetical write site that skips
     // the helper) so the resolver's ambiguity abort can be exercised against
     // REAL contacts with live channels, which no public surface can produce
@@ -621,7 +622,7 @@ application actor loads libraries
         return ($has_pub -> ((inv $k) != NIL), $eph_pub -> (inv $k), $mode -> (inv $m), $raw -> (_read_or_abort blob)).
     }
 
-    // ---- core 0.13 contact_origin export/import QA ----
+    // ---- import-boundary QA ----
     // Import a minimal core blob whose restored exposure maps `name` to `type`
     // (empty values included) — drives the import-boundary non-empty check.
     trn qa_import_exposure _:($name -> xn: str, $type -> xt: str)
@@ -638,7 +639,7 @@ application actor loads libraries
         return transaction::success [ _return_data ($imported -> TRUE), _save_state NIL ].
     }
 
-    // Import a MINIMAL legacy-shaped core blob that has NO $contact_origin at all —
+    // Import a MINIMAL core blob that has NO $name_contacts at all —
     // the pre-0.13 case. Everything import_core_state treats as mandatory is present.
     trn qa_import_legacy_core _
     {
@@ -651,39 +652,27 @@ application actor loads libraries
         return transaction::success [ _return_data ($imported -> TRUE), _save_state NIL ].
     }
 
-    // Import a core blob whose $contact_origin is HOSTILE: a wrong-typed $via on one
-    // entry, an unknown extra field on another, and one well-formed entry. The import
-    // must not abort, and the well-formed entry must survive.
-    // Every malformed shape the guard must survive, in ONE blob so a single import
-    // proves the whole class degrades rather than aborting. Keys are also placed in
-    // $contacts, because the rebuild draws its keys from there (trusted) rather than
-    // from the untrusted provenance map.
-    //   good      — well-formed, PLUS an unknown extra field (must be stripped)
-    //   bad_via   — wrong-typed $via (int)                       -> entry dropped
-    //   bad_at    — wrong-typed $at (str, not a time)            -> entry dropped
-    //   bad_iid   — non-hex $invite_id (would abort `safe global_id`) -> KEPT, label dropped
-    //   no_at     — missing $at entirely                          -> entry dropped
-    trn qa_import_hostile_origin _:($good_cid -> good: global_id, $bad_cid -> bad: global_id, $at_cid -> atc: global_id, $iid_cid -> iidc: global_id, $noat_cid -> noatc: global_id)
+    // Import a minimal blob holding one contact row for `local` on `peer` (a peer
+    // record is included). `expose` controls whether `local` is in the imported
+    // exposure — drives the import-boundary row checks.
+    trn qa_import_row _:($local -> local: str, $peer -> peer: global_id, $expose -> expose: bool)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
         now = (current_transaction_info::get_transaction_time())?.
+        exposure is (str ->> str) = (,).
+        exposure "keeper" -> "agent".
+        if expose { exposure local -> "agent". }
+        rows is (a2a_messaging::name_contact_key_t ->> a2a_messaging::name_contact_t) = (,).
+        rk is a2a_messaging::name_contact_key_t = ($local -> local, $peer -> peer, $remote -> "far").
+        rows rk -> ($name -> "Far", $type -> "agent", $origin -> ($via -> "invite_one_time", $invite_id -> NIL, $at -> now)).
+        peers is (global_id ->> a2a_protocol::contact_t) = (,).
+        peers peer -> ($name -> "Far", $container_id -> peer).
         a2a_messaging::import_core_state (
-            $my_name -> "HostileImported",
-            $contacts -> (
-                good  -> ($name -> "Good",   $container_id -> good),
-                bad   -> ($name -> "BadVia", $container_id -> bad),
-                atc   -> ($name -> "BadAt",  $container_id -> atc),
-                iidc  -> ($name -> "BadIid", $container_id -> iidc),
-                noatc -> ($name -> "NoAt",   $container_id -> noatc)
-            ),
+            $my_name -> "RowImported",
+            $exposed_identities -> exposure,
+            $contacts -> peers,
             $peer_ads -> (,),
-            $contact_origin -> (
-                bad   -> ($via -> 12345, $at -> now),
-                atc   -> ($via -> "invite_public", $at -> "not-a-time"),
-                iidc  -> ($via -> "invite_one_time", $at -> now, $invite_id -> "zzzz-not-hex-!!"),
-                noatc -> ($via -> "invite_public"),
-                good  -> ($via -> "invite_public", $at -> now, $unknown_extra -> "ignored-by-the-rebuild")
-            )
+            $name_contacts -> rows
         ).
         return transaction::success [ _return_data ($imported -> TRUE), _save_state NIL ].
     }

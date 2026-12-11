@@ -253,7 +253,7 @@ application actor loads libraries
     // seen-not-epoch one. Mirrors send_message's legacy box branch.
     trn qa_send_legacy _:($contact -> cref: str, $text -> text: str)
     {
-        target_id = a2a_messaging::resolve_contact cref.
+        target_id = a2a_messaging::resolve_peer cref.
         wid = _str (_new_id "qa legacy").
         // Direct send_encrypted_tx (no execute_transaction wrapper — the migration commit/confirm
         // handlers relay this way too; the wrapper's generic would blow the unit's meta fuel).

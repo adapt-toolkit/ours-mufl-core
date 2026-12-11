@@ -108,8 +108,8 @@ uses. For what the three legs of the invite redeem do on the wire, see
      await sleep(5000);
 
      // 3. RECEIVER-side: both contact books list the other
-     const lcA = ro(A, '::a2a_messaging::list_contacts').Visualize();
-     const lcB = ro(B, '::a2a_messaging::list_contacts').Visualize();
+     const lcA = ro(A, '::a2a_messaging::list_contacts', { identity: 'alice' }).Visualize();
+     const lcB = ro(B, '::a2a_messaging::list_contacts', { identity: 'bob' }).Visualize();
      ok(new RegExp(B.cid).test(lcA), 'A list_contacts includes B cid');
      ok(new RegExp(A.cid).test(lcB), 'B list_contacts includes A cid');
 

@@ -214,15 +214,19 @@ library a2a_messaging loads libraries
     // $local: the exposed identity that minted the invite (it answers leg 1).
     metadef pending_invite_t: ($local -> str, $assigned -> str, $eph_pub -> publickey_encrypt, $scheme -> int, $mode -> a2a_protocol::invite_mode_t+, $created -> time+).
     pending_invites is (global_id ->> pending_invite_t) = (,).
-    // core 0.13: HOW each contact entered my book, keyed by contact cid. Pure
-    // provenance — nothing in this core reads it to make a decision. It exists so
-    // a LATER trust layer can mark contacts that walked in through a publicly
-    // posted reusable invite as unknown/unstarred without having to guess after
-    // the fact (the information is unrecoverable once the invite is gone). The
-    // future trust UI/policy is deliberately NOT implemented here.
-    // $via: one of the origin_* constants in a2a_protocol. $invite_id: the invite
-    // it came through (NIL for non-invite paths). $at: first-registration time.
-    contact_origin is (global_id ->> a2a_protocol::contact_origin_t) = (,).
+    // CONTACT ROWS (v3 §9.2-9.4, delta D-3.1). One row per identity relation:
+    // (my exposed identity, peer principal cid, remote identity name). `contacts`
+    // above is the PEER-PRINCIPAL record (one per peer cid; its $name is a label
+    // only) and lives exactly as long as at least one row references that peer.
+    // Row display names are unique PER LOCAL IDENTITY. $type is the remote
+    // identity's free-form actor type. $origin is HOW the row entered my book —
+    // pure provenance for a later trust layer; nothing in this core reads it.
+    // Exported; import requires every row's $local exposed and its peer present.
+    metadef name_contact_key_t: ($local -> str, $peer -> global_id, $remote -> str).
+    metadef name_contact_t: ($name -> str, $type -> str, $origin -> a2a_protocol::contact_origin_t).
+    name_contacts is (name_contact_key_t ->> name_contact_t) = (,).
+    // Read view of one row (list_contacts / list_contact_origins).
+    metadef contact_row_t: ($identity -> str, $name -> str, $peer -> global_id, $remote -> str, $type -> str, $origin -> a2a_protocol::contact_origin_t).
     // core 3.0: responder-side pending redemptions, keyed by invite id — who I am
     // redeeming, so leg 3 (complete_invite) can name the contact and pin the
     // expected inviter cid. No secrets; transient (not exported — outstanding
@@ -473,118 +477,144 @@ library a2a_messaging loads libraries
     fn _return_data (payload: any) = (transaction::action::return_data ($kind -> $data, $payload -> payload)).
     fn _notify_agent (payload: any) = (transaction::action::return_data ($kind -> $notify_agent, $payload -> payload)).
 
-    // ---- contact-name uniqueness: THE registration gate ---------------------
-    // Allocate a display name for `self_cid`: `want` when no OTHER contact holds
-    // it, else the lowest free ordinal suffix ("want 1", "want 2", … — an
-    // existing literal "want 1" contact is skipped, never clobbered). $taken_by
-    // is the holder that forced the suffix (NIL when `want` was free). The
-    // ordinal scan is driven by the contacts map itself: fewer contacts than
-    // candidates means a free ordinal always exists within the scan (pigeonhole),
-    // with a defensive fallback past the last scanned candidate.
-    fn allocate_contact_name (want: str, self_cid: global_id) -> ($name -> str, $taken_by -> global_id+)
+    // ---- contact rows: naming, registration, resolution -----------------------
+    fn row_key_eq (a: name_contact_key_t, b: name_contact_key_t) -> bool
     {
-        taken_by is global_id+ = NIL.
-        sc contacts -- (ocid -> c) ?? taken_by == NIL && ocid != self_cid && (c $name) == want
+        return (a $local) == (b $local) && (a $peer) == (b $peer) && (a $remote) == (b $remote).
+    }
+
+    // The exact address of a row: "remote@<peer cid>".
+    fn row_address (k: name_contact_key_t) -> str { return (k $remote) + "@" + (_str (k $peer)). }
+
+    fn row_listing (keys: name_contact_key_t[]) -> str
+    {
+        listing is str = "".
+        sc keys -- ( -> k)
         {
-            taken_by -> ocid.
+            if listing != "" { listing -> listing + ", ". }
+            listing -> listing + (row_address k).
         }
+        return listing.
+    }
+
+    // The row of `local` (other than `self_key`) whose display name is `want`, if any.
+    fn row_name_holder (local: str, want: str, self_key: name_contact_key_t+) -> name_contact_key_t+
+    {
+        holder is name_contact_key_t+ = NIL.
+        sc name_contacts -- (k -> r) ?? holder == NIL && (k $local) == local && (r $name) == want
+        {
+            is_self is bool = FALSE.
+            if self_key != NIL { is_self -> row_key_eq k (self_key?). }
+            if is_self != TRUE { holder -> k. }
+        }
+        return holder.
+    }
+
+    // Display names are unique PER LOCAL IDENTITY. `want` when no other row of
+    // `local` holds it, else the lowest free ordinal suffix ("want 1", "want 2",
+    // … — an existing literal "want 1" is skipped, never clobbered). $taken_by is
+    // the row that forced the suffix. The scan is bounded by the row count
+    // (pigeonhole), with a defensive fallback past the last candidate.
+    fn allocate_row_name (local: str, want: str) -> ($name -> str, $taken_by -> name_contact_key_t+)
+    {
+        taken_by = row_name_holder local want NIL.
         if taken_by == NIL { return ($name -> want, $taken_by -> NIL). }
         assigned is str = "".
         n is int = 1.
-        sc contacts -- ( -> ) ?? assigned == ""
+        sc name_contacts -- ( -> ) ?? assigned == ""
         {
             cand = want + " " + (_str n).
-            cand_taken is bool = FALSE.
-            sc contacts -- (ocid2 -> c2) ?? cand_taken == FALSE && ocid2 != self_cid && (c2 $name) == cand
-            {
-                cand_taken -> TRUE.
-            }
-            if cand_taken == FALSE { assigned -> cand. }
+            if (row_name_holder local cand NIL) == NIL { assigned -> cand. }
             n -> n + 1.
         }
         if assigned == "" { assigned -> want + " " + (_str n). }
         return ($name -> assigned, $taken_by -> taken_by).
     }
 
-    // The collision warning every registration that took a suffix must emit:
-    // both container ids and the repair tool, so an operator can move the name
-    // where it belongs (D3: the clean name stays with the first arrival).
-    fn collision_actions (cid: global_id, want: str, assigned: str, taken_by: global_id) -> transaction::action::type[]
+    // The collision warning every registration that took a suffix emits: both
+    // rows' addresses and the repair tool (the clean name stays with the first
+    // arrival).
+    fn collision_actions (key: name_contact_key_t, want: str, assigned: str, taken_by: name_contact_key_t) -> transaction::action::type[]
     {
         return [
             _notify_agent (
                 $event -> $contact_name_collision,
+                $identity -> (key $local),
                 $desired -> want,
                 $assigned -> assigned,
-                $existing_container_id -> taken_by,
-                $container_id -> cid,
-                $message -> "Contact name \"" + want + "\" is already held by contact " + (_str taken_by) + "; the new contact " + (_str cid) + " was registered as \"" + assigned + "\". Rename either with rename_contact (it accepts container ids)."
+                $existing_container_id -> (taken_by $peer),
+                $existing_remote_name -> (taken_by $remote),
+                $container_id -> (key $peer),
+                $remote_name -> (key $remote),
+                $message -> "Contact name \"" + want + "\" of identity \"" + (key $local) + "\" is already held by contact " + (row_address taken_by) + "; the new contact " + (row_address key) + " was registered as \"" + assigned + "\". Rename either with rename_contact."
             )
         ].
     }
 
-    // THE one gate every contact registration goes through (D1/D2/D3): every
-    // write site routes here, so a name check cannot be bypassed — a new write
-    // site must call this to write at all. Idempotent on a known container id
-    // (re-registration NEVER renames and never duplicates; the existing name is
-    // returned). A fresh container id gets `desired` (falling back to the cid
-    // string, unique by construction) or, on a collision, the lowest free
-    // ordinal suffix — NEVER a refusal: by the time an invite collision is
-    // visible the remote invite is already consumed, so refusing loses a
-    // connection (and possibly a first message), not a name. Returns the
-    // registered $name and the warning $actions to append (empty when clean).
-    // The CALLER still emits _save_state.
-    fn register_contact (cid: global_id, desired: str) -> ($name -> str, $actions -> transaction::action::type[])
+    // THE one gate every contact registration goes through: every write site
+    // routes here. Idempotent on an existing row (re-registration NEVER renames,
+    // never duplicates, never rewrites provenance; the stored name is returned).
+    // A new row gets `desired` (falling back to the remote name, then the peer
+    // cid) or, on a collision within `local`, the lowest free ordinal suffix —
+    // NEVER a refusal: by the time a collision is visible the remote invite is
+    // already consumed. Creates the peer-principal record (labelled with this
+    // row's name) when it is the peer's first row. The CALLER emits _save_state.
+    fn register_row (local: str, peer: global_id, remote: str, remote_type: str, desired: str, origin: a2a_protocol::contact_origin_t) -> ($name -> str, $actions -> transaction::action::type[])
     {
         none is transaction::action::type[] = [].
-        existing = contacts cid.
+        key is name_contact_key_t = ($local -> local, $peer -> peer, $remote -> remote).
+        existing = name_contacts key.
         if existing != NIL { return ($name -> (existing? $name), $actions -> none). }
-        want is str = (desired == "" ?? (_str cid) ; desired).
-        alloc = allocate_contact_name want cid.
-        contacts cid -> ($name -> (alloc $name), $container_id -> cid).
+        want is str = desired.
+        if want == "" { want -> remote. }
+        if want == "" { want -> _str peer. }
+        alloc = allocate_row_name local want.
+        name_contacts key -> ($name -> (alloc $name), $type -> remote_type, $origin -> origin).
+        if (contacts peer) == NIL { contacts peer -> ($name -> (alloc $name), $container_id -> peer). }
         if (alloc $taken_by) == NIL { return ($name -> (alloc $name), $actions -> none). }
-        return ($name -> (alloc $name), $actions -> collision_actions cid want (alloc $name) ((alloc $taken_by)?)).
+        return ($name -> (alloc $name), $actions -> collision_actions key want (alloc $name) ((alloc $taken_by)?)).
     }
 
-    // Resolve a contact reference (a display name or stringified container id)
-    // to a container id; aborts if no contact matches.
-    //
-    // A container-id reference is unambiguous BY CONSTRUCTION (container ids
-    // are the map key) and returns immediately — it is the one addressing mode
-    // that can never misfire on any book. A display name must match exactly ONE
-    // contact: when two or more share the name (a pre-uniqueness book, or a
-    // stale predecessor beside its live replacement), first-match-wins would
-    // let MUFL map iteration order silently pick the recipient — the incident
-    // class this guard exists for — so it aborts, listing every candidate's
-    // container id instead.
-    //
-    // The ambiguity message must NEVER contain the "Unknown contact" substring:
-    // the daemon's send_message matches /Unknown contact/ to fall through to
-    // sibling/local-book auto-connect, and an ambiguity error taking that path
-    // would register a THIRD same-named contact.
-    fn resolve_contact (ref: str) -> global_id
+    // Resolve a contact reference among the rows of ONE local identity. `ref` is
+    // a display name (unique per identity), an exact "remote@<peer cid>", or a
+    // bare peer cid, which must match exactly one row of that identity. No
+    // silent choice: several matches abort with AMBIGUOUS_DESTINATION listing
+    // the candidate addresses; none aborts with NO_SUCH_CONTACT.
+    fn resolve_contact (identity: str, ref: str) -> name_contact_key_t
+    {
+        hits is name_contact_key_t[] = [].
+        sc name_contacts -- (k -> r) ?? (k $local) == identity
+        {
+            if (r $name) == ref || (row_address k) == ref || (_str (k $peer)) == ref { hits (_count hits|) -> k. }
+        }
+        n = _count hits|.
+        abort "NO_SUCH_CONTACT: identity \"" + identity + "\" has no contact \"" + ref + "\"." when n == 0.
+        abort "AMBIGUOUS_DESTINATION: \"" + ref + "\" matches " + (_str n) + " contacts of identity \"" + identity + "\": " + (row_listing hits) + ". Address one as name@<CID>." when n > 1.
+        return (hits 0)?.
+    }
+
+    // INTERIM peer-level resolution (until C4 gives the send paths an $identity):
+    // a bare cid with a peer record, else a display name or "remote@<cid>" whose
+    // matching rows (across all identities) all reference ONE peer. Rows that
+    // differ only by local identity share the peer and its session, so they do
+    // not make a send ambiguous; rows on different peers do.
+    fn resolve_peer (ref: str) -> global_id
     {
         cid_match is global_id+ = NIL.
-        matches is global_id[] = [].
-        sc contacts -- (cid -> c)
-        {
-            if (_str cid) == ref { cid_match -> cid. break. }
-            if (c $name) == ref { matches (_count matches|) -> cid. }
-        }
+        sc contacts -- (cid -> ) ?? cid_match == NIL && (_str cid) == ref { cid_match -> cid. }
         if cid_match != NIL { return cid_match?. }
-        n = _count matches|.
-        abort "Unknown contact: " + ref when n == 0.
-        if n > 1
+        hits is name_contact_key_t[] = [].
+        peers is global_id[] = [].
+        sc name_contacts -- (k -> r) ?? (r $name) == ref || (row_address k) == ref
         {
-            listing is str = "".
-            sc matches -- ( -> m)
-            {
-                if listing != "" { listing -> listing + ", ". }
-                listing -> listing + (_str m).
-            }
-            abort "Contact name \"" + ref + "\" is ambiguous - " + (_str n) + " contacts share it: " + listing + ". Address the intended one by container id, or give it a unique name with rename_contact." when TRUE.
+            hits (_count hits|) -> k.
+            seen is bool = FALSE.
+            sc peers -- ( -> pc) ?? pc == (k $peer) { seen -> TRUE. }
+            if seen != TRUE { peers (_count peers|) -> (k $peer). }
         }
-        return (matches 0)?.
+        abort "NO_SUCH_CONTACT: no contact \"" + ref + "\"." when (_count hits|) == 0.
+        abort "AMBIGUOUS_DESTINATION: \"" + ref + "\" matches contacts on " + (_str (_count peers|)) + " different peers: " + (row_listing hits) + ". Address one as name@<CID>." when (_count peers|) > 1.
+        return (peers 0)?.
     }
 
     // ---- user transactions --------------------------------------------------
@@ -1325,40 +1355,6 @@ library a2a_messaging loads libraries
         ].
     }
 
-    // Drop an identity's exposure together with the outstanding invites it minted
-    // and the redemptions it started (both secret stores included). Idempotent:
-    // an unexposed name returns $removed FALSE. Its contact rows and their removal
-    // notices are handled with the per-name contact rows.
-    trn remove_identity _:($name -> name: str)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        if (exposed_identities name) == NIL
-        {
-            return transaction::success [ _return_data ($removed -> FALSE, $name -> name) ].
-        }
-        delete exposed_identities name.
-        dead_invites is global_id[] = [].
-        sc pending_invites -- (iid -> rec) ?? (rec $local) == name { dead_invites (_count dead_invites|) -> iid. }
-        sc dead_invites -- ( -> iid)
-        {
-            delete pending_invites iid.
-            if (pending_invite_keys iid) != NIL { delete pending_invite_keys iid. }
-        }
-        // Only THIS identity's attempts: another identity redeeming the same
-        // public invite keeps its own attempt untouched.
-        dead_redemptions is global_id[] = [].
-        sc pending_redemptions -- (aid -> rec) ?? (rec $local) == name { dead_redemptions (_count dead_redemptions|) -> aid. }
-        sc dead_redemptions -- ( -> iid)
-        {
-            delete pending_redemptions iid.
-            if (pending_redemption_keys iid) != NIL { delete pending_redemption_keys iid. }
-        }
-        return transaction::success [
-            _return_data ($removed -> TRUE, $name -> name,
-                          $invites_revoked -> (_count dead_invites), $redemptions_dropped -> (_count dead_redemptions)),
-            _save_state NIL
-        ].
-    }
 
     trn readonly list_exposed_identities _
     {
@@ -1572,7 +1568,7 @@ library a2a_messaging loads libraries
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
-        target_id = resolve_contact contact_ref.
+        target_id = resolve_peer contact_ref.
         message_kind is a2a_protocol::message_kind_t = a2a_protocol::message_kind_text.
         if requested_kind != NIL { message_kind -> requested_kind?. }
         // An advertised catalog is positive peer evidence for the v10 command
@@ -1665,7 +1661,7 @@ library a2a_messaging loads libraries
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
-        target_id = resolve_contact contact_ref.
+        target_id = resolve_peer contact_ref.
         abort "Contact has no address document." when (peer_ads target_id) == NIL.
         sent_date = (current_transaction_info::get_transaction_time())?.
         wire_id = _str (_new_id "ours file").
@@ -1789,6 +1785,12 @@ library a2a_messaging loads libraries
     // to the deployment phase because it needs a backup + dry-run against real state.
     fn purge_contact_state (target_id: global_id) -> nil
     {
+        // Every contact row on this peer goes with the peer record (provenance
+        // included: a re-added peer must not inherit a trust marking earned by a
+        // DIFFERENT admission decision).
+        dead_rows is name_contact_key_t[] = [].
+        sc name_contacts -- (k -> ) ?? (k $peer) == target_id { dead_rows (_count dead_rows|) -> k. }
+        sc dead_rows -- ( -> k) { delete name_contacts k. }
         delete contacts target_id.
         if (import_renames target_id) != NIL { delete import_renames target_id. }
         if peer_ads target_id != NIL { delete peer_ads target_id. }
@@ -1810,9 +1812,6 @@ library a2a_messaging loads libraries
         // contact_born_dr) are deliberately NOT touched — see the header.
         if (contact_migration target_id) != NIL { delete contact_migration target_id. }
         if (mig_deferred target_id) != NIL { delete mig_deferred target_id. }
-        // Provenance dies with the contact: keeping it would let a re-added peer
-        // inherit a trust marking earned by a DIFFERENT admission decision.
-        if (contact_origin target_id) != NIL { delete contact_origin target_id. }
         // The contact's E2E session lifecycle ends with the contact: drop BOTH the
         // live Olm session and any staged (not yet committed) rotation. Idempotent,
         // tolerates a peer the e2e library never saw, and leaks no session material.
@@ -1832,11 +1831,13 @@ library a2a_messaging loads libraries
     // receiver's contact state — which is exactly the hole the receive-side barrier
     // in handle_receive_contact_removal closes, and the two halves must agree.
     // So the route is consulted, exactly as send_message does:
-    //   "e2e"                -> e2e-boxed inner carrying the $contact_removal marker,
+    //   "e2e" + pinned/epoch -> e2e-boxed inner carrying the $contact_removal marker,
     //                           over receive_e2e_message_tx (the proven $rekey_ping
     //                           contentless-marker pattern — same envelope, same
     //                           authenticated session, no new wire surface).
-    //   "legacy"             -> the plain crm transaction (unmigrated pair).
+    //   "legacy", or "e2e" for an unpinned fresh-v2 peer
+    //                        -> the plain crm transaction (unmigrated pair; mirrors
+    //                           send_message's box fallback).
     //   "downgrade_refused" / "migrating" -> NOTHING. We cannot notify safely: legacy
     //                           is prohibited for this peer and no committed e2e
     //                           session is available. The caller reports $notified
@@ -1848,7 +1849,12 @@ library a2a_messaging loads libraries
         pad = peer_ads target_id.
         if pad == NIL { return []. }
         route = e2e_route target_id.
-        if route == "e2e"
+        // Same condition as send_message: the e2e marker only for a PINNED (or
+        // epoch-committed) peer. A fresh-v2 peer that never advertised core.e2e
+        // routes "e2e" too, but its receiver accepts an e2e box only from a pinned
+        // sender (mig_e2e_accept) and would drop the notice as data — so it rides the
+        // legacy crm surface, which that receiver accepts (no epoch pin).
+        if route == "e2e" && (e2e_pinned target_id || (contact_e2e_epoch target_id) != NIL)
         {
             epb = (((pad?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
             if epb == NIL { return []. }
@@ -1858,7 +1864,7 @@ library a2a_messaging loads libraries
                          $name -> receive_e2e_message_tx,
                          $targ -> ( $e2e_envelope -> (eenv $e2e_envelope), $emsignature -> (eenv $emsignature) ) ) ].
         }
-        if route != "legacy" { return []. }
+        if route != "legacy" && route != "e2e" { return []. }
         return [ encrypted_channel::send_encrypted_tx target_id (
                      $name -> receive_contact_removal_tx,
                      $targ -> ( $reason -> reason, $pv -> a2a_versions::wire_version ) ) ].
@@ -1880,78 +1886,142 @@ library a2a_messaging loads libraries
         return acts.
     }
 
-    trn remove_contact _:($contact -> contact_ref: str)
+    // Drop ONE contact row. When it was the LAST row referencing its peer, the
+    // peer is forgotten too: the removal notice is built FIRST (it needs peer_ads,
+    // which the purge deletes), then purge_contact_state (peer record, AD, caps,
+    // queues and e2e::forget_peer) and the on_contact_removed hook. Otherwise the
+    // peer record and the E2E session stay for the remaining rows (v3 §9.4) and
+    // the label is moved off the dropped row's name.
+    // INTERIM (until C4 puts both names on the removal notice): the notice carries
+    // no names, so the receiver purges EVERY row for this principal — it is sent
+    // only on last-row removal, and a non-last removal is local-only ($notified FALSE).
+    fn drop_row_actions (key: name_contact_key_t, reason: str) -> ($actions -> transaction::action::type[], $notified -> bool, $peer_forgotten -> bool)
+    {
+        acts is transaction::action::type[] = [].
+        peer = key $peer.
+        old = name_contacts key.
+        if old != NIL { delete name_contacts key. }
+        left is int = 0.
+        relabel is str = "".
+        sc name_contacts -- (k -> r) ?? (k $peer) == peer
+        {
+            left -> left + 1.
+            if relabel == "" { relabel -> r $name. }
+        }
+        if left > 0
+        {
+            lbl = contacts peer.
+            if lbl != NIL && old != NIL && (lbl? $name) == (old? $name)
+            {
+                contacts peer -> ($name -> relabel, $container_id -> peer).
+            }
+            return ($actions -> acts, $notified -> FALSE, $peer_forgotten -> FALSE).
+        }
+        notice = contact_removal_notice_actions peer reason.
+        sc notice -- ( -> a) { acts (_count acts|) -> a. }
+        purge_contact_state peer.
+        sc on_contact_removed ($container_id -> peer) -- ( -> a) { acts (_count acts|) -> a. }
+        return ($actions -> acts, $notified -> ((_count notice|) > 0), $peer_forgotten -> TRUE).
+    }
+
+    trn remove_contact _:($identity -> identity: str, $contact -> contact_ref: str)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
-        target_id = resolve_contact contact_ref.
-        removed = contacts target_id.
-        removed_name = removed? $name.
-
-        // Build the peer notice FIRST — it needs peer_ads, which the purge deletes.
-        // Whether it was actually built is reported back so the caller can tell the
-        // user the truth about what happened remotely (see $notified below).
-        notice = contact_removal_notice_actions target_id "user".
-        notified = (_count notice|) > 0.
-
-        purge_contact_state target_id.
-
-        actions is transaction::action::type[] = notice.
-        sc on_contact_removed ($container_id -> target_id) -- ( -> a)
-        {
-            actions (_count actions|) -> a.
-        }
+        key = resolve_contact identity contact_ref.
+        row = (name_contacts key)?.
+        dr = drop_row_actions key "user".
+        actions is transaction::action::type[] = dr $actions.
         // HONEST RESULT SHAPE. $notified says only that a notice was QUEUED to the
-        // transport, never that the peer applied it: this is a fire-and-forget send
-        // over a relay broker with no acknowledgement, and — unlike ordinary message
-        // traffic — it CANNOT be redriven, because the redrive machinery is keyed by
-        // contact and we just deleted the contact. If the peer is offline and the
-        // broker drops the packet, the removal is local-only and nothing will retry.
-        // $notified FALSE means we deliberately sent nothing: either the peer does
-        // not advertise core.contact.removal (a pre-0.13 client) or it has no
-        // address document to send to. Callers MUST NOT render either case as
-        // "the peer removed you".
+        // transport, never that the peer applied it (fire-and-forget, no ack, no
+        // redrive — the redrive machinery is keyed by the contact just deleted).
+        // $notified FALSE means nothing was sent: a non-last row (interim, see
+        // drop_row_actions), a peer that does not advertise core.contact.removal,
+        // or no address document. Callers MUST NOT render it as "the peer removed you".
+        // $key_material_retained: FALSE when the peer was forgotten (purge calls
+        // e2e::forget_peer in this transaction); TRUE when other rows keep the session.
         actions (_count actions|) -> _return_data (
-            $removed -> removed_name,
-            $container_id -> target_id,
-            $notified -> notified,
-            // The removal now IS a key wipe for this peer: purge_contact_state calls
-            // e2e::forget_peer, which drops the live Olm session AND any staged
-            // rotation in this same transaction. The field stays (result-shape
-            // compatibility) and stays honest — it just reports FALSE now.
-            $key_material_retained -> FALSE
+            $removed -> (row $name),
+            $identity -> identity,
+            $container_id -> (key $peer),
+            $remote_name -> (key $remote),
+            $notified -> (dr $notified),
+            $peer_forgotten -> (dr $peer_forgotten),
+            $key_material_retained -> ((dr $peer_forgotten) != TRUE)
         ).
         actions (_count actions|) -> _save_state NIL.
         return transaction::success actions.
     }
 
-    // Rename a contact in place. The reference resolves like every contact ref
-    // (display name or container id), so a collision-ambiguous name can always
-    // be bypassed by addressing the container id directly. Rejects a name that
-    // another contact already holds — this transaction is the ONE mechanism
-    // that puts a name on a specific, intended contact, so it must never create
-    // the ambiguity it exists to repair. Only $name is rewritten: peer_ads,
-    // and the encrypted channel are container-id-keyed, so an
-    // established session survives the rename untouched.
-    trn rename_contact _:($contact -> contact_ref: str, $name -> new_name: str)
+    // Drop an identity's exposure together with the outstanding invites it minted
+    // and the redemptions it started (both secret stores included), and every
+    // contact row it holds (drop_row_actions: a peer left with no rows is notified
+    // and purged). Idempotent: an unexposed name returns $removed FALSE.
+    trn remove_identity _:($name -> name: str)
+    {
+        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
+        if (exposed_identities name) == NIL
+        {
+            return transaction::success [ _return_data ($removed -> FALSE, $name -> name) ].
+        }
+        delete exposed_identities name.
+        dead_invites is global_id[] = [].
+        sc pending_invites -- (iid -> rec) ?? (rec $local) == name { dead_invites (_count dead_invites|) -> iid. }
+        sc dead_invites -- ( -> iid)
+        {
+            delete pending_invites iid.
+            if (pending_invite_keys iid) != NIL { delete pending_invite_keys iid. }
+        }
+        // Only THIS identity's attempts: another identity redeeming the same
+        // public invite keeps its own attempt untouched.
+        dead_redemptions is global_id[] = [].
+        sc pending_redemptions -- (aid -> rec) ?? (rec $local) == name { dead_redemptions (_count dead_redemptions|) -> aid. }
+        sc dead_redemptions -- ( -> iid)
+        {
+            delete pending_redemptions iid.
+            if (pending_redemption_keys iid) != NIL { delete pending_redemption_keys iid. }
+        }
+        dead_rows is name_contact_key_t[] = [].
+        sc name_contacts -- (k -> ) ?? (k $local) == name { dead_rows (_count dead_rows|) -> k. }
+        actions is transaction::action::type[] = [].
+        peers_forgotten is int = 0.
+        sc dead_rows -- ( -> k)
+        {
+            dr = drop_row_actions k "identity_removed".
+            sc (dr $actions) -- ( -> a) { actions (_count actions|) -> a. }
+            if (dr $peer_forgotten) { peers_forgotten -> peers_forgotten + 1. }
+        }
+        actions (_count actions|) -> _return_data ($removed -> TRUE, $name -> name,
+                          $invites_revoked -> (_count dead_invites), $redemptions_dropped -> (_count dead_redemptions),
+                          $contacts_removed -> (_count dead_rows), $peers_forgotten -> peers_forgotten).
+        actions (_count actions|) -> _save_state NIL.
+        return transaction::success actions.
+    }
+
+    // Rename one contact row in place. The reference resolves like every contact
+    // ref of that identity (display name, name@<CID>, or a bare cid with one row).
+    // Rejects a name another row of the SAME identity holds — this transaction
+    // must never create the ambiguity it exists to repair. Only the row's $name
+    // (and the peer label, when it showed this row's name) is rewritten: peer_ads
+    // and the encrypted channel are cid-keyed, so the session is untouched.
+    trn rename_contact _:($identity -> identity: str, $contact -> contact_ref: str, $name -> new_name: str)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
         abort "Contact name cannot be empty." when new_name == "".
 
-        target_id = resolve_contact contact_ref.
-        taken_by is global_id+ = NIL.
-        sc contacts -- (cid -> c) ?? taken_by == NIL && cid != target_id && (c $name) == new_name
-        {
-            taken_by -> cid.
-        }
-        abort "Contact name \"" + new_name + "\" is already held by contact " + (_str taken_by?) + " — pick a different name, or rename that contact first (rename_contact accepts a container id)." when taken_by != NIL.
+        key = resolve_contact identity contact_ref.
+        row = (name_contacts key)?.
+        holder = row_name_holder identity new_name key.
+        abort "Contact name \"" + new_name + "\" of identity \"" + identity + "\" is already held by contact " + (row_address holder?) + " — pick a different name, or rename that contact first." when holder != NIL.
 
-        old_name = ((contacts target_id)?) $name.
-        contacts target_id -> ($name -> new_name, $container_id -> target_id).
+        name_contacts key -> ($name -> new_name, $type -> (row $type), $origin -> (row $origin)).
+        peer = key $peer.
+        lbl = contacts peer.
+        if lbl != NIL && (lbl? $name) == (row $name) { contacts peer -> ($name -> new_name, $container_id -> peer). }
         // The operator has settled this contact's name — clear the import-sweep mark.
-        if (import_renames target_id) != NIL { delete import_renames target_id. }
+        if (import_renames peer) != NIL { delete import_renames peer. }
         return transaction::success [
-            _return_data ($renamed -> old_name, $name -> new_name, $container_id -> target_id),
+            _return_data ($renamed -> (row $name), $name -> new_name, $identity -> identity, $container_id -> peer, $remote_name -> (key $remote)),
             _save_state NIL
         ].
     }
@@ -2034,9 +2104,15 @@ library a2a_messaging loads libraries
         return handle_receive_contact_removal args.
     }
 
-    trn readonly list_contacts _
+    // The contact rows of one local identity.
+    trn readonly list_contacts _:($identity -> identity: str)
     {
-        return contacts.
+        rows is contact_row_t[] = [].
+        sc name_contacts -- (k -> r) ?? (k $local) == identity
+        {
+            rows (_count rows|) -> ($identity -> identity, $name -> (r $name), $peer -> (k $peer), $remote -> (k $remote), $type -> (r $type), $origin -> (r $origin)).
+        }
+        return rows.
     }
 
     // Contacts the boot-time import sweep renamed (cid -> pre-sweep shared
@@ -2046,12 +2122,17 @@ library a2a_messaging loads libraries
         return import_renames.
     }
 
-    // core 0.13: provenance per contact (readonly). Exposed so a client — and a
-    // FUTURE trust layer — can see which contacts walked in off a publicly posted
-    // invite. Read-only reporting surface; this core makes no decision from it.
+    // core 0.13: provenance per contact row, across all identities (readonly).
+    // Exposed so a client — and a FUTURE trust layer — can see which contacts
+    // walked in off a publicly posted invite. Read-only reporting surface; this core makes no decision from it.
     trn readonly list_contact_origins _
     {
-        return contact_origin.
+        rows is contact_row_t[] = [].
+        sc name_contacts -- (k -> r)
+        {
+            rows (_count rows|) -> ($identity -> (k $local), $name -> (r $name), $peer -> (k $peer), $remote -> (k $remote), $type -> (r $type), $origin -> (r $origin)).
+        }
+        return rows.
     }
 
     // core 0.13: per-contact E2E ANTI-DOWNGRADE PIN state (readonly diagnostics).
@@ -2151,7 +2232,11 @@ library a2a_messaging loads libraries
             contact_name -> (joiner_self == "" ?? (_str sender_id) ; joiner_self).
         }
 
-        reg = register_contact sender_id contact_name.
+        reg = register_row ((invite_rec?) $local) sender_id (a2a_versions::acc_joiner_name narrowed) "" contact_name (
+            $via -> a2a_protocol::origin_invite_one_time,
+            $invite_id -> invite_id,
+            $at -> (current_transaction_info::get_transaction_time())?
+        ).
         // Passive version learning: old acc branches are shape-inferred as 2/3;
         // the v10 branch carries its explicit dialect, caps, and catalog.
         learn_contact_version sender_id (a2a_versions::acc_version_of args) (a2a_versions::acc_caps narrowed).
@@ -2258,7 +2343,15 @@ library a2a_messaging loads libraries
         // The identity this invite belongs to must still be exposed (remove_identity
         // drops its invites, so this only fails on inconsistent state).
         local_type = require_exposed local_identity.
-        reg = register_contact sender_id contact_name.
+        // The mode is read from MY OWN pending_invites record (see below).
+        invite_mode = a2a_protocol::normalize_invite_mode (rec? $mode).
+        // Provenance rides the row (recorded once, at first admission; a
+        // re-redemption re-registers the same row and cannot rewrite it).
+        reg = register_row local_identity sender_id joiner_identity joiner_type contact_name (
+            $via -> (invite_mode == a2a_protocol::invite_mode_public ?? a2a_protocol::origin_invite_public ; a2a_protocol::origin_invite_one_time),
+            $invite_id -> invite_id,
+            $at -> (current_transaction_info::get_transaction_time())?
+        ).
         contact_name -> (reg $name).
         // Passive version learning (SPEC §3): dialect + piggybacked caps.
         learn_contact_version sender_id (a2a_versions::sir_version_of payload) (a2a_versions::sir_caps narrowed).
@@ -2287,24 +2380,11 @@ library a2a_messaging loads libraries
         // semantically what a public invite means ("anyone holding this may connect,
         // at any time"). It also means re-redemption can re-add a peer previously
         // removed. That is the mode's contract, and revoke_invite is the control.
-        invite_mode = a2a_protocol::normalize_invite_mode (rec? $mode).
         if invite_mode != a2a_protocol::invite_mode_public
         {
             delete pending_invites invite_id.
             delete pending_invite_keys invite_id.
         }
-        // Provenance for a FUTURE trust level (recorded once, at first admission;
-        // an existing entry is left alone so a re-redemption cannot rewrite how a
-        // contact originally got in). Nothing in this core reads it.
-        if (contact_origin sender_id) == NIL
-        {
-            contact_origin sender_id -> (
-                $via -> (invite_mode == a2a_protocol::invite_mode_public ?? a2a_protocol::origin_invite_public ; a2a_protocol::origin_invite_one_time),
-                $invite_id -> invite_id,
-                $at -> (current_transaction_info::get_transaction_time())?
-            ).
-        }
-
         // reply leg 3 as a BARE BOXED send (NOT encrypted_channel): the responder
         // has NOT registered me yet, so it could not resolve my source key to open a
         // send_encrypted_tx (the M0 spike's "Unknown source key" on the receiver is
@@ -2350,10 +2430,9 @@ library a2a_messaging loads libraries
         sc (reg $actions) -- ( -> a) { actions (_count actions|) -> a. }
         // $via_public_invite lets the daemon/UI distinguish a stranger who walked in
         // off a publicly posted blob from a peer handed a one-time invite — the same
-        // distinction contact_origin persists for a future trust level. Rides the
-        // uniqueness work's register_contact result: `contact_name` is now whatever
-        // allocate_contact_name settled on, so the notify reports the name actually
-        // stored rather than the one requested.
+        // distinction the row's $origin persists for a future trust level.
+        // `contact_name` is whatever register_row settled on, so the notify reports
+        // the name actually stored rather than the one requested.
         actions (_count actions|) -> _notify_agent ($event -> $contact_accepted, $name -> contact_name, $container_id -> sender_id,
                                                     $identity -> local_identity, $remote_name -> joiner_identity, $remote_type -> joiner_type,
                                                     $via_public_invite -> (invite_mode == a2a_protocol::invite_mode_public)).
@@ -2424,26 +2503,20 @@ library a2a_messaging loads libraries
         contact_name is str = (pend?) $custom_name.
         if contact_name == "" { contact_name -> (pend?) $inviter_name. }
         if contact_name == "" { contact_name -> (_str sender_id). }
-        reg = register_contact sender_id contact_name.
+        // Symmetric provenance (core 0.13): $via is origin_invite_redeemed regardless
+        // of the advertised mode — from THIS side the trust-relevant fact is "I chose
+        // to redeem them", and the mode is only the inviter's unverifiable claim.
+        reg = register_row ((pend?) $local) sender_id inviter_identity inviter_type contact_name (
+            $via -> a2a_protocol::origin_invite_redeemed,
+            $invite_id -> invite_id,
+            $at -> (current_transaction_info::get_transaction_time())?
+        ).
         contact_name -> (reg $name).
         learn_contact_version sender_id (a2a_versions::cin_version_of payload) (a2a_versions::cin_caps narrowed).
         learn_contact_command_catalog sender_id (a2a_versions::cin_catalog narrowed).
         peer_ads sender_id -> (vb $ad).
         // Born-on-DR iff the peer presented a v2 (bundle-carrying) AD at first contact.
         if (peer_has_e2e_bundle sender_id) { contact_born_dr sender_id -> TRUE. }
-        // Symmetric provenance (core 0.13): record that I got in by redeeming THEIR
-        // invite. $via is origin_invite_redeemed regardless of the advertised mode,
-        // because from THIS side the trust-relevant fact is "I chose to redeem
-        // them", not "they let me in" — and the mode is only the inviter's
-        // unverifiable claim anyway. Recorded once; never rewritten.
-        if (contact_origin sender_id) == NIL
-        {
-            contact_origin sender_id -> (
-                $via -> a2a_protocol::origin_invite_redeemed,
-                $invite_id -> invite_id,
-                $at -> (current_transaction_info::get_transaction_time())?
-            ).
-        }
         delete pending_redemptions attempt.
         delete pending_redemption_keys attempt.
 
@@ -3614,7 +3687,7 @@ library a2a_messaging loads libraries
     trn flush_mig_deferred _:($contact -> contact_ref: str)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        target_id = resolve_contact contact_ref.
+        target_id = resolve_peer contact_ref.
         q = mig_deferred target_id.
         if q == NIL || (_count q?|) == 0 { return transaction::success [ _return_data ($flushed -> 0) ]. }
         if (contact_e2e_epoch target_id) == NIL { return transaction::success [ _return_data ($flushed -> 0, $not_active -> TRUE) ]. }
@@ -4141,8 +4214,8 @@ library a2a_messaging loads libraries
             $contact_advertised_caps -> contact_advertised_caps,
             $contact_e2e_seen -> contact_e2e_seen,
             $contact_born_dr -> contact_born_dr,
-            // core 0.13: contact provenance (additive; public data, no secrets).
-            $contact_origin  -> contact_origin,
+            // Contact rows (provenance included; public data, no secrets).
+            $name_contacts   -> name_contacts,
             // core 0.9.0 migration FSM metadata — additive, all keyed by cid. Only
             // PUBLIC FSM/epoch/queue metadata travels; the staged/active Olm session
             // pickles stay packet-local in the adapt e2e library (INV-4 / spec §5.1).
@@ -4214,7 +4287,7 @@ library a2a_messaging loads libraries
         // no better tie-break exists — WHICH duplicate keeps the clean name is
         // arbitrary with respect to which one is alive; see the operator
         // procedure in SPEC.md), the others take the lowest free ordinal under
-        // the same rule as register_contact. Nothing is deleted: both contacts,
+        // the old peer-level rule. Nothing is deleted: both contacts,
         // their peer_ads and channels survive; every rename is recorded in
         // import_renames so the client can mark it.
         deduped is (global_id ->> a2a_protocol::contact_t) = (,).
@@ -4327,57 +4400,20 @@ library a2a_messaging loads libraries
         {
             contact_e2e_seen -> (data $contact_e2e_seen) safe (global_id ->> bool).
         }
-        // core 0.13 provenance. ENTRY-BY-ENTRY and shape-guarded, NOT a whole-map
-        // `safe` cast. A blanket cast aborts the ENTIRE import on one malformed entry,
-        // which would violate this function's own contract ("NEVER let an incompatible
-        // optional field abort the whole import — degrade, don't reset") and would turn
-        // a corrupt provenance record into total state loss for an identity. Since
-        // mufl has no try/catch, the guard is the M1 `_typeof` idiom the version
-        // registry already uses: pre-check every field the cast will read, DROP the
-        // entries that fail, and keep the rest well-formed. Provenance is advisory
-        // metadata that nothing in this core reads, so losing a bad entry costs
-        // nothing; losing the identity's contacts would cost everything.
-        // An absent field (every pre-0.13 blob) simply leaves the map empty.
-        //
-        // KEYS COME FROM `contacts`, NOT FROM THE UNTRUSTED MAP. Iterating the blob's
-        // own keys would force `ocid safe global_id`, which hex-validates and so would
-        // abort on a corrupt key — the exact failure mode this guard exists to prevent,
-        // reintroduced one level up. `contacts` is imported ABOVE and its keys are
-        // already typed global_id, so every key used here is trusted by construction.
-        // Provenance for a cid that is not a contact is meaningless anyway (removal
-        // drops both together), so nothing of value is skipped.
-        //
-        // The `time` domain is derived at RUNTIME from a real transaction time rather
-        // than hardcoded: the toolkit exposes no stable literal for it, and a
-        // hardcoded guess would silently start dropping every entry if the domain
-        // string ever changed.
-        if (data $contact_origin) != NIL
+        // Contact rows. Every row must name an exposed identity and a peer that has
+        // a peer-principal record; anything else is inconsistent state and aborts.
+        // An absent field leaves no rows (no compatibility with pre-row blobs).
+        name_contacts -> (,).
+        if (data $name_contacts) != NIL
         {
-            src = data $contact_origin.
-            if (_typeof src) == "IMMUTABLE_DICTIONARY"
+            rows_in = (data $name_contacts) safe (name_contact_key_t ->> name_contact_t).
+            sc rows_in -- (k -> r)
             {
-                td_time = _typeof ((current_transaction_info::get_transaction_time())?).
-                rebuilt is (global_id ->> a2a_protocol::contact_origin_t) = (,).
-                sc contacts -- (ocid -> )
-                {
-                    orec = src ocid.
-                    if orec != NIL
-                        && (a2a_versions::is_str (orec $via))
-                        && (orec $at) != NIL
-                        && (_typeof (orec $at)) == td_time
-                    {
-                        // $invite_id is nullable and str+ (see contact_origin_t): a
-                        // present-but-non-string value is DROPPED to NIL rather than
-                        // taking the whole entry with it, because the label is
-                        // display-only and a missing one loses nothing load-bearing.
-                        oid is str+ = NIL.
-                        iid = orec $invite_id.
-                        if iid != NIL && (a2a_versions::is_str iid) { oid -> iid safe str. }
-                        rebuilt ocid -> ($via -> ((orec $via) safe str), $invite_id -> oid, $at -> ((orec $at) safe time)).
-                    }
-                }
-                contact_origin -> rebuilt.
+                abort "Imported contact row has an empty identity or display name." when (k $local) == "" || (r $name) == "".
+                abort "Imported contact row belongs to an identity that is not exposed." when (exposed_identities (k $local)) == NIL.
+                abort "Imported contact row references a peer with no peer record." when (contacts (k $peer)) == NIL.
             }
+            name_contacts -> rows_in.
         }
         if (data $contact_born_dr) != NIL
         {

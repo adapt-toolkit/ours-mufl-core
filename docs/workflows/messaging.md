@@ -19,7 +19,7 @@ sequenceDiagram
     participant PH as Peer host
 
     SH->>S: send_message ($contact, $text, $reply_to?)
-    Note over S: resolve_contact - mint fresh $wire_id
+    Note over S: resolve_peer (interim) - mint fresh $wire_id
     alt peer address document present
         S->>P: receive_message ($text, $wire_id, $reply_to) - encrypted channel
         Note over S: on_message_sent hook (app storage)

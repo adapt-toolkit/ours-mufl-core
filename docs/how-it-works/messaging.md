@@ -36,8 +36,9 @@ resolution.
 
 ## Receiver-side state
 
-`contacts` (keyed by container id) and `peer_ads` (keyed by container id) are the persistent
-contact state. `encrypted_channel` resolves the peer's encryption key from `peer_ads` on every
+`contacts` (the peer-principal record, keyed by container id), `peer_ads` (keyed by container id)
+and the contact rows in `name_contacts` are the persistent contact state (see
+[Invites & contacts](./invites-and-contacts.md)). `encrypted_channel` resolves the peer's encryption key from `peer_ads` on every
 send. `peer_ads` entries survive code upgrades because `import_core_state` replays each stored
 address document through `process_address_document` — no re-handshake is needed.
 

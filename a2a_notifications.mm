@@ -302,7 +302,7 @@ library a2a_notifications loads libraries
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
-        target_id = a2a_messaging::resolve_contact service_ref.
+        target_id = a2a_messaging::resolve_peer service_ref.
         // CAP-1: registering IS the start of capability-gated traffic — deny
         // as data when the service positively lacks core.notifications.
         if peer_lacks_notifications target_id { return cap1_denial target_id. }
@@ -326,7 +326,7 @@ library a2a_notifications loads libraries
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
-        target_id = a2a_messaging::resolve_contact service_ref.
+        target_id = a2a_messaging::resolve_peer service_ref.
         abort "No notification registration with that service." when (my_notify_registrations target_id) == NIL.
 
         return encrypted_channel::execute_transaction target_id (fn (_) -> transaction::results::type {
@@ -348,7 +348,7 @@ library a2a_notifications loads libraries
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
-        target_id = a2a_messaging::resolve_contact service_ref.
+        target_id = a2a_messaging::resolve_peer service_ref.
         abort "No notification registration with that service." when (my_notify_registrations target_id) == NIL.
         pending_notify_registers target_id -> TRUE.
 
@@ -356,7 +356,7 @@ library a2a_notifications loads libraries
         // (resolve_contact reads state; resolving inside the callback is not needed).
         // sender_id NIL → rotate-all path on the service; non-NIL → per-sender path.
         sender_id is global_id+ = NIL.
-        if contact_ref != NIL { sender_id -> a2a_messaging::resolve_contact (contact_ref?). }
+        if contact_ref != NIL { sender_id -> a2a_messaging::resolve_peer (contact_ref?). }
 
         return encrypted_channel::execute_transaction target_id (fn (_) -> transaction::results::type {
             // Build $targ: $sender present → service picks per-sender path;
@@ -382,7 +382,7 @@ library a2a_notifications loads libraries
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
-        target_id = a2a_messaging::resolve_contact service_ref.
+        target_id = a2a_messaging::resolve_peer service_ref.
         abort "No notification registration with that service." when (my_notify_registrations target_id) == NIL.
 
         return encrypted_channel::execute_transaction target_id (fn (_) -> transaction::results::type {
@@ -405,7 +405,7 @@ library a2a_notifications loads libraries
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
-        target_id = a2a_messaging::resolve_contact service_ref.
+        target_id = a2a_messaging::resolve_peer service_ref.
         abort "No notification registration with that service." when (my_notify_registrations target_id) == NIL.
 
         return encrypted_channel::execute_transaction target_id (fn (_) -> transaction::results::type {
@@ -427,7 +427,7 @@ library a2a_notifications loads libraries
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
-        target_id = a2a_messaging::resolve_contact service_ref.
+        target_id = a2a_messaging::resolve_peer service_ref.
         abort "No notification registration with that service." when (my_notify_registrations target_id) == NIL.
 
         return encrypted_channel::execute_transaction target_id (fn (_) -> transaction::results::type {
@@ -448,7 +448,7 @@ library a2a_notifications loads libraries
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
-        target_id = a2a_messaging::resolve_contact service_ref.
+        target_id = a2a_messaging::resolve_peer service_ref.
         if (my_notify_registrations target_id) != NIL { delete my_notify_registrations target_id. }
         if (pending_notify_registers target_id) != NIL { delete pending_notify_registers target_id. }
         // The contact-token mirror goes with the registration: the service
@@ -478,7 +478,7 @@ library a2a_notifications loads libraries
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
-        target_id = a2a_messaging::resolve_contact service_ref.
+        target_id = a2a_messaging::resolve_peer service_ref.
         abort "No notification registration with that service." when (my_notify_registrations target_id) == NIL.
 
         return encrypted_channel::execute_transaction target_id (fn (_) -> transaction::results::type {
@@ -517,10 +517,10 @@ library a2a_notifications loads libraries
     // send_message/send_file or the messenger's distribution engine.
     fn build_notify_address (service_ref: str, contact_ref: str) -> bin
     {
-        target_id = a2a_messaging::resolve_contact service_ref.
+        target_id = a2a_messaging::resolve_peer service_ref.
         reg = my_notify_registrations target_id.
         abort "No notification registration with that service." when reg == NIL.
-        contact_id = a2a_messaging::resolve_contact contact_ref.
+        contact_id = a2a_messaging::resolve_peer contact_ref.
         outer = my_notify_contact_tokens target_id.
         abort "No scoped token for that contact — call notify_issue_tokens first." when outer == NIL.
         tok = (outer?) contact_id.
@@ -537,7 +537,7 @@ library a2a_notifications loads libraries
     trn readonly export_notify_address _:($service -> service_ref: str, $contact -> contact_ref: str)
     {
         blob = build_notify_address service_ref contact_ref.
-        return ($blob -> blob, $service_cid -> (_str (a2a_messaging::resolve_contact service_ref))).
+        return ($blob -> blob, $service_cid -> (_str (a2a_messaging::resolve_peer service_ref))).
     }
 
     // THE parallel of send_message, against a handout instead of a contact:

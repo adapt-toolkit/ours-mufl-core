@@ -44,6 +44,27 @@ Redeem an invite with `add_contact {$identity, $invite, $name?}` (leg 1). An inv
 identity of the same principal is refused with `SAME_PRINCIPAL`. The inviter processes the responder's leg 1 via
 `submit_invite_response` and replies with leg 3 (`complete_invite`).
 
+## Contact rows and peer records
+
+A contact is a **row** between one of my exposed identities and one remote identity:
+`name_contacts`, keyed by `(local identity, peer principal CID, remote identity name)`, holds the
+row's display name, the remote actor type and its origin (how it entered the book). The per-CID
+`contacts` map is the **peer-principal record**; it carries the address document, version,
+capabilities and E2E session for that peer, and it exists while at least one row references the peer.
+
+- A second invite between the same two principals for another identity pair adds a row beside the
+  existing one and reuses the peer record and E2E session.
+- Display names are unique per local identity. A colliding name gets the lowest free ordinal suffix
+  (`Bob 1`) and a `$contact_name_collision` notify; the same name under two identities is allowed.
+- `list_contacts {$identity}`, `rename_contact {$identity, $contact, $name}` and
+  `remove_contact {$identity, $contact}` act on the rows of one identity. `$contact` is a display
+  name, `remote@<CID>`, or a bare CID with exactly one row in that identity; several matches fail
+  with `AMBIGUOUS_DESTINATION`, none with `NO_SUCH_CONTACT`.
+- Removing a row that is not the peer's last keeps the peer record and session. Removing the last
+  row sends the removal notice and forgets the peer (including `e2e::forget_peer`).
+  `remove_identity` drops the identity's rows the same way. Until the notice carries names, it is
+  sent only on last-row removal, and the receiver drops every row for the sender.
+
 ## Single-use guarantee
 
 An invite is consumed at the first valid leg-2 (inviter's receipt of leg 1). A second attempt for the same

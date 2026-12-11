@@ -248,7 +248,7 @@ application actor loads libraries
     // is rejected at handle_e2e_migrate_commit GATE 3 — not at the decode seam. Returns the staged sid.
     trn qa_send_commit _:($contact -> cref: str, $peer -> peer_blob: bin, $epoch -> ep: bin)
     {
-        target_id = a2a_messaging::resolve_contact cref.
+        target_id = a2a_messaging::resolve_peer cref.
         peer = (_read_or_abort peer_blob) safe address_document_types::t_e2e_bundle.
         sid = e2e::stage_outbound_rotation target_id peer.
         commit_body = _write ( $name -> "::a2a_messaging::e2e_migrate_commit",
@@ -318,7 +318,7 @@ application actor loads libraries
     // exactly ONE promotion. $epoch must equal the initiator's committed epoch.
     trn qa_send_confirm _:($contact -> cref: str, $peer -> peer_blob: bin, $epoch -> ep: bin)
     {
-        target_id = a2a_messaging::resolve_contact cref.
+        target_id = a2a_messaging::resolve_peer cref.
         peer = (_read_or_abort peer_blob) safe address_document_types::t_e2e_bundle.
         confirm_body = _write ( $name -> "::a2a_messaging::e2e_migrate_confirm", $targ -> ( $epoch -> ep, $pv -> a2a_versions::wire_version ) ).
         cenv = e2e::encrypt_to target_id confirm_body peer.

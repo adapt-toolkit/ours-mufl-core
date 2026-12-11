@@ -859,7 +859,7 @@ async function main() {
     ok(hex(getBin(ro(XA, '::actor::qa_e2e_staged', { cid: XB.cid }), 'sid')).length > 0, 'rmv: A holds a staged rotation for B before removal');
 
     // REMOVE B. The purge and e2e::forget_peer commit in the SAME transaction.
-    const rm = await mutate(XA, '::a2a_messaging::remove_contact', { contact: 'RMB' });
+    const rm = await mutate(XA, '::a2a_messaging::remove_contact', { identity: 'self', contact: 'RMB' });
     ok(!T(rm.Reduce('key_material_retained').Visualize()), 'rmv: result reports $key_material_retained=FALSE (the removal IS a key wipe now)');
     ok(hex(getBin(ro(XA, '::actor::qa_e2e_active', { cid: XB.cid }), 'sid')).length === 0, 'rmv: B\'s LIVE session deleted (m_sessions[cid])');
     ok(hex(getBin(ro(XA, '::actor::qa_e2e_staged', { cid: XB.cid }), 'sid')).length === 0, 'rmv: B\'s STAGED rotation deleted (m_staged[cid])');

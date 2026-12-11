@@ -18,9 +18,9 @@ const isT = (s) => /true/i.test(String(s));
 
 let wrapper, mutate, ro, binv, mkPacket, sleep, log;
 const st = (id) => { const s = ro(id, '::actor::qa_state', undefined); return {
-  c: +s.Reduce('n_contacts').Visualize(), p: +s.Reduce('n_peer_ads').Visualize(),
+  c: +s.Reduce('n_contacts').Visualize(), p: +s.Reduce('n_peer_ads').Visualize(), rows: +s.Reduce('n_rows').Visualize(),
   pi: +s.Reduce('n_pending_invites').Visualize(), pr: +s.Reduce('n_pending_redemptions').Visualize() }; };
-const lc = (id) => ro(id, '::a2a_messaging::list_contacts', undefined).Visualize();
+const lc = (id, identity = 'self') => ro(id, '::a2a_messaging::list_contacts', { identity }).Visualize();
 const adBlob = (id) => Buffer.from(ro(id, '::actor::qa_export_ad', undefined).Reduce('ad').GetBinary());
 const setName = (id, n) => mutate(id, '::a2a_messaging::set_my_name', { name: n });
 // The redeemer's per-redemption attempt id from an add_contact result (undefined
@@ -1026,7 +1026,8 @@ async function main() {
     ok(st(Q).pr === 0, `CP: no redemption is left pending (pr=${st(Q).pr})`);
     ok(!Q.rejects.slice(qRej0).some((x) => /Decryption failed|crypto box|Unsolicited|does not match/i.test(x)),
       `CP: no completion was rejected (${Q.rejects.slice(qRej0).join(' | ')})`);
-    ok(new RegExp(P.cid).test(lc(Q)) && new RegExp(Q.cid).test(lc(P)), 'CP: both principals hold each other as a peer');
+    ok(new RegExp(P.cid).test(lc(Q, 'alpha')) && new RegExp(P.cid).test(lc(Q, 'beta')) && new RegExp(Q.cid).test(lc(P, 'publisher')),
+      'CP: both principals hold each other as a contact of the acting identities');
   }
 
   // ---------- CP-2 removing one identity keeps the other identity's attempt ----------
@@ -1121,6 +1122,118 @@ async function main() {
   // The identity hierarchy, monitoring, configuration, cluster and introduction
   // transactions were deleted (principal-identities C1). Each must be unroutable,
   // not merely refused, so no client can reach a leftover entry point.
+  // ================= C3: contact rows (v3 §9.2-9.4) =================
+  CUR = 'C3 name-contacts';
+  console.log('\n=== C3 name-contacts: two identities, one peer, per-row removal ===');
+  {
+    const fails = async (f) => { try { await f(); return ''; } catch (e) { return String(e?.message ?? e).split('\n')[0]; } };
+    const A = mk('NA'); const B = mk('NB');
+    await mkPacket(A, 'c3-name-A-01'); await mkPacket(B, 'c3-name-B-02'); await sleep(1200);
+    // Both sides advertise core.contact.removal (exchanged on the invite legs), so
+    // the removal-notice emission gate is open.
+    await mutate(A, '::actor::qa_init_caps', { advertise: ['core.contact.removal'] });
+    await mutate(B, '::actor::qa_init_caps', { advertise: ['core.contact.removal'] });
+    await mutate(A, '::a2a_messaging::expose_identity', { name: 'planner', type: 'agent' });
+    await mutate(A, '::a2a_messaging::expose_identity', { name: 'reviewer', type: 'agent' });
+    await mutate(B, '::a2a_messaging::expose_identity', { name: 'messenger', type: 'application' });
+    const redeem = async (who, opts = {}) => {
+      const g = await mutate(B, '::a2a_messaging::generate_invite', { identity: 'messenger', ...opts });
+      await mutate(A, '::a2a_messaging::add_contact', { identity: who, invite: binv(A, Buffer.from(g.Reduce('invite').GetBinary())) });
+      await sleep(4500);
+    };
+    await redeem('planner');
+    await redeem('reviewer');
+    ok(st(A).c === 1 && st(A).p === 1 && st(A).rows === 2, `NC: A holds two rows on ONE peer record (c=${st(A).c}, rows=${st(A).rows})`);
+    ok(st(B).c === 1 && st(B).rows === 2, `NC: B holds two rows on ONE peer record (c=${st(B).c}, rows=${st(B).rows})`);
+    const lp = lc(A, 'planner'); const lr = lc(A, 'reviewer');
+    ok(/"name"->"messenger"/.test(lp) && /"remote"->"messenger"/.test(lp) && /"type"->"application"/.test(lp) && new RegExp(B.cid).test(lp),
+      `NC: list_contacts(planner) returns its row {name, peer, remote, type} (${lp.replace(/\s+/g, ' ').slice(0, 220)})`);
+    ok(/"name"->"messenger"/.test(lr), 'NC: the same display name under two identities is allowed');
+    ok(/"via"->"invite_redeemed"/.test(lp), 'NC: the row carries its origin');
+    const lb = lc(B, 'messenger');
+    ok(/"name"->"planner"/.test(lb) && /"name"->"reviewer"/.test(lb) && /"type"->"agent"/.test(lb), 'NC: B names its rows after the remote identities');
+    ok(/"via"->"invite_one_time"/.test(lb), 'NC: the inviter row records the one-time origin');
+    const origins = ro(A, '::a2a_messaging::list_contact_origins', undefined).Visualize();
+    ok(/"identity"->"planner"/.test(origins) && /"identity"->"reviewer"/.test(origins), 'NC: list_contact_origins reports every row');
+
+    // contact-ref-resolution
+    CUR = 'C3 contact-ref-resolution';
+    let r = await mutate(A, '::a2a_messaging::rename_contact', { identity: 'planner', contact: 'messenger', name: 'msg-p' });
+    ok(r.Reduce('renamed').Visualize() === 'messenger' && r.Reduce('name').Visualize() === 'msg-p', 'CR: a display name resolves within its identity');
+    ok(/"name"->"messenger"/.test(lc(A, 'reviewer')), 'CR: renaming one identity\'s row leaves the other identity\'s row alone');
+    r = await mutate(A, '::a2a_messaging::rename_contact', { identity: 'reviewer', contact: `messenger@${B.cid}`, name: 'msg-r' });
+    ok(r.Reduce('name').Visualize() === 'msg-r', 'CR: name@<CID> resolves exactly');
+    r = await mutate(A, '::a2a_messaging::rename_contact', { identity: 'planner', contact: B.cid, name: 'msg-p2' });
+    ok(r.Reduce('name').Visualize() === 'msg-p2', 'CR: a bare CID with one row in that identity resolves');
+    let err = await fails(() => mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: A.cid, name: 'x' }));
+    ok(/AMBIGUOUS_DESTINATION/.test(err) && err.includes(`planner@${A.cid}`) && err.includes(`reviewer@${A.cid}`),
+      `CR: a bare CID with two rows is AMBIGUOUS_DESTINATION listing both addresses (${err.slice(0, 160)})`);
+    err = await fails(() => mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: 'nobody', name: 'x' }));
+    ok(/NO_SUCH_CONTACT/.test(err), `CR: an unknown ref is NO_SUCH_CONTACT (${err.slice(0, 120)})`);
+    err = await fails(() => mutate(A, '::a2a_messaging::rename_contact', { identity: 'planner', contact: 'msg-r', name: 'x' }));
+    ok(/NO_SUCH_CONTACT/.test(err), 'CR: another identity\'s display name does not resolve');
+    err = await fails(() => mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: 'reviewer', name: 'planner' }));
+    ok(/already held/.test(err), 'CR: rename refuses a display name another row of the same identity holds');
+
+    // per-row removal keeps the session for the remaining row
+    CUR = 'C3 name-contacts';
+    const rm1 = await mutate(A, '::a2a_messaging::remove_contact', { identity: 'planner', contact: 'msg-p2' });
+    ok(!isT(rm1.Reduce('peer_forgotten').Visualize()) && !isT(rm1.Reduce('notified').Visualize()) && isT(rm1.Reduce('key_material_retained').Visualize()),
+      'NC: removing a non-last row keeps the peer, sends no notice and keeps the session');
+    ok(st(A).c === 1 && st(A).p === 1 && st(A).rows === 1, `NC: A keeps the peer record and the reviewer row (rows=${st(A).rows})`);
+    ok(lc(A, 'planner').indexOf(B.cid) < 0, 'NC: planner has no contact left');
+    await sleep(1500);
+    ok(st(B).rows === 2, 'NC: the peer is not told about a non-last row removal (interim until C4)');
+    await mutate(B, '::a2a_messaging::send_message', { contact: A.cid, text: 'c3-after-row-removal' });
+    await sleep(3000);
+    ok(/c3-after-row-removal/.test(ro(A, '::actor::list_incoming_messages', undefined).Visualize()), 'NC: a message still decrypts on the kept A-B session');
+    await mutate(A, '::a2a_messaging::send_message', { contact: 'msg-r', text: 'c3-a-to-b' });
+    await sleep(3000);
+    ok(/c3-a-to-b/.test(ro(B, '::actor::list_incoming_messages', undefined).Visualize()), 'NC: the interim send path resolves a row display name to its peer');
+
+    // last-row removal purges the peer on both sides
+    const rm2 = await mutate(A, '::a2a_messaging::remove_contact', { identity: 'reviewer', contact: 'msg-r' });
+    ok(isT(rm2.Reduce('peer_forgotten').Visualize()) && isT(rm2.Reduce('notified').Visualize()) && !isT(rm2.Reduce('key_material_retained').Visualize()),
+      'NC: removing the last row forgets the peer, notifies it and wipes the session');
+    ok(st(A).c === 0 && st(A).p === 0 && st(A).rows === 0, 'NC: A holds no peer record, address document or row');
+    await sleep(3000);
+    ok(st(B).c === 0 && st(B).p === 0 && st(B).rows === 0, `NC: the notice purged every row of A on B (c=${st(B).c}, rows=${st(B).rows})`);
+    err = await fails(() => mutate(A, '::a2a_messaging::send_message', { contact: B.cid, text: 'gone' }));
+    ok(/NO_SUCH_CONTACT/.test(err), 'NC: a forgotten peer no longer resolves');
+
+    // collision within one identity gets a suffix; remove_identity drops rows
+    CUR = 'C3 collisions';
+    await redeem('planner');
+    await mutate(A, '::a2a_messaging::expose_identity', { name: 'third', type: 'agent' });
+    const coll0 = B.events.length;
+    await redeem('third', { name: 'planner' });
+    const lb2 = lc(B, 'messenger');
+    ok(/"name"->"planner"/.test(lb2) && /"name"->"planner 1"/.test(lb2), `CO: a colliding display name within one identity gets a suffix (${lb2.replace(/\s+/g, ' ').slice(0, 200)})`);
+    ok(B.events.slice(coll0).includes('contact_name_collision'), 'CO: the collision is surfaced');
+    ok(st(A).rows === 2 && st(A).c === 1, 'CO: A holds two rows (planner, third) on the peer');
+    const ri = await mutate(A, '::a2a_messaging::remove_identity', { name: 'third' });
+    ok(+ri.Reduce('contacts_removed').Visualize() === 1 && +ri.Reduce('peers_forgotten').Visualize() === 0 && st(A).rows === 1 && st(A).c === 1,
+      'CO: remove_identity drops its row and keeps a peer other rows still use');
+
+    // export/import round-trips the rows
+    CUR = 'C3 export-import';
+    const savedA = Buffer.from(ro(A, '::actor::export_state', undefined).Serialize());
+    const A2 = mk('NA2'); await mkPacket(A2, 'c3-name-A2-03'); await sleep(800);
+    await mutate(A2, '::actor::import_state', A2.pw.packet.ParseValue(new Uint8Array(savedA)));
+    ok(st(A2).rows === 1 && st(A2).c === 1 && /"name"->"messenger"/.test(lc(A2, 'planner')) && new RegExp(B.cid).test(lc(A2, 'planner')),
+      'EI: export/import round-trips the contact rows');
+    err = await fails(() => mutate(A2, '::actor::qa_import_row', { local: 'ghost', peer: B.cid, expose: false }));
+    ok(/Imported contact row belongs to an identity that is not exposed/.test(err), `EI: a row whose identity is not exposed is refused (${err.slice(0, 140)})`);
+    ok(st(A2).rows === 1, 'EI: the refused import changed nothing');
+    await mutate(A2, '::actor::qa_import_row', { local: 'ghost', peer: B.cid, expose: true });
+    ok(st(A2).rows === 1 && /"name"->"Far"/.test(lc(A2, 'ghost')), 'EI: a consistent row imports');
+
+    const ri2 = await mutate(A, '::a2a_messaging::remove_identity', { name: 'planner' });
+    ok(+ri2.Reduce('peers_forgotten').Visualize() === 1 && st(A).c === 0 && st(A).rows === 0, 'CO: removing the last identity on a peer forgets the peer');
+    await sleep(3000);
+    ok(st(B).c === 0 && st(B).rows === 0, 'CO: remove_identity sent the removal notice for the forgotten peer');
+  }
+
   CUR = 'RM removed surfaces';
   console.log('\n=== RM removed surfaces are unroutable ===');
   {

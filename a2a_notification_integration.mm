@@ -92,7 +92,7 @@ library a2a_notification_integration loads libraries
     trn send_notify_address _:($service -> service_ref: str, $contact -> contact_ref: str)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        target_id = a2a_messaging::resolve_contact contact_ref.
+        target_id = a2a_messaging::resolve_peer contact_ref.
         blob = a2a_notifications::build_notify_address service_ref contact_ref.
         return encrypted_channel::execute_transaction target_id (fn (_) -> transaction::results::type {
             return transaction::success [
@@ -111,7 +111,7 @@ library a2a_notification_integration loads libraries
     trn delete_notify_address _:($contact -> contact_ref: str)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        target_id = a2a_messaging::resolve_contact contact_ref.
+        target_id = a2a_messaging::resolve_peer contact_ref.
         return encrypted_channel::execute_transaction target_id (fn (_) -> transaction::results::type {
             return transaction::success [
                 encrypted_channel::send_encrypted_tx target_id (
