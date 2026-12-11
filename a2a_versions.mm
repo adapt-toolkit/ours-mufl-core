@@ -1,65 +1,33 @@
-// Shared ours versioned-type-registry library (core 0.5.0).
+// Shared ours versioned-type-registry library.
 //
-// THE backward-compatibility mechanism (SPEC v2 §1, COMPATIBILITY.md): for every
-// wire input surface whose shape ever changed, this library declares — in one
-// place, in MUFL types — one metadef PER SHIPPED WIRE VERSION of its payload,
-// the accepted UNION (the handler's visible contract), the ordered version
-// vector, the DISCRIMINATOR (the $pv wire-version tag, with a per-registry
-// shape-inference rule for pre-$pv peers), and the dispatch fns:
+// Principal identities (core 1.0, wire 12) is a clean protocol break: the
+// registry accepts exactly ONE shape per wire surface, the current one, and
+// every peer below min_wire_version gets the version error as data. For each
+// registered surface this library declares the payload metadef, the
+// discriminator (the $pv wire-version tag) and the dispatch fns:
 //
-//   try_narrow_<r> (raw) — dispatch on the discriminator, exact-cast to the
-//       matched version's type; a below-floor or unrecognized payload returns
-//       an ERROR VALUE AS DATA (version_error_t), never an abort. Handlers on
-//       async inbound surfaces use THIS and surface the error to the local
-//       client via _notify_agent — the "old peers never crash" invariant plus
-//       the owner's "too-old versions return error-as-data" rule (Addition A).
-//   narrow_<r> (raw) — the strict form: same dispatch, aborts with the error
-//       message on failure. For corpus tests and callers where abort is right.
+//   try_narrow_<r> (raw) — below the floor, or a payload that is not the
+//       registered shape, returns an ERROR VALUE AS DATA (version_error_t),
+//       never an abort. Handlers on async inbound surfaces surface it to the
+//       local client via _notify_agent.
 //
-// Rules (REG-1…6, COMPATIBILITY.md): shipped v*_t metadefs are FROZEN — a wire
-// shape change registers a NEW versioned type beside them and adds one branch;
-// dispatch reads the discriminator off the RAW value and exact-casts (never
-// cast-to-union as the selector — disjunction casts pick alternatives in
-// canonical order and strip, see tests/mufl_semantics); a $pv NEWER than the
-// newest registered version narrows as the newest (class-A changes are
-// additive by taxonomy, extra fields strip safely); $pv is peer-asserted
-// metadata — it gates parsing branches and diagnostics, NEVER authz.
+// A $pv NEWER than the current dialect narrows as the current shape (extra
+// fields strip safely). $pv is peer-asserted metadata — it gates parsing and
+// diagnostics, NEVER authz.
 //
 // Depends only on the shared protocol type vocabulary used by registered shapes.
 library a2a_versions loads library a2a_protocol
 {
     // ---- this build's wire dialect id -------------------------------------
-    // Stamped as $pv on every 0.5.0+ core-originated send (cleartext $targ
-    // envelopes AND inside the boxed identity-bundle payloads). Minor-version
-    // ints: core 0.5.0 -> 5, 0.7.0 -> 7. Monotone; bump ONLY when a wire
-    // surface registers a new versioned type (SPEC Q2), not on every release.
-    // 7: the rcp surface (receive_receipt) registered in 0.7 — a peer whose
-    // learned dialect is >= 7 is KNOWN to parse receipts-era transactions,
-    // which the receipts gate uses to self-heal stale-caps contacts (see
-    // a2a_messaging::receipt_gate). Correcting an under-bump: 0.7.0 initially
-    // shipped still stamping 5, which left pre-receipts contacts permanently
-    // gated (caps only re-learn on invite legs — the owner-reported
-    // single-tick bug).
-    // 8: the e2e surface (e2e_signed_message) registered in 0.8 — a peer whose
-    // learned dialect is >= 8 is KNOWN to parse the E2E signed-message envelope,
-    // the belt to the core.e2e-cap suspenders for send-side routing (mirrors the
-    // receipts -> 7 precedent). Additive; no existing >= 7 gate changes (8 >= 7).
-    // 9: the crm surface (receive_contact_removal) registered in 0.13 — a peer
-    // whose learned dialect is >= 9 is KNOWN to parse the bilateral contact-removal
-    // notice. Used ONLY as the caps-silent fallback half of the removal gate
-    // (a2a_messaging::contact_removal_gate), exactly like receipts -> 7; the
-    // primary evidence stays the positive core.contact.removal cap. Every existing
-    // gate is a `>=` threshold (7/8), so the bump is monotone and changes none.
-    // 10: typed application-message payloads and opaque command catalogs on
-    // every authenticated contact-establishment family.
-    // 11: runtime command-catalog snapshots on the authenticated generic
-    // capability refresh path. No registered establishment shape changes;
-    // v11 is positive parsing evidence for this additive transaction field.
-    wire_version = 11.
-    // The version floor: OSP (oldest supported peer) = core 0.2.0 -> 2.
-    // Raising this = an owner decision recorded in COMPATIBILITY.md (drop the
-    // v2 types from the unions + prune the corpus — a visible, reviewed act).
-    min_wire_version = 2.
+    // Stamped as $pv on every core-originated send (cleartext $targ envelopes,
+    // boxed identity bundles and encrypted application bodies). 12: principal
+    // identities — named contact rows, names on every application payload,
+    // e2e from the first message. Greater than every earlier dialect, so no old
+    // payload can read as newer.
+    wire_version = 12.
+    // The version floor equals the current dialect: older peers are refused
+    // with the stable "peer_version_unsupported" error.
+    min_wire_version = 12.
 
     // ---- safety-net reads (COMPAT-1, the layer UNDER the registry, REG-5) --
     // For display/UX-class optional fields ONLY: defense in depth so a bare
@@ -142,59 +110,14 @@ library a2a_versions loads library a2a_protocol
             peer_version max_supported.
     }
 
-    // ---- reusable registry scaffold (type-level, via type reductions) ------
-    // Generic union/vector pair; a registry may write these out directly (as
-    // the concrete registries below do — 2 lines each, SPEC Q10) or
-    // instantiate: `module sir instantiates versioned_input_3 with v5, v3, v2.`
-    generic module versioned_input_2 takes Vnewest, Voldest
-    {
-        metadef union_t:    Vnewest || Voldest.
-        metadef versions_t: [Voldest, Vnewest].
-    }
-    generic module versioned_input_3 takes Vnewest, Vmid, Voldest
-    {
-        metadef union_t:    Vnewest || Vmid || Voldest.
-        metadef versions_t: [Voldest, Vmid, Vnewest].
-    }
-
     // ========================================================================
     // REGISTRY "sir" — submit_invite_response, leg-1 boxed identity bundle.
-    // The incident surface: 0.3.0 added $name; 0.2.0 peers omit it.
+    // v12 (principal identities, core 1.0): the ONLY registered shape. Every
+    // earlier dialect is below min_wire_version and gets the version error.
     // ========================================================================
-
-    // v0.2.0 — the deployed OSP shape (ours-mcp). NO $name. $ad stays `any`:
-    // the AD is verified downstream by verify_identity_bundle on the RAW
-    // payload, never by this cast. bin+ = nullable: absent reads NIL, passes.
-    metadef sir_payload_v2_t: (
-        $ad           -> any,
-        $cert         -> bin+,
-        $root_profile -> bin+,
-        $cp_binding   -> bin+,
-        $invite_id    -> global_id
-    ).
-    // v0.3.0 — added $name (the field whose strict read caused the incident).
-    metadef sir_payload_v3_t: (
-        $ad           -> any,
-        $cert         -> bin+,
-        $root_profile -> bin+,
-        $cp_binding   -> bin+,
-        $invite_id    -> global_id,
-        $name         -> str
-    ).
-    // v0.5.0 — adds the wire-version tag + capability piggyback (SPEC §4).
-    metadef sir_payload_v5_t: (
-        $ad           -> any,
-        $cert         -> bin+,
-        $root_profile -> bin+,
-        $cp_binding   -> bin+,
-        $invite_id    -> global_id,
-        $name         -> str,
-        $pv           -> int,
-        $caps         -> str[]+
-    ).
-    // Current (principal) shape: the redeeming identity's name AND actor type;
-    // the hierarchy slots are gone.
-    metadef sir_payload_v10_t: (
+    // The redeeming identity's name AND actor type; $ad stays `any` — the AD is
+    // verified downstream by verify_identity_bundle on the RAW payload.
+    metadef sir_payload_t: (
         $ad           -> any,
         $invite_id    -> global_id,
         $name         -> str,
@@ -203,46 +126,25 @@ library a2a_versions loads library a2a_protocol
         $caps         -> str[]+,
         $command_catalog -> str+
     ).
+    sir_max_version = 12.
 
-    // The handler-visible contract: union of every version >= OSP (REG-3).
-    metadef sir_payload_t: sir_payload_v10_t || sir_payload_v5_t || sir_payload_v3_t || sir_payload_v2_t.
-    // Ordered registry listing — the reviewable "what do we accept" artifact.
-    metadef sir_versions_t: [sir_payload_v2_t, sir_payload_v3_t, sir_payload_v5_t, sir_payload_v10_t].
-    sir_max_version = 10.
+    fn sir_version_of (raw: any) -> int { return peer_pv raw. }
 
-    // Discriminator: $pv when stamped (0.5.0+); pre-$pv shapes are inferred:
-    // $name present => v3, else v2. Registry-local rule, documented here only.
-    fn sir_version_of (raw: any) -> int
+    // Abort-free field + domain probe: the redeeming identity is a NON-EMPTY
+    // name and a NON-EMPTY actor type (any custom string is kept verbatim).
+    fn sir_shape_ok (raw: any) -> bool
     {
-        pv = peer_pv raw.
-        if pv != 0 { return pv. }
-        return ((raw $name) != NIL ?? 3 ; 2).
-    }
-
-    // Field presence + runtime-domain check for the REGISTERED version `reg`
-    // (2|3|5): the abort-free "does this payload actually carry its version's
-    // required fields, with the right domains" probe (M1) try_narrow uses to
-    // make no-match an ERROR VALUE instead of a cast abort. Nullable fields
-    // ($cert/$root_profile/$cp_binding bin+, $caps str[]+) are excluded: absent
-    // reads NIL and passes; present-but-mistyped is the malformed/hostile class
-    // (aborts in the cast, correctly). $ad is `any` — verified downstream.
-    fn sir_shape_ok (raw: any, reg: int) -> bool
-    {
-        if (raw $ad) == NIL || is_str (raw $invite_id) != TRUE { return FALSE. }
-        if reg >= 3 && is_str (raw $name) != TRUE { return FALSE. }
-        if reg >= 5 && is_int (raw $pv) != TRUE { return FALSE. }
-        // Current shape: the redeeming identity is a NON-EMPTY name and a NON-EMPTY
-        // actor type (any custom string is kept verbatim).
-        if reg >= 10 && (is_str (raw $type) != TRUE || ((raw $type) safe str) == "" || ((raw $name) safe str) == "") { return FALSE. }
-        if reg >= 10 && (raw $command_catalog) != NIL && is_str (raw $command_catalog) != TRUE { return FALSE. }
+        if (raw $ad) == NIL || is_str (raw $invite_id) != TRUE || is_int (raw $pv) != TRUE { return FALSE. }
+        if is_str (raw $name) != TRUE || is_str (raw $type) != TRUE { return FALSE. }
+        if ((raw $name) safe str) == "" || ((raw $type) safe str) == "" { return FALSE. }
+        if (raw $command_catalog) != NIL && is_str (raw $command_catalog) != TRUE { return FALSE. }
         return TRUE.
     }
 
-    // try-narrow result: error-as-data union ($ok TRUE => $payload, else $err).
-    metadef sir_narrowed_t: ($ok -> bool, $payload -> any, $err -> version_error_t+).
+    metadef sir_narrowed_t: ($ok -> bool, $payload -> sir_payload_t+, $err -> version_error_t+).
 
-    // REG-4 dispatch-then-narrow, error-as-data form (Addition A). $pv NEWER
-    // than we know narrows as our newest (class-A forward compat).
+    // Error-as-data dispatch: below the floor -> version error; a NEWER $pv
+    // narrows as the current shape (forward compat).
     fn try_narrow_sir (raw: any) -> sir_narrowed_t
     {
         v = sir_version_of raw.
@@ -250,95 +152,26 @@ library a2a_versions loads library a2a_protocol
         {
             return ($ok -> FALSE, $payload -> NIL, $err -> too_old_error "sir" v sir_max_version).
         }
-        // Registered-version mapping: 5+ -> v5, 3..4 -> v3 (0.4.x never shipped
-        // and its wire on this surface is byte-identical to 0.3's; a synthetic
-        // $pv=4 therefore narrows as v3 — requires $name, else shape error),
-        // else v2.
-        reg = (v >= 10 ?? 10 ; (v >= 5 ?? 5 ; (v >= 3 ?? 3 ; 2))).
-        if sir_shape_ok raw reg != TRUE
+        if sir_shape_ok raw != TRUE
         {
             return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "sir" v sir_max_version).
         }
-        if reg == 10 { return ($ok -> TRUE, $payload -> raw safe sir_payload_v10_t, $err -> NIL). }
-        if reg == 5 { return ($ok -> TRUE, $payload -> raw safe sir_payload_v5_t, $err -> NIL). }
-        if reg == 3 { return ($ok -> TRUE, $payload -> raw safe sir_payload_v3_t, $err -> NIL). }
-        return ($ok -> TRUE, $payload -> raw safe sir_payload_v2_t, $err -> NIL).
+        return ($ok -> TRUE, $payload -> raw safe sir_payload_t, $err -> NIL).
     }
 
-    // Strict form: same dispatch, aborts with the stable message naming the
-    // surface — never an EVAL_ERROR from a NIL cast deeper in.
-    fn narrow_sir (raw: any) -> any
+    fn sir_caps (p: sir_payload_t) -> str[]
     {
-        r = try_narrow_sir raw.
-        if (r $ok) != TRUE { abort ((r $err)? $message) when TRUE. }
-        return (r $payload)?.
-    }
-
-    // Versioned accessor — the per-branch "old way / new way" for the $name
-    // gap: v0.3/v0.5 carry $name in their registered type; v0.2 has no such
-    // field, so the v2 branch RETURNS the empty sentinel (caller falls back
-    // to the sender cid — explicit, typed degradation).
-    fn sir_joiner_name (input: any) -> str
-    {
-        raw = input as any.
-        v = sir_version_of raw.
-        if v >= 3 { return ((raw safe sir_payload_v3_t) $name). }
-        return "".
-    }
-
-    // The redeeming identity's actor type (current shape only; older branches
-    // carry none and return ""). Stored exactly as sent — no registry, no
-    // rewriting of custom values.
-    fn sir_joiner_type (input: any) -> str
-    {
-        raw = input as any.
-        if sir_version_of raw >= 10 { return ((raw safe sir_payload_v10_t) $type). }
-        return "".
-    }
-
-    // Versioned $caps accessor (M2 pattern: re-cast from raw per version —
-    // never read version fields off the union binding): v5 carries $caps
-    // (nullable); every earlier version has no such field — empty list.
-    fn sir_caps (input: any) -> str[]
-    {
-        raw = input as any.
-        if (sir_version_of raw) >= 5
-        {
-            c = (raw safe sir_payload_v5_t) $caps.
-            if c != NIL { return c?. }
-        }
+        c = p $caps.
+        if c != NIL { return c?. }
         return [].
     }
 
-    fn sir_catalog (input: any) -> str+
-    {
-        raw = input as any.
-        if sir_version_of raw >= 10 { return (raw safe sir_payload_v10_t) $command_catalog. }
-        return NIL.
-    }
-
     // ========================================================================
-    // REGISTRY "cin" — complete_invite, leg-3 boxed identity bundle.
-    // v5 adds $pv/$caps; the current v10 shape carries the inviting identity's
-    // $name and $type (checked against the invite blob) and the catalog.
+    // REGISTRY "cin" — complete_invite, leg-3 boxed identity bundle. v12 only:
+    // the inviting identity's $name and $type (checked against the invite blob)
+    // and its catalog.
     // ========================================================================
-    metadef cin_payload_v2_t: (
-        $ad           -> any,
-        $cert         -> bin+,
-        $root_profile -> bin+,
-        $cp_binding   -> bin+,
-        $invite_id    -> global_id
-    ).
-    metadef cin_payload_v5_t: (
-        $ad           -> any,
-        $cert         -> bin+,
-        $root_profile -> bin+,
-        $cp_binding   -> bin+,
-        $invite_id    -> global_id,
-        $pv           -> int,
-        $caps         -> str[]+
-    ).
-    metadef cin_payload_v10_t: (
+    metadef cin_payload_t: (
         $ad           -> any,
         $invite_id    -> global_id,
         $name         -> str,
@@ -347,28 +180,20 @@ library a2a_versions loads library a2a_protocol
         $caps         -> str[]+,
         $command_catalog -> str+
     ).
-    metadef cin_payload_t: cin_payload_v10_t || cin_payload_v5_t || cin_payload_v2_t.
-    metadef cin_versions_t: [cin_payload_v2_t, cin_payload_v5_t, cin_payload_v10_t].
-    cin_max_version = 10.
+    cin_max_version = 12.
 
-    // Pre-$pv cin shapes are all v2 (no inferable v3 delta on this surface).
-    fn cin_version_of (raw: any) -> int
-    {
-        pv = peer_pv raw.
-        return (pv != 0 ?? pv ; 2).
-    }
+    fn cin_version_of (raw: any) -> int { return peer_pv raw. }
 
-    fn cin_shape_ok (raw: any, reg: int) -> bool
+    fn cin_shape_ok (raw: any) -> bool
     {
-        if (raw $ad) == NIL || is_str (raw $invite_id) != TRUE { return FALSE. }
-        if reg >= 5 && is_int (raw $pv) != TRUE { return FALSE. }
-        if reg >= 10 && (is_str (raw $name) != TRUE || is_str (raw $type) != TRUE) { return FALSE. }
-        if reg >= 10 && (((raw $name) safe str) == "" || ((raw $type) safe str) == "") { return FALSE. }
-        if reg >= 10 && (raw $command_catalog) != NIL && is_str (raw $command_catalog) != TRUE { return FALSE. }
+        if (raw $ad) == NIL || is_str (raw $invite_id) != TRUE || is_int (raw $pv) != TRUE { return FALSE. }
+        if is_str (raw $name) != TRUE || is_str (raw $type) != TRUE { return FALSE. }
+        if ((raw $name) safe str) == "" || ((raw $type) safe str) == "" { return FALSE. }
+        if (raw $command_catalog) != NIL && is_str (raw $command_catalog) != TRUE { return FALSE. }
         return TRUE.
     }
 
-    metadef cin_narrowed_t: ($ok -> bool, $payload -> any, $err -> version_error_t+).
+    metadef cin_narrowed_t: ($ok -> bool, $payload -> cin_payload_t+, $err -> version_error_t+).
 
     fn try_narrow_cin (raw: any) -> cin_narrowed_t
     {
@@ -377,267 +202,18 @@ library a2a_versions loads library a2a_protocol
         {
             return ($ok -> FALSE, $payload -> NIL, $err -> too_old_error "cin" v cin_max_version).
         }
-        reg = (v >= 10 ?? 10 ; (v >= 5 ?? 5 ; 2)).
-        if cin_shape_ok raw reg != TRUE
+        if cin_shape_ok raw != TRUE
         {
             return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "cin" v cin_max_version).
         }
-        if reg >= 10 { return ($ok -> TRUE, $payload -> raw safe cin_payload_v10_t, $err -> NIL). }
-        if reg >= 5 { return ($ok -> TRUE, $payload -> raw safe cin_payload_v5_t, $err -> NIL). }
-        return ($ok -> TRUE, $payload -> raw safe cin_payload_v2_t, $err -> NIL).
+        return ($ok -> TRUE, $payload -> raw safe cin_payload_t, $err -> NIL).
     }
 
-    fn narrow_cin (raw: any) -> any
+    fn cin_caps (p: cin_payload_t) -> str[]
     {
-        r = try_narrow_cin raw.
-        if (r $ok) != TRUE { abort ((r $err)? $message) when TRUE. }
-        return (r $payload)?.
-    }
-
-    fn cin_caps (input: any) -> str[]
-    {
-        raw = input as any.
-        if (cin_version_of raw) >= 5
-        {
-            c = (raw safe cin_payload_v5_t) $caps.
-            if c != NIL { return c?. }
-        }
+        c = p $caps.
+        if c != NIL { return c?. }
         return [].
-    }
-
-    // The inviting identity's name and actor type (current shape only).
-    fn cin_identity_name (input: any) -> str
-    {
-        raw = input as any.
-        if cin_version_of raw >= 10 { return ((raw safe cin_payload_v10_t) $name). }
-        return "".
-    }
-    fn cin_identity_type (input: any) -> str
-    {
-        raw = input as any.
-        if cin_version_of raw >= 10 { return ((raw safe cin_payload_v10_t) $type). }
-        return "".
-    }
-
-    fn cin_catalog (input: any) -> str+
-    {
-        raw = input as any.
-        if cin_version_of raw >= 10 { return (raw safe cin_payload_v10_t) $command_catalog. }
-        return NIL.
-    }
-
-    // ========================================================================
-    // REGISTRY "acc" — legacy accept_contact $targ args (encrypted channel).
-    // Hygiene sibling of sir: 0.3.0 added $joiner_name; 0.2.0 omits it. The
-    // path itself is slated for class-C removal at the next OSP raise. Never
-    // gained $pv (0.5.0 does not send it), so v3 is the newest registered.
-    // ========================================================================
-    metadef acc_args_v2_t: (
-        $invite_id           -> global_id,
-        $joiner_ad           -> any,
-        $joiner_cert         -> bin+,
-        $joiner_root_profile -> bin+,
-        $joiner_cp_binding   -> bin+
-    ).
-    metadef acc_args_v3_t: (
-        $invite_id           -> global_id,
-        $joiner_ad           -> any,
-        $joiner_cert         -> bin+,
-        $joiner_root_profile -> bin+,
-        $joiner_cp_binding   -> bin+,
-        $joiner_name         -> str
-    ).
-    metadef acc_args_v10_t: (
-        $invite_id           -> global_id,
-        $joiner_ad           -> any,
-        $joiner_cert         -> bin+,
-        $joiner_root_profile -> bin+,
-        $joiner_cp_binding   -> bin+,
-        $joiner_name         -> str,
-        $pv                  -> int,
-        $caps                -> str[]+,
-        $command_catalog     -> str+
-    ).
-    metadef acc_args_t: acc_args_v10_t || acc_args_v3_t || acc_args_v2_t.
-    metadef acc_versions_t: [acc_args_v2_t, acc_args_v3_t, acc_args_v10_t].
-    acc_max_version = 10.
-
-    fn acc_version_of (raw: any) -> int
-    {
-        pv = peer_pv raw.
-        if pv != 0 { return pv. }
-        return ((raw $joiner_name) != NIL ?? 3 ; 2).
-    }
-
-    fn acc_shape_ok (raw: any, reg: int) -> bool
-    {
-        if is_str (raw $invite_id) != TRUE || (raw $joiner_ad) == NIL { return FALSE. }
-        if reg >= 3 && is_str (raw $joiner_name) != TRUE { return FALSE. }
-        if reg >= 10 && (is_int (raw $pv) != TRUE || ((raw $command_catalog) != NIL && is_str (raw $command_catalog) != TRUE)) { return FALSE. }
-        return TRUE.
-    }
-
-    metadef acc_narrowed_t: ($ok -> bool, $payload -> any, $err -> version_error_t+).
-
-    fn try_narrow_acc (raw: any) -> acc_narrowed_t
-    {
-        v = acc_version_of raw.
-        if v < min_wire_version
-        {
-            return ($ok -> FALSE, $payload -> NIL, $err -> too_old_error "acc" v acc_max_version).
-        }
-        reg = (v >= 10 ?? 10 ; (v >= 3 ?? 3 ; 2)).
-        if acc_shape_ok raw reg != TRUE
-        {
-            return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "acc" v acc_max_version).
-        }
-        if reg >= 10 { return ($ok -> TRUE, $payload -> raw safe acc_args_v10_t, $err -> NIL). }
-        if reg >= 3 { return ($ok -> TRUE, $payload -> raw safe acc_args_v3_t, $err -> NIL). }
-        return ($ok -> TRUE, $payload -> raw safe acc_args_v2_t, $err -> NIL).
-    }
-
-    fn narrow_acc (raw: any) -> any
-    {
-        r = try_narrow_acc raw.
-        if (r $ok) != TRUE { abort ((r $err)? $message) when TRUE. }
-        return (r $payload)?.
-    }
-
-    // acc analogue of sir_joiner_name: v3 carries $joiner_name; v2 has no such
-    // field — return the empty sentinel (caller falls back to the sender cid).
-    fn acc_joiner_name (input: any) -> str
-    {
-        raw = input as any.
-        v = acc_version_of raw.
-        if v >= 3 { return ((raw safe acc_args_v3_t) $joiner_name). }
-        return "".
-    }
-
-    fn acc_caps (input: any) -> str[]
-    {
-        raw = input as any.
-        if acc_version_of raw >= 10
-        {
-            c = (raw safe acc_args_v10_t) $caps.
-            if c != NIL { return c?. }
-        }
-        return [].
-    }
-
-    fn acc_catalog (input: any) -> str+
-    {
-        raw = input as any.
-        if acc_version_of raw >= 10 { return (raw safe acc_args_v10_t) $command_catalog. }
-        return NIL.
-    }
-
-    // ========================================================================
-    // REGISTRY "e2e" — e2e_signed_message, the end-to-end-encrypted message
-    // VARIANT (core 0.8.0, class-B NEW surface). The decode branch (adapt) keys
-    // on presence of the $e2e_envelope MARKER field, NOT a tx name; ours
-    // registers the wire variant so an old/hostile unit narrows it as
-    // error-as-data instead of a SAFE-cast crash (the fix-3 class). Single
-    // registered version, LOAD-BEARING (returns $payload via an exact `safe`
-    // cast, `sir`-style — not the best-effort `rcp` ignore shape). $ciphertext is
-    // an OPAQUE Olm blob the core never parses; all crypto + session state live
-    // in the adapt `e2e` library, which also owns the receive-side decrypt+verify.
-    // ========================================================================
-    // The INNER opaque body (contract `t_e2e_envelope`). $pv rides HERE — it is
-    // the version discriminator for the whole signed message.
-    metadef e2e_env_v1_t: (
-        $session_id -> any,         // adapt-derived session id: BINARY on the SHIPPED wire
-                                    // (session_id() bytes, e2e.mm); a hex string is also accepted
-                                    // (§5.9-1 dual-accept). `any` here + the flat cast target below
-                                    // (e2e_signed_message keeps $e2e_envelope `any`) mean NO frozen
-                                    // type mutates; e2e_env_shape_ok validates the domain.
-        $olm_type   -> int,         // 0 = PRE_KEY (establishment inside $ciphertext), 1 = normal ratchet
-        $ciphertext -> bin,         // opaque Olm blob
-        $pv         -> int+         // wire dialect stamp (= wire_version at send); nullable in the cast so an
-                                    // unstamped body narrows (shape_ok guards present-non-int -> shape_error)
-    ).
-    // The registered WIRE MESSAGE VARIANT (contract `e2e_signed_message`). Both
-    // fields are `any`: the inner envelope is fully validated by e2e_env_shape_ok
-    // BEFORE the cast (exactly as `sir` validates then leaves $ad `any`), and
-    // $emsignature — the outer sender-auth (default_sign over _value_id(env),
-    // a crypto_signature on the wire) — is verified by adapt's decode hook, not
-    // ours. Keeping both `any` makes the cast a flat abort-free pass-through and
-    // avoids a nested-metadef type-level reduction. e2e_env_v1_t above documents
-    // the inner shape (used by the send-side builder + e2e_env_shape_ok's reads).
-    metadef e2e_signed_message_v1_t: (
-        $e2e_envelope -> any,
-        $emsignature  -> any
-    ).
-    metadef e2e_msg_t:      e2e_signed_message_v1_t.
-    metadef e2e_versions_t: [e2e_signed_message_v1_t].
-    e2e_max_version = 8.
-
-    // Discriminator lives INSIDE $e2e_envelope. Unstamped defaults to e2e's
-    // introduction dialect (8) — an e2e envelope only exists 0.8.0+ (cf. rcp -> 7).
-    fn e2e_version_of (raw: any) -> int
-    {
-        env = raw $e2e_envelope.
-        if env == NIL { return 8. }             // no $e2e_envelope marker -> default; shape_ok rejects it
-        pv = peer_pv env.
-        return (pv != 0 ?? pv ; 8).
-    }
-
-    // Abort-free INNER-envelope probe (M1): every NON-nullable field checked
-    // against its runtime domain before the cast. The cast target keeps
-    // $e2e_envelope `any` (flat pass-through), so this probe is the ONLY domain
-    // gate — no residual `safe global_id` hex-validation happens on $session_id.
-    fn e2e_env_shape_ok (env: any) -> bool
-    {
-        ct  = env $ciphertext.
-        pv  = env $pv.
-        sid = env $session_id.
-        // $session_id DUAL-ACCEPT (§5.9-1): the SHIPPED adapt wire is BINARY
-        // (session_id() bytes); the historically-documented form was a hex STRING.
-        // Accept BOTH — an additive relaxation that rejects strictly less (a present-
-        // but-mistyped session_id, e.g. an int, still fails -> shape_error). All 0.9
-        // stores/payloads carry canonical BINARY and compare bytewise.
-        sid_ok = is_str sid || (sid != NIL && (_typeof sid) == "BINARY").
-        // $pv: absent is tolerated (defaults to 8 in e2e_version_of); present MUST be an int.
-        // Every 0.8.0+ e2e sender stamps a real int $pv, so a present-non-int is malformed ->
-        // shape_error (error-as-data), which also keeps the `$pv -> int+` cast abort-free.
-        return sid_ok && is_int (env $olm_type)
-            && ct != NIL && (_typeof ct) == "BINARY"
-            && (pv == NIL || is_int pv).
-    }
-
-    // Whole-variant shape: the $e2e_envelope MARKER present + a valid inner
-    // envelope + an $emsignature present (its crypto domain is adapt's to verify).
-    fn e2e_msg_shape_ok (raw: any) -> bool
-    {
-        env = raw $e2e_envelope.
-        if env == NIL { return FALSE. }
-        return e2e_env_shape_ok env && (raw $emsignature) != NIL.
-    }
-
-    metadef e2e_narrowed_t: ($ok -> bool, $payload -> e2e_msg_t+, $err -> version_error_t+).
-
-    // REG-4 dispatch-then-narrow, error-as-data (Addition A). Single registered
-    // version: any $pv >= floor with a valid shape narrows as v1 (class-A forward
-    // compat); a future dialect is accepted, not rejected.
-    fn try_narrow_e2e (raw: any) -> e2e_narrowed_t
-    {
-        v = e2e_version_of raw.
-        if v < min_wire_version
-        {
-            return ($ok -> FALSE, $payload -> NIL, $err -> too_old_error "e2e" v e2e_max_version).
-        }
-        if e2e_msg_shape_ok raw != TRUE
-        {
-            return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "e2e" v e2e_max_version).
-        }
-        return ($ok -> TRUE, $payload -> raw safe e2e_signed_message_v1_t, $err -> NIL).
-    }
-
-    // Strict form — same dispatch, aborts with the stable surface-named message.
-    fn narrow_e2e (raw: any) -> e2e_msg_t
-    {
-        r = try_narrow_e2e raw.
-        if (r $ok) != TRUE { abort ((r $err)? $message) when TRUE. }
-        return (r $payload)?.
     }
 
     // ========================================================================
@@ -651,26 +227,12 @@ library a2a_versions loads library a2a_protocol
     // notify_*) are catalogued in COMPATIBILITY.md.
     // ========================================================================
 
-    // receive_message $targ. The v9 branch is the exact pre-typed shape;
-    // v10 requires an explicit kind. Missing kind is text ONLY in v9.
-    metadef rmsg_targ_v2_t: (
-        $text     -> str,
-        $wire_id  -> str+,
-        $reply_to -> any,
-        $pv       -> int+
-    ).
-    metadef msg_payload_v9_t: rmsg_targ_v2_t.
-    metadef msg_payload_v10_t: (
-        $text         -> str,
-        $wire_id      -> str,
-        $reply_to     -> a2a_protocol::reply_ref_t+,
-        $pv           -> int,
-        $message_kind -> a2a_protocol::message_kind_t
-    ).
-    // v11 (C4): both ends are named — $from_name (sending identity) and $to_name
-    // (receiving identity), inside the encrypted body. The receiver's inbound check
-    // (a2a_messaging::inbound_check) decides delivery; the registry only types them.
-    metadef msg_payload_v11_t: (
+    // Application message body (the decrypted e2e inner body; the legacy
+    // receive_message $targ until C5b removes that path). v12: typed kind and
+    // both ends named — $from_name (sending identity) and $to_name (receiving
+    // identity). The receiver's inbound check decides delivery; the registry
+    // only types them.
+    metadef msg_payload_t: (
         $text         -> str,
         $wire_id      -> str,
         $reply_to     -> a2a_protocol::reply_ref_t+,
@@ -679,17 +241,10 @@ library a2a_versions loads library a2a_protocol
         $from_name    -> str,
         $to_name      -> str
     ).
-    metadef msg_payload_t: msg_payload_v10_t || msg_payload_v9_t.
-    metadef msg_versions_t: [msg_payload_v9_t, msg_payload_v10_t].
-    metadef rmsg_targ_t: rmsg_targ_v2_t.
-    msg_max_version = 10.
-    fn rmsg_version_of (raw: any) -> int
-    {
-        pv = peer_pv raw.
-        return (pv != 0 ?? pv ; 2).
-    }
+    msg_max_version = 12.
+    fn rmsg_version_of (raw: any) -> int { return peer_pv raw. }
 
-    metadef msg_narrowed_t: ($ok -> bool, $payload -> any, $err -> version_error_t+).
+    metadef msg_narrowed_t: ($ok -> bool, $payload -> msg_payload_t+, $err -> version_error_t+).
     fn try_narrow_msg (raw: any) -> msg_narrowed_t
     {
         v = rmsg_version_of raw.
@@ -697,64 +252,30 @@ library a2a_versions loads library a2a_protocol
         {
             return ($ok -> FALSE, $payload -> NIL, $err -> too_old_error "msg" v msg_max_version).
         }
-        if is_str (raw $text) != TRUE
-            || ((raw $wire_id) != NIL && is_str (raw $wire_id) != TRUE)
-            || ((raw $pv) != NIL && is_int (raw $pv) != TRUE)
+        reply = raw $reply_to.
+        if is_str (raw $text) != TRUE || is_str (raw $wire_id) != TRUE
+            || is_str (raw $from_name) != TRUE || is_str (raw $to_name) != TRUE
+            || (reply != NIL && (is_str (reply $wire_id) != TRUE
+                || ((reply $sentence) != NIL && is_int (reply $sentence) != TRUE)))
         {
             return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "msg" v msg_max_version).
         }
-        if v >= 11 && (is_str (raw $from_name) != TRUE || is_str (raw $to_name) != TRUE)
+        // The closed enum SAFE-cast is the membership check. Catch its
+        // provisional mismatch so malformed wire input remains error-as-data.
+        WHEN provisional abort _kind_error
         {
-            return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "msg" v msg_max_version).
+            narrowed = raw safe msg_payload_t.
+            return ($ok -> TRUE, $payload -> narrowed, $err -> NIL).
         }
-        if v >= 10
-        {
-            reply = raw $reply_to.
-            if is_str (raw $wire_id) != TRUE
-                || (reply != NIL && (is_str (reply $wire_id) != TRUE
-                    || ((reply $sentence) != NIL && is_int (reply $sentence) != TRUE)))
-            {
-                return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "msg" v msg_max_version).
-            }
-            // The closed enum SAFE-cast is the membership check. Catch its
-            // provisional mismatch so malformed wire input remains error-as-data.
-            WHEN provisional abort _kind_error
-            {
-                narrowed = raw safe msg_payload_v10_t.
-                return ($ok -> TRUE, $payload -> narrowed, $err -> NIL).
-            }
-            return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "msg" v msg_max_version).
-        }
-        return ($ok -> TRUE, $payload -> raw safe msg_payload_v9_t, $err -> NIL).
-    }
-    fn msg_kind (input: any) -> a2a_protocol::message_kind_t
-    {
-        raw = input as any.
-        if rmsg_version_of raw >= 10 { return (raw safe msg_payload_v10_t) $message_kind. }
-        return a2a_protocol::message_kind_text.
+        return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "msg" v msg_max_version).
     }
 
-    fn contact_surface_catalog (raw: any) -> str+
-    {
-        if peer_pv raw >= 10 && (raw $command_catalog) != NIL
-        {
-            return (raw $command_catalog) safe str.
-        }
-        return NIL.
-    }
-
-    // receive_receipt $targ (core 0.7.0, class-B new surface — single version;
-    // reachable only behind positive core.receipts.* caps, so no $pv bump).
-    metadef rcp_targ_v1_t: (
-        $kind     -> str,      // "delivered" | "read" (frozen id strings)
-        $wire_ids -> any,      // str[] — 1..N stable wire ids (shared msg+file namespace)
-        $date     -> time+,
-        $pv       -> int+
-    ).
-    // v11 (C4): the receipt names its sender ($from_name = the identity that received
-    // the message) and target ($to_name = the original sender identity); $kind adds
-    // "rejected" with a $code ("identity_not_found" | "not_a_contact").
-    metadef rcp_targ_v11_t: (
+    // receive_receipt $targ. v12: the receipt names its sender ($from_name =
+    // the identity that received the message) and target ($to_name = the
+    // original sender identity); $kind is "delivered" | "read" | "rejected"
+    // (frozen id strings), "rejected" with a $code ("identity_not_found" |
+    // "not_a_contact").
+    metadef rcp_targ_t: (
         $kind      -> str,
         $wire_ids  -> any,
         $date      -> time+,
@@ -763,12 +284,6 @@ library a2a_versions loads library a2a_protocol
         $to_name   -> str,
         $code      -> str+
     ).
-    metadef rcp_targ_t: rcp_targ_v1_t.
-    fn rcp_version_of (raw: any) -> int
-    {
-        pv = peer_pv raw.
-        return (pv != 0 ?? pv ; 7).
-    }
     // Abort-free classification (M1): the handler IGNORES (success, no-op) any
     // payload failing this — receipts are best-effort UX, never load-bearing.
     // $wire_ids must be a real list (lists ride IMMUTABLE_DICTIONARY at
@@ -866,9 +381,6 @@ library a2a_versions loads library a2a_protocol
     // ========================================================================
     metadef mgb_targ_v1_t: (
         $ad           -> any,       // FRESH signed ADv2 (must carry $e2e_bundle — checked downstream)
-        $cert         -> bin+,
-        $root_profile -> bin+,
-        $cp_binding   -> bin+,
         $nonce        -> bin,       // sender's proposal nonce (agreement uniquifier, not key material)
         $peer_nonce   -> bin+,      // ack only: echo of the offer nonce (pairs the exchange); absent on offer
         $pv           -> int,       // wire dialect stamp (= wire_version at send); REQUIRED on this surface

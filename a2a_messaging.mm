@@ -31,7 +31,6 @@ library a2a_messaging loads libraries
 {
     // Network-visible inbound transaction names (embedded in what peers send).
     // Pre-migration clients listen on these, so the core keeps sending to them.
-    accept_contact_tx = "::actor::accept_contact".
     receive_message_tx = "::actor::receive_message".
     // File transfer inbound (core 3.1). NEW surface, no legacy clients, so
     // LIBRARY-routed like submit_invite_response/complete_invite — no ::actor:: shim.
@@ -48,7 +47,7 @@ library a2a_messaging loads libraries
     // listeners; reachable only behind positive core.receipts.* caps).
     receive_receipt_tx         = "::a2a_messaging::receive_receipt".
     // core 0.13 bilateral contact removal (LIBRARY-routed, new surface, no legacy
-    // listeners; emission gated fail-closed on core.contact.removal / pv >= 9).
+    // listeners; emission gated fail-closed on core.contact.removal / a learned dialect).
     receive_contact_removal_tx = "::a2a_messaging::receive_contact_removal".
     // core 0.9.0 E2E-migration inbound (LIBRARY-routed, wire 9). offer/ack ride the
     // legacy encrypted_channel; commit/confirm are inner txs on the fresh e2e session.
@@ -75,10 +74,10 @@ library a2a_messaging loads libraries
     // A pre-0.11 peer does not understand the tx and ignores it (readvertise precedent).
     e2e_rekey_request_tx       = "::a2a_messaging::e2e_rekey_request".
 
-    // Version stamp of the portable export blob (see import_core_state for the
-    // migration contract). Bump ONLY on a breaking blob-shape change, together
-    // with a migration from the previous stamp.
-    core_format_version = 1.
+    // Version stamp of the portable export blob. 2: principal identities (core
+    // 1.0) — contact rows, per-row state, no pre-principal fields. A blob with
+    // any other stamp is refused at import; there is no migration from 1.
+    core_format_version = 2.
     // Per-contact cap on messages queued during an E2E migration commit window.
     deferred_msgs_cap = 50.
     // core 0.9.0: give up re-driving a per-contact E2E migration after this many
@@ -156,12 +155,6 @@ library a2a_messaging loads libraries
     exposed_identities is (str ->> str) = (,).
     // Known contacts, keyed by their container id.
     contacts is (global_id ->> a2a_protocol::contact_t) = (,).
-    // Contacts the import dedup sweep renamed (cid -> the shared name it held
-    // before the sweep). Purely advisory bookkeeping so the client can MARK the
-    // entry until an operator settles the name: cleared by rename_contact (the
-    // operator decided) and remove_contact. Additive in the export blob;
-    // pre-sweep exports import unchanged.
-    import_renames is (global_id ->> str) = (,).
     // core 0.5.0: passively learned peer wire dialects + capability ids
     // (SPEC §3/§4). Written on every inbound that carries version evidence
     // (last-seen wins); absent = nothing learned, 0 = pre-0.5 peer. $pv is
@@ -733,15 +726,11 @@ library a2a_messaging loads libraries
     }
 
     // ---- shared identity-bundle helpers (invite legs + migration legs) ----
-    // My identity bundle payload fields: my AD. The caller appends its own
-    // correlation id and _write's the record.
-    // peer_is_v1 (NULLABLE): TRUE emits a v1 (down-levelled, bundle-less) address
-    // document so an older peer accepts it; NIL/FALSE emits the current AD. The
-    // invite/handshake down-level sites pass a computed bool. The legacy hierarchy slots
-    // ($cert/$root_profile/$cp_binding) are always NIL until the wire-12 reshape.
-    fn my_identity_bundle_fields (peer_is_v1: bool+) -> ($ad -> address_document_types::t_address_document, $cert -> bin+, $root_profile -> bin+, $cp_binding -> bin+)
+    // My identity bundle payload fields: my current AD (always carries the e2e
+    // bundle). The caller appends its own correlation id and _write's the record.
+    fn my_identity_bundle_fields (_) -> ($ad -> address_document_types::t_address_document)
     {
-        return ($ad -> address_document::get_my_address_document_versioned(peer_is_v1), $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL).
+        return ($ad -> address_document::get_my_address_document()).
     }
 
     // ---- core 0.8.0 E2E capability + monotonic anti-downgrade ----------------
@@ -832,9 +821,9 @@ library a2a_messaging loads libraries
     // embedding e2e::my_public_bundle) rather than the CACHED get_my_address_document
     // (which can pre-date the live account fallback). Same shape as
     // my_identity_bundle_fields; only the AD source differs.
-    fn my_identity_bundle_fields_fresh (_) -> ($ad -> address_document_types::t_address_document, $cert -> bin+, $root_profile -> bin+, $cp_binding -> bin+)
+    fn my_identity_bundle_fields_fresh (_) -> ($ad -> address_document_types::t_address_document)
     {
-        return ($ad -> address_document::produce_my_address_document(), $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL).
+        return ($ad -> address_document::produce_my_address_document()).
     }
 
     // core 0.11 self-heal TRIGGER (receive side of a failed decode). A decode failure with
@@ -1057,8 +1046,7 @@ library a2a_messaging loads libraries
         {
             acts (_count acts|) -> encrypted_channel::send_encrypted_tx cid (
                 $name -> e2e_rekey_request_tx,
-                $targ -> ( $ad -> (b $ad), $cert -> (b $cert), $root_profile -> (b $root_profile),
-                           $cp_binding -> (b $cp_binding),
+                $targ -> ( $ad -> (b $ad), 
                            $pv -> a2a_versions::wire_version,
                            $caps -> (a2a_capabilities::self_cap_ids NIL),
                            $failed_session_id -> fsid ) ).
@@ -1067,8 +1055,7 @@ library a2a_messaging loads libraries
         {
             acts (_count acts|) -> encrypted_channel::send_encrypted_tx cid (
                 $name -> readvertise_ad_tx,
-                $targ -> ( $ad -> (b $ad), $cert -> (b $cert), $root_profile -> (b $root_profile),
-                           $cp_binding -> (b $cp_binding),
+                $targ -> ( $ad -> (b $ad), 
                            $pv -> a2a_versions::wire_version,
                            $caps -> (a2a_capabilities::self_cap_ids NIL) ) ).
         }
@@ -1142,8 +1129,7 @@ library a2a_messaging loads libraries
     fn mig_offer_actions (peer: global_id) -> transaction::action::type[]
     {
         b  = my_identity_bundle_fields_fresh NIL.
-        lb = _write ( $ad -> (b $ad), $cert -> (b $cert),
-                      $root_profile -> (b $root_profile), $cp_binding -> (b $cp_binding) ).
+        lb = _write ( $ad -> (b $ad) ).
         fp = e2e_bundle_fp (b $ad).
         n  = _hash_code_to_binary (_value_id (_new_id "ours e2e migration")).
         now = (current_transaction_info::get_transaction_time())?.
@@ -1153,8 +1139,7 @@ library a2a_messaging loads libraries
         s = _read_or_abort lb.
         return [ encrypted_channel::send_encrypted_tx peer (
             $name -> e2e_migrate_offer_tx,
-            $targ -> ( $ad -> (s $ad), $cert -> (s $cert), $root_profile -> (s $root_profile),
-                       $cp_binding -> (s $cp_binding), $nonce -> n, $peer_nonce -> NIL,
+            $targ -> ( $ad -> (s $ad), $nonce -> n, $peer_nonce -> NIL,
                        $pv -> a2a_versions::wire_version,
                        $caps -> (a2a_capabilities::self_cap_ids NIL) ) ) ].
     }
@@ -1284,9 +1269,9 @@ library a2a_messaging loads libraries
         return fingerprint_caps (a2a_capabilities::self_cap_ids NIL).
     }
 
-    fn receive_command_catalog_snapshot (args: any, cid: global_id, pv: int, caps: str[], fp: str) -> nil
+    fn receive_command_catalog_snapshot (args: any, cid: global_id, caps: str[], fp: str) -> nil
     {
-        if pv >= 11 && (args $command_catalog_present) == TRUE
+        if (args $command_catalog_present) == TRUE
         {
             catalog is a2a_protocol::command_catalog_json_t+ = NIL.
             if (args $command_catalog) != NIL
@@ -1336,17 +1321,10 @@ library a2a_messaging loads libraries
         return FALSE.
     }
 
-    // HYBRID GATE (stale-caps self-heal): capability ids are exchanged only on
-    // invite bundle legs, so a contact paired PRE-receipts keeps its
-    // old caps forever unless re-paired — which froze receipts off for every
-    // existing contact after the 0.7 update (owner-reported single-tick bug).
-    // Rule: if the peer's learned caps express ANY receipts opinion, follow
-    // them STRICTLY (preserves explicit emit/receive toggles); if they are
-    // silent on receipts, imply `receive` from the peer's learned dialect
-    // pv >= 7 — pv IS re-learned from every stamped ordinary message (ongoing
-    // learning), and a pv>=7 peer is KNOWN to parse receive_receipt (the rcp
-    // surface registered in 0.7). Old peers (pv < 7 / unknown) stay silent.
-    // REG-6 holds: this shapes traffic, never authz.
+    // Gate: if the peer's learned caps express ANY receipts opinion, follow them
+    // STRICTLY (explicit emit/receive toggles); if they are silent on receipts,
+    // a learned dialect (always v12, the floor) is known to parse receipts; an
+    // unknown dialect stays silent. This shapes traffic, never authz.
     fn receipt_gate (peer: global_id) -> bool
     {
         if a2a_capabilities::self_advertises a2a_capabilities::cap_receipts_emit != TRUE { return FALSE. }
@@ -1355,8 +1333,8 @@ library a2a_messaging loads libraries
         {
             return caps_contains (caps?) a2a_capabilities::cap_receipts_receive.
         }
-        pv = contact_pv peer.
-        return pv != NIL && pv? >= 7.
+        // Caps-silent peer: a learned dialect is v12 (the floor), which parses receipts.
+        return (contact_pv peer) != NIL.
     }
 
     // Build the receipt send (fire-and-forget over the established encrypted
@@ -1390,8 +1368,8 @@ library a2a_messaging loads libraries
         {
             return caps_contains (caps?) a2a_capabilities::cap_receipts_receive.
         }
-        pv = contact_pv peer.
-        return pv != NIL && pv? >= 7.
+        // Caps-silent peer: a learned dialect is v12 (the floor), which parses receipts.
+        return (contact_pv peer) != NIL.
     }
 
     // The REJECTED receipt (C4): protocol feedback for a message the inbound check
@@ -1464,16 +1442,14 @@ library a2a_messaging loads libraries
         {
             return (caps_contains (caps?) a2a_capabilities::cap_receipts_emit ?? "expected" ; "unknown").
         }
-        pv = contact_pv cid.
-        if pv != NIL && pv? >= 7 { return "expected". }
+        if (contact_pv cid) != NIL { return "expected". }
         return "unknown".
     }
 
     // Verify a received identity bundle against the authenticated sender: D8
     // cid-bind + PoP self-sig (process_address_document aborts on a forged or
     // inconsistent document). INV-5: the CALLER performs all registration writes
-    // together after every gate has passed. Legacy hierarchy fields that an older
-    // sender may still attach ($cert/$root_profile/$cp_binding) are ignored.
+    // together after every gate has passed.
     metadef verified_bundle_t: ($ad -> address_document_types::t_address_document).
     fn verify_identity_bundle (payload: any, sender_id: global_id) -> verified_bundle_t
     {
@@ -1670,7 +1646,7 @@ library a2a_messaging loads libraries
 
         // My identity bundle (sir_payload_v10_t): the principal's AD plus the
         // redeeming identity's name and actor type. All inside the box.
-        b = my_identity_bundle_fields FALSE.
+        b = my_identity_bundle_fields NIL.
         payload = _write (
             $ad -> (b $ad),
             $invite_id -> invite_id,
@@ -1906,8 +1882,8 @@ library a2a_messaging loads libraries
         {
             return caps_contains (caps?) a2a_capabilities::cap_contact_removal.
         }
-        pv = contact_pv peer.
-        return pv != NIL && pv? >= 9.
+        // Caps-silent peer: a learned dialect is v12 (the floor), which parses the notice.
+        return (contact_pv peer) != NIL.
     }
 
     // THE removal primitive: drop the CONTACT-LAYER state and the queued PLAINTEXT
@@ -1967,7 +1943,6 @@ library a2a_messaging loads libraries
         sc name_contacts -- (k -> ) ?? (k $peer) == target_id { dead_rows (_count dead_rows|) -> k. }
         sc dead_rows -- ( -> k) { delete name_contacts k. }
         delete contacts target_id.
-        if (import_renames target_id) != NIL { delete import_renames target_id. }
         if peer_ads target_id != NIL { delete peer_ads target_id. }
         if contact_pv target_id != NIL { delete contact_pv target_id. }
         if contact_caps target_id != NIL { delete contact_caps target_id. }
@@ -2242,7 +2217,6 @@ library a2a_messaging loads libraries
         lbl = contacts peer.
         if lbl != NIL && (lbl? $name) == (row $name) { contacts peer -> ($name -> new_name, $container_id -> peer). }
         // The operator has settled this contact's name — clear the import-sweep mark.
-        if (import_renames peer) != NIL { delete import_renames peer. }
         return transaction::success [
             _return_data ($renamed -> (row $name), $name -> new_name, $identity -> identity, $container_id -> peer, $remote_name -> (key $remote)),
             _save_state NIL
@@ -2345,13 +2319,6 @@ library a2a_messaging loads libraries
         return rows.
     }
 
-    // Contacts the boot-time import sweep renamed (cid -> pre-sweep shared
-    // name), so a client can mark them until the operator settles the names.
-    trn readonly list_import_renames _
-    {
-        return import_renames.
-    }
-
     // core 0.13: provenance per contact row, across all identities (readonly).
     // Exposed so a client — and a FUTURE trust layer — can see which contacts
     // walked in off a publicly posted invite. Read-only reporting surface; this core makes no decision from it.
@@ -2398,94 +2365,6 @@ library a2a_messaging loads libraries
     // Each inbound transaction's body is an exported handle_* fn so consumers'
     // ::actor:: compat shims (Option A) delegate to the exact same code path —
     // the stdlib trn-delegates-to-fn pattern (see address_document::handshake_init).
-
-    // Args are taken as `any` (not a destructured shape) so old clients — whose
-    // accept_contact payload has no hierarchy fields — keep working unchanged.
-    fn handle_accept_contact (args: any) -> transaction::results::type
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::external,).
-        encrypted_channel::check_encrypted_or_abort().
-
-        sender_id = current_transaction_info::get_external_envelope_or_abort() $from.
-
-        // --- 0.5.0 registry gate (acc) — BEFORE any strict read of the args.
-        // The legacy redeem sibling of the sir gate: a version-incompatible
-        // payload surfaces to the inviter as error-as-data (Addition A/B),
-        // never an abort; the invite is NOT consumed.
-        nr = a2a_versions::try_narrow_acc args.
-        if (nr $ok) != TRUE
-        {
-            err = (nr $err)?.
-            return transaction::success [
-                _notify_agent (
-                    $event     -> $protocol_error,
-                    $context   -> $invite_redeem,
-                    $message   -> invite_version_error_message err,
-                    $error     -> err,
-                    $invite_id -> (args $invite_id),
-                    $peer_cid  -> sender_id
-                )
-            ].
-        }
-        narrowed = (nr $payload)?.
-
-        invite_id = (args $invite_id) safe global_id.
-        joiner_ad = (args $joiner_ad) safe address_document_types::t_address_document.
-
-        // Only an invite I generated (and have not yet consumed) authorizes a
-        // contact registration. Without this gate any invite blob would be a
-        // multi-use bearer credential: anyone who ever saw one could register
-        // themselves as my contact with a self-chosen name.
-        // core 3.0: pending_invites is now a pending_invite_t record map; the
-        // assigned name is its $assigned field. (This legacy accept path is removed
-        // in M2 with the rest of the old redeem flow.)
-        invite_rec = pending_invites invite_id.
-        abort "Unknown or already-redeemed invite." when invite_rec == NIL.
-        // D8: joiner_ad is attacker-supplied. Bind it to the channel-authenticated
-        // sender and prove it is the joiner's OWN self-signed document before we
-        // store it as the peer's identity. The cid gate stops a redeemer from
-        // registering SOMEONE ELSE's address document under this contact, and
-        // process_address_document re-authorizes the self-signatures (it aborts on
-        // a forged/inconsistent document).
-        abort "Address document does not belong to the sender." when (joiner_ad $identity $container_id) != sender_id.
-        address_document::process_address_document joiner_ad TRUE.
-        // An empty assigned name means the invite was generated without one:
-        // the joiner's self-announced name wins (container id as a last resort
-        // when the joiner never set a name either).
-        contact_name is str = (invite_rec?) $assigned.
-        if contact_name == ""
-        {
-            // REGISTRY DISPATCH replaces the strict $joiner_name read (the
-            // sir incident's hygiene sibling): v3 returns the sent name; v2
-            // has no such field and falls back to the sender cid.
-            joiner_self = a2a_versions::acc_joiner_name narrowed.
-            contact_name -> (joiner_self == "" ?? (_str sender_id) ; joiner_self).
-        }
-
-        reg = register_row ((invite_rec?) $local) sender_id (a2a_versions::acc_joiner_name narrowed) "" contact_name (
-            $via -> a2a_protocol::origin_invite_one_time,
-            $invite_id -> invite_id,
-            $at -> (current_transaction_info::get_transaction_time())?
-        ).
-        // Passive version learning: old acc branches are shape-inferred as 2/3;
-        // the v10 branch carries its explicit dialect, caps, and catalog.
-        learn_contact_version sender_id (a2a_versions::acc_version_of args) (a2a_versions::acc_caps narrowed).
-        learn_contact_command_catalog sender_id (a2a_versions::acc_catalog narrowed).
-        // Remember the joiner's address document for upgrade-time re-registration.
-        peer_ads sender_id -> joiner_ad.
-        delete pending_invites invite_id.
-
-        actions is transaction::action::type[] = [].
-        sc (reg $actions) -- ( -> a) { actions (_count actions|) -> a. }
-        actions (_count actions|) -> _notify_agent ($event -> $contact_accepted, $name -> (reg $name), $container_id -> sender_id).
-        actions (_count actions|) -> _save_state NIL.
-        return transaction::success actions.
-    }
-
-    trn accept_contact args: any
-    {
-        return handle_accept_contact args.
-    }
 
     // core 3.0 LEG 2 (inviter): a responder redeemed my slim invite. The body is a
     // BARE inbound carrying a box, so this is the ONE inbound that intentionally
@@ -2535,19 +2414,12 @@ library a2a_messaging loads libraries
                 )
             ].
         }
-        // `narrowed` is union-typed: backward compat is visible in this
-        // binding's type; per-version reads go through the registry accessors.
         narrowed = (nr $payload)?.
-        // The redeemer's per-redemption attempt id, echoed in leg 3. Required for the
-        // current dialect and checked BEFORE any consume or registration: a missing
-        // or malformed attempt fails this gate and consumes nothing (the redeemer
-        // could not correlate a completion anyway). Older dialects carry none.
-        attempt_echo is global_id+ = NIL.
-        if (a2a_versions::sir_version_of payload) >= 10
-        {
-            abort "Missing redemption attempt." when (args $attempt) == NIL.
-            attempt_echo -> (args $attempt) safe global_id.
-        }
+        // The redeemer's per-redemption attempt id, echoed in leg 3. Required and
+        // checked BEFORE any consume or registration: a missing or malformed attempt
+        // fails this gate and consumes nothing.
+        abort "Missing redemption attempt." when (args $attempt) == NIL.
+        attempt_echo is global_id+ = (args $attempt) safe global_id.
 
         // Identity verification takes the RAW payload: narrow() rebuilds the
         // record to the registered fields, and verify must keep seeing exactly
@@ -2557,18 +2429,10 @@ library a2a_messaging loads libraries
         vb = verify_identity_bundle payload sender_id.
 
         // --- all gates passed: register + single-use consume (INV-5) ---
+        joiner_identity = narrowed $name.
+        joiner_type = narrowed $type.
         contact_name is str = (rec?) $assigned.
-        if contact_name == ""
-        {
-            // REGISTRY DISPATCH replaces the 0.3.0 strict read that caused the
-            // incident ((payload $name) safe str on a NIL): the v3/v5 branches
-            // return the sent $name; the v2 branch returns "" (no such field
-            // in sir_payload_v2_t) and we fall back to the sender cid.
-            joiner_name is str = a2a_versions::sir_joiner_name narrowed.
-            contact_name -> (joiner_name == "" ?? (_str sender_id) ; joiner_name).
-        }
-        joiner_identity = a2a_versions::sir_joiner_name narrowed.
-        joiner_type = a2a_versions::sir_joiner_type narrowed.
+        if contact_name == "" { contact_name -> joiner_identity. }
         local_identity = (rec?) $local.
         // The identity this invite belongs to must still be exposed (remove_identity
         // drops its invites, so this only fails on inconsistent state).
@@ -2584,8 +2448,8 @@ library a2a_messaging loads libraries
         ).
         contact_name -> (reg $name).
         // Passive version learning (SPEC §3): dialect + piggybacked caps.
-        learn_contact_version sender_id (a2a_versions::sir_version_of payload) (a2a_versions::sir_caps narrowed).
-        learn_contact_command_catalog sender_id (a2a_versions::sir_catalog narrowed).
+        learn_contact_version sender_id (narrowed $pv) (a2a_versions::sir_caps narrowed).
+        learn_contact_command_catalog sender_id (narrowed $command_catalog).
         peer_ads sender_id -> (vb $ad).
         // Born-on-DR iff the peer presented a v2 (bundle-carrying) AD at first contact.
         if (peer_has_e2e_bundle sender_id) { contact_born_dr sender_id -> TRUE. }
@@ -2623,12 +2487,7 @@ library a2a_messaging loads libraries
         // inviter ephemeral; the responder opens it with the ephemeral private key it
         // kept. encrypted_channel resumes for all post-contact traffic, both sides
         // being registered after leg 3.
-        // The responder's just-verified AD tells me its version directly: a v1 AD
-        // ($version==1, no $e2e_bundle) is an old peer — down-level my leg-3 AD to v1
-        // so it accepts my bundle. (leg 1 read the invite version blind; here I have
-        // the real AD, so I key off it.)
-        peer_is_v1 = (((vb $ad) $version) == 1).
-        b = my_identity_bundle_fields peer_is_v1.
+        b = my_identity_bundle_fields NIL.
         kpi = _crypto_construct_encryption_keypair (rec? $scheme).
         // cin_payload_v10_t: my AD plus the inviting identity's name and type,
         // which the redeemer checks against the blob it redeemed.
@@ -2724,8 +2583,8 @@ library a2a_messaging loads libraries
         // any write.
         vb = verify_identity_bundle payload sender_id.
         // The completing identity must be exactly the one the blob named.
-        inviter_identity = a2a_versions::cin_identity_name narrowed.
-        inviter_type = a2a_versions::cin_identity_type narrowed.
+        inviter_identity = narrowed $name.
+        inviter_type = narrowed $type.
         abort "Completion identity does not match the invite." when inviter_identity != (pend?) $inviter_name || inviter_type != (pend?) $inviter_type.
 
         // --- all gates passed: register + clear the pending redemption ---
@@ -2742,8 +2601,8 @@ library a2a_messaging loads libraries
             $at -> (current_transaction_info::get_transaction_time())?
         ).
         contact_name -> (reg $name).
-        learn_contact_version sender_id (a2a_versions::cin_version_of payload) (a2a_versions::cin_caps narrowed).
-        learn_contact_command_catalog sender_id (a2a_versions::cin_catalog narrowed).
+        learn_contact_version sender_id (narrowed $pv) (a2a_versions::cin_caps narrowed).
+        learn_contact_command_catalog sender_id (narrowed $command_catalog).
         peer_ads sender_id -> (vb $ad).
         // Born-on-DR iff the peer presented a v2 (bundle-carrying) AD at first contact.
         if (peer_has_e2e_bundle sender_id) { contact_born_dr sender_id -> TRUE. }
@@ -2795,7 +2654,7 @@ library a2a_messaging loads libraries
         }
         narrowed = (nr $payload)?.
         text = (narrowed $text) safe str.
-        message_kind = a2a_versions::msg_kind narrowed.
+        message_kind = narrowed $message_kind.
 
         // Optional, absent from pre-1.4 senders: the message's stable wire id
         // and an optional reply pointer. Default to "" / NIL so old payloads and
@@ -3206,7 +3065,7 @@ library a2a_messaging loads libraries
         { return transaction::success (mig_e2e_invalid_message_actions sender_id env_sid do_ic pre_sid (nr_msg $err)?). }
         narrowed_message = (nr_msg $payload)?.
         text = (narrowed_message $text) safe str.
-        message_kind = a2a_versions::msg_kind narrowed_message.
+        message_kind = narrowed_message $message_kind.
         wire_id is str = "".
         if (narrowed_message $wire_id) != NIL { wire_id -> (narrowed_message $wire_id) safe str. }
         reply_to is a2a_protocol::reply_ref_t+ = NIL.
@@ -3571,8 +3430,7 @@ library a2a_messaging loads libraries
                 return transaction::success [
                     encrypted_channel::send_encrypted_tx sender_id (
                         $name -> e2e_migrate_ack_tx,
-                        $targ -> ( $ad -> (rs $ad), $cert -> (rs $cert), $root_profile -> (rs $root_profile),
-                                   $cp_binding -> (rs $cp_binding), $nonce -> ((prev?) $local_nonce), $peer_nonce -> offer_nonce,
+                        $targ -> ( $ad -> (rs $ad), $nonce -> ((prev?) $local_nonce), $peer_nonce -> offer_nonce,
                                    $pv -> a2a_versions::wire_version, $caps -> (a2a_capabilities::self_cap_ids NIL) ) ) ].
             }
             // else: my bundle rotated since acknowledging — fall through to supersede below.
@@ -3580,7 +3438,7 @@ library a2a_messaging loads libraries
         // GATE 5 — nonce/epoch (first offer, a NEW nonce that supersedes, or supersession after
         // an fp mismatch). Snapshot my fresh bundle, compute the shared epoch.
         b  = my_identity_bundle_fields_fresh NIL.
-        lb = _write ( $ad -> (b $ad), $cert -> (b $cert), $root_profile -> (b $root_profile), $cp_binding -> (b $cp_binding) ).
+        lb = _write ( $ad -> (b $ad) ).
         my_fp   = e2e_bundle_fp (b $ad).
         peer_fp = e2e_bundle_fp (vb $ad).
         my_n = _hash_code_to_binary (_value_id (_new_id "ours e2e migration")).
@@ -3595,8 +3453,7 @@ library a2a_messaging loads libraries
         return transaction::success [
             encrypted_channel::send_encrypted_tx sender_id (
                 $name -> e2e_migrate_ack_tx,
-                $targ -> ( $ad -> (s $ad), $cert -> (s $cert), $root_profile -> (s $root_profile),
-                           $cp_binding -> (s $cp_binding), $nonce -> my_n, $peer_nonce -> offer_nonce,
+                $targ -> ( $ad -> (s $ad), $nonce -> my_n, $peer_nonce -> offer_nonce,
                            $pv -> a2a_versions::wire_version, $caps -> (a2a_capabilities::self_cap_ids NIL) ) ),
             _notify_agent ($event -> $migration_started, $cid -> sender_id, $role -> $responder),
             _save_state NIL ].
@@ -3704,8 +3561,7 @@ library a2a_messaging loads libraries
             b = my_identity_bundle_fields_fresh NIL.
             actions (_count actions|) -> encrypted_channel::send_encrypted_tx sender_id (
                 $name -> readvertise_ad_tx,
-                $targ -> ( $ad -> (b $ad), $cert -> (b $cert), $root_profile -> (b $root_profile),
-                           $cp_binding -> (b $cp_binding),
+                $targ -> ( $ad -> (b $ad), 
                            $pv -> a2a_versions::wire_version,
                            $caps -> (a2a_capabilities::self_cap_ids NIL) ) ).
         }
@@ -4029,8 +3885,7 @@ library a2a_messaging loads libraries
         s = _read_or_abort ((st $local_bundle)?).
         return [ encrypted_channel::send_encrypted_tx cid (
             $name -> e2e_migrate_offer_tx,
-            $targ -> ( $ad -> (s $ad), $cert -> (s $cert), $root_profile -> (s $root_profile),
-                       $cp_binding -> (s $cp_binding), $nonce -> (st $local_nonce), $peer_nonce -> NIL,
+            $targ -> ( $ad -> (s $ad), $nonce -> (st $local_nonce), $peer_nonce -> NIL,
                        $pv -> a2a_versions::wire_version, $caps -> (a2a_capabilities::self_cap_ids NIL) ) ) ].
     }
     fn mig_resend_ack_actions (cid: global_id, st: mig_state_t) -> transaction::action::type[]
@@ -4039,8 +3894,7 @@ library a2a_messaging loads libraries
         s = _read_or_abort ((st $local_bundle)?).
         return [ encrypted_channel::send_encrypted_tx cid (
             $name -> e2e_migrate_ack_tx,
-            $targ -> ( $ad -> (s $ad), $cert -> (s $cert), $root_profile -> (s $root_profile),
-                       $cp_binding -> (s $cp_binding), $nonce -> (st $local_nonce), $peer_nonce -> ((st $peer_nonce)?),
+            $targ -> ( $ad -> (s $ad), $nonce -> (st $local_nonce), $peer_nonce -> ((st $peer_nonce)?),
                        $pv -> a2a_versions::wire_version, $caps -> (a2a_capabilities::self_cap_ids NIL) ) ) ].
     }
     // Commit re-drive: re-encrypt on the SURVIVING staged session (still PRE_KEY; the responder's
@@ -4080,8 +3934,7 @@ library a2a_messaging loads libraries
         {
             actions (_count actions|) -> encrypted_channel::send_encrypted_tx cid (
                 $name -> readvertise_ad_tx,
-                $targ -> ( $ad -> (b $ad), $cert -> (b $cert), $root_profile -> (b $root_profile),
-                           $cp_binding -> (b $cp_binding),
+                $targ -> ( $ad -> (b $ad), 
                            $pv -> a2a_versions::wire_version,
                            $caps -> (a2a_capabilities::self_cap_ids NIL) ) ).
             n -> n + 1.
@@ -4150,8 +4003,7 @@ library a2a_messaging loads libraries
         {
             actions (_count actions|) -> encrypted_channel::send_encrypted_tx cid (
                 $name -> readvertise_ad_tx,
-                $targ -> ( $ad -> (b $ad), $cert -> (b $cert), $root_profile -> (b $root_profile),
-                           $cp_binding -> (b $cp_binding),
+                $targ -> ( $ad -> (b $ad), 
                            $pv -> a2a_versions::wire_version,
                            $caps -> (a2a_capabilities::self_cap_ids NIL) ) ).
             n -> n + 1.
@@ -4173,11 +4025,11 @@ library a2a_messaging loads libraries
         caps is str[] = ((args $caps) safe (str[])).
         fp = (args $fingerprint) safe str.
         pv = (args $pv) safe int.
-        // v11 positively identifies catalog parsing; the presence bit makes
-        // NIL an authoritative removal and older snapshots preserve state.
-        receive_command_catalog_snapshot args sender_id pv caps fp.
+        // Only the current dialect is a peer (establishment refuses older ones).
+        if pv < a2a_versions::min_wire_version { return transaction::success []. }
+        // The presence bit makes NIL an authoritative catalog removal.
+        receive_command_catalog_snapshot args sender_id caps fp.
         prev = contact_caps sender_id.
-        prev_pv = contact_pv sender_id.
         prev_fp is str = "".
         if prev != NIL { prev_fp -> fingerprint_caps prev?. }
         caps_fp = fingerprint_caps caps.
@@ -4190,13 +4042,7 @@ library a2a_messaging loads libraries
                 $targ -> ($fingerprint -> fp)
             )
         ].
-        // Crossing into v11 invalidates any caps-only ACK from the old runtime;
-        // the normal reconciliation cadence then sends the catalog snapshot.
-        if pv >= 11 && (prev_pv == NIL || prev_pv? < 11)
-        {
-            if contact_advertised_caps sender_id != NIL { delete contact_advertised_caps sender_id. }
-        }
-        // The wire/ACK fingerprint may additionally bind the v11 catalog.
+        // The wire/ACK fingerprint additionally binds the catalog.
         // Capability delta consumers must compare and receive caps only.
         if prev_fp != caps_fp
         {
@@ -4220,12 +4066,9 @@ library a2a_messaging loads libraries
         sender_id = current_transaction_info::get_external_envelope_or_abort() $from.
         if (contacts sender_id) == NIL { return transaction::success []. }
         fp = (args $fingerprint) safe str.
-        // A stale/replayed caps-only ACK cannot suppress a newer catalog
-        // snapshot: v11 contacts must echo the combined current fingerprint.
-        expected is str = caps_fingerprint NIL.
-        pv = contact_pv sender_id.
-        if pv != NIL && pv? >= 11
-        { expected -> (expected + "|") + (_str (_value_id self_command_catalog)). }
+        // A stale/replayed ACK cannot suppress a newer catalog snapshot: the
+        // contact must echo the combined caps + catalog fingerprint.
+        expected is str = ((caps_fingerprint NIL) + "|") + (_str (_value_id self_command_catalog)).
         if fp != expected { return transaction::success []. }
         contact_advertised_caps sender_id -> fp.
         return transaction::success [ _save_state NIL ].
@@ -4247,20 +4090,9 @@ library a2a_messaging loads libraries
         cap_n    is int = 0.
         legacy_n is int = 0.
         // Per-contact ACK ledger: retry missing/stale peers on the next cadence,
-        // but never re-spam a peer that confirmed this exact capability set.
-        sc contacts -- (cid -> ) ?? (
-            ((contact_pv cid) == NIL || (contact_pv cid)? < 11)
-            && (contact_advertised_caps cid) != cur_fp)
-        {
-            actions (_count actions|) -> encrypted_channel::send_encrypted_tx cid (
-                $name -> capability_advertise_tx,
-                $targ -> ($pv -> cur_pv, $caps -> (a2a_capabilities::self_cap_ids NIL), $fingerprint -> cur_fp) ).
-            cap_n -> cap_n + 1.
-        }
+        // but never re-spam a peer that confirmed this exact caps + catalog set.
         catalog_fp = (cur_fp + "|") + (_str (_value_id self_command_catalog)).
-        sc contacts -- (cid -> ) ?? (
-            (contact_pv cid) != NIL && (contact_pv cid)? >= 11
-            && (contact_advertised_caps cid) != catalog_fp)
+        sc contacts -- (cid -> ) ?? (contact_advertised_caps cid) != catalog_fp
         {
             actions (_count actions|) -> encrypted_channel::send_encrypted_tx cid (
                 $name -> capability_advertise_tx,
@@ -4280,8 +4112,7 @@ library a2a_messaging loads libraries
             {
                 actions (_count actions|) -> encrypted_channel::send_encrypted_tx cid (
                     $name -> readvertise_ad_tx,
-                    $targ -> ( $ad -> (b $ad), $cert -> (b $cert), $root_profile -> (b $root_profile),
-                               $cp_binding -> (b $cp_binding),
+                    $targ -> ( $ad -> (b $ad), 
                                $pv -> a2a_versions::wire_version,
                                $caps -> (a2a_capabilities::self_cap_ids NIL) ) ).
                 legacy_n -> legacy_n + 1.
@@ -4491,7 +4322,6 @@ library a2a_messaging loads libraries
             $my_name         -> my_name,
             $exposed_identities -> exposed_identities,
             $contacts        -> contacts,
-            $import_renames  -> import_renames,
             $pending_invites -> pending_invites,
             // Additive format-1 fields. Only reusable public authority is durable;
             // one-time invite secrets never enter the exported identity state.
@@ -4544,85 +4374,17 @@ library a2a_messaging loads libraries
 
     fn import_core_state (data: any) -> nil
     {
-        // ---- format stamp + THE MIGRATION CONTRACT -------------------------------
-        // Absent stamp == version 0 (every pre-stamp blob); all shipped migrations so
-        // far are additive/field-optional, so 0 imports through the optional reads
-        // below. The stamp exists so a future BREAKING blob change dispatches on an
-        // explicit key instead of shape-sniffing. CONTRACT (binding on every future
-        // format bump): a migration from version N MUST carry forward `contacts`,
-        // `my_name`, `my_bio`, `my_persona` (and SHOULD carry the
-        // consumer app's inbox/files); `peer_ads` is BEST-EFFORT — when a crypto/AD
-        // change makes old documents unusable, DROP them: each dropped peer becomes a
-        // contact without an address document (it must be re-invited). NEVER let an incompatible optional field abort the
-        // whole import — degrade, don't reset.
+        // ---- format boundary ------------------------------------------------------
+        // Exactly the current stamp imports. Older blobs (pre-principal, format 1
+        // or unstamped) are refused rather than upgraded: the principal break has
+        // no state migration.
         fmt is int = 0.
         if (data $format_version) != NIL { fmt -> (data $format_version) safe int. }
-        abort "State blob format_version " + (_str fmt) + " is newer than this code (supports up to " + (_str core_format_version) + ") — upgrade the software before importing." when fmt > core_format_version.
+        abort "State blob format_version " + (_str fmt) + " is newer than this code (supports " + (_str core_format_version) + ") — upgrade the software before importing." when fmt > core_format_version.
+        abort "State blob format_version " + (_str fmt) + " predates principal identities (format " + (_str core_format_version) + "); it cannot be imported." when fmt < core_format_version.
 
-        // The original schema's fields are required; everything that arrived
-        // with a later schema is optional and defaults stay in place when
-        // absent (the whole point of code-independent state is that an old
-        // export upgrades, never resets).
         my_name         -> (data $my_name) safe str.
         contacts        -> (data $contacts) safe (global_id ->> a2a_protocol::contact_t).
-        // Persisted marks from earlier sweeps (additive field; absent in old blobs).
-        import_renames  -> (,).
-        if (data $import_renames) != NIL
-        {
-            import_renames -> (data $import_renames) safe (global_id ->> str).
-        }
-        // ---- contact-name dedup sweep (uniqueness Phase 4) -------------------
-        // Runs UNCONDITIONALLY on every import — import_core_state runs on every
-        // daemon boot via restoreIdentity, so books written before the ordinal
-        // rule heal on the next restart with no migration tool. Content-only:
-        // core_format_version stays 1 (its comment permits a bump only for a
-        // blob-SHAPE change). Group contacts by name; the LOWEST container id by
-        // byte order keeps the bare name (contact_t carries no arrival order, so
-        // no better tie-break exists — WHICH duplicate keeps the clean name is
-        // arbitrary with respect to which one is alive; see the operator
-        // procedure in SPEC.md), the others take the lowest free ordinal under
-        // the old peer-level rule. Nothing is deleted: both contacts,
-        // their peer_ads and channels survive; every rename is recorded in
-        // import_renames so the client can mark it.
-        deduped is (global_id ->> a2a_protocol::contact_t) = (,).
-        remaining is (global_id ->> a2a_protocol::contact_t) = (,).
-        sc contacts -- (cid -> c)
-        {
-            lower_exists is bool = FALSE.
-            sc contacts -- (ocid -> oc) ?? lower_exists == FALSE && ocid != cid && (oc $name) == (c $name) && (_str ocid) < (_str cid)
-            {
-                lower_exists -> TRUE.
-            }
-            if lower_exists == FALSE { deduped cid -> c. }
-            else { remaining cid -> c. }
-        }
-        // Non-keepers in ascending cid order (deterministic ⇒ repeated imports
-        // are stable); each takes the lowest ordinal free among the names
-        // already placed — so a literal "X 1" keeper is skipped, not clobbered.
-        sc contacts -- ( -> )
-        {
-            if (_count remaining|) > 0
-            {
-                low is global_id+ = NIL.
-                sc remaining -- (rcid -> ) { if low == NIL || (_str rcid) < (_str low?) { low -> rcid. } }
-                base = ((remaining low?)?) $name.
-                assigned is str = "".
-                n is int = 1.
-                sc contacts -- ( -> ) ?? assigned == ""
-                {
-                    cand = base + " " + (_str n).
-                    cand_taken is bool = FALSE.
-                    sc deduped -- ( -> dc) ?? cand_taken == FALSE && (dc $name) == cand { cand_taken -> TRUE. }
-                    if cand_taken == FALSE { assigned -> cand. }
-                    n -> n + 1.
-                }
-                if assigned == "" { assigned -> base + " " + (_str n). }
-                deduped low? -> ($name -> assigned, $container_id -> low?).
-                import_renames low? -> base.
-                delete remaining low?.
-            }
-        }
-        contacts -> deduped.
         // Invite durability is an additive format-1 extension. Old exports omit one
         // or both public fields and safely recover no invite authority. New exports
         // restore only complete public record/key pairs, staged and validated before
@@ -4742,47 +4504,12 @@ library a2a_messaging loads libraries
         }
         if (data $delivered_wire) != NIL
         {
-            // Current shape first; a pre-H blob carried bare wire_id strings — migrate
-            // them with the import time as the delivery date (they age out on the same
-            // TTL clock from now, which can only RETAIN LONGER, never dedup less). Both
-            // shapes normalize immediately to the newest in-TTL redrive window so a
-            // legacy oversized snapshot re-exports and restarts in bounded form.
+            // Normalized to the newest in-TTL redrive window on the way in.
             dnow = (current_transaction_info::get_transaction_time())?.
-            raw_dw = data $delivered_wire.
-            old_shape is bool = FALSE.
-            shape_known is bool = FALSE.
-            sc raw_dw -- (_ -> raw_entries)
-            {
-                if shape_known != TRUE
-                {
-                    sc raw_entries -- ( -> raw_entry)
-                    {
-                        if shape_known != TRUE
-                        {
-                            old_shape -> (_typeof raw_entry) == "STRING".
-                            shape_known -> TRUE.
-                        }
-                    }
-                }
-            }
-            if old_shape != TRUE
-            {
-                dwn = raw_dw safe (global_id ->> delivered_entry_t[]).
-                delivered_wire -> (,).
-                sc dwn -- (mcid -> entries)
-                { delivered_wire mcid -> delivered_normalize entries dnow redrive_window_cap. }
-            }
-            else
-            {
-                dwo = raw_dw safe (global_id ->> str[]).
-                delivered_wire -> (,).
-                sc dwo -- (mcid -> ws)
-                {
-                    mq is delivered_entry_t[] = [].
-                    sc ws -- ( -> w) { mq (_count mq|) -> ($w -> w, $d -> dnow). }
-                    delivered_wire mcid -> delivered_normalize mq dnow redrive_window_cap.
-                }
-            }
+            dwn = (data $delivered_wire) safe (global_id ->> delivered_entry_t[]).
+            delivered_wire -> (,).
+            sc dwn -- (mcid -> entries)
+            { delivered_wire mcid -> delivered_normalize entries dnow redrive_window_cap. }
         }
         // core 0.11 Signal-model restart survival: the SEALED Olm account + LIVE session
         // pickles (no staged — see export). A pre-0.11 blob lacks the field → safe-cast

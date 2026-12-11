@@ -132,7 +132,7 @@ application actor loads libraries
         // contacts, peer_ads) present, the three 0.9.0 migration fields ABSENT —
         // exactly what a 0.8-era export looks like. Import must leave the migration
         // stores empty (guarded reads skip absent fields; absence = legacy, §5.1).
-        a2a_messaging::import_core_state ( $format_version -> 1, $my_name -> "", $contacts -> (,), $peer_ads -> (,) ).
+        a2a_messaging::import_core_state ( $format_version -> a2a_messaging::core_format_version, $my_name -> "", $contacts -> (,), $peer_ads -> (,) ).
         exp = a2a_messaging::export_core_state NIL.
         probe = _new_id "qa legacy probe".
         return transaction::success [ _return_data (
@@ -284,7 +284,7 @@ application actor loads libraries
     {
         a2a_capabilities::init (
             $describe -> fn (_: any) -> a2a_capabilities::app_manifest_t
-            { return ($version -> 1, $app_id -> "mig.actor", $name -> "actor", $description -> "", $monitoring_status -> "off", $capabilities -> (,)). },
+            { return ($version -> 1, $app_id -> "mig.actor", $name -> "actor", $description -> "", $capabilities -> (,)). },
             $supported -> [], $handlers -> (,),
             $on_unknown -> fn (_: any) -> transaction::action::type[] { return []. },
             $authorizer -> NIL, $advertise -> adv,

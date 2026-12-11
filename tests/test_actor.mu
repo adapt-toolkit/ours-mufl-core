@@ -207,13 +207,13 @@ application actor loads libraries
         {
             dw_old is (global_id ->> str[]) = (,).
             dw_old cid -> old.
-            a2a_messaging::import_core_state ($my_name -> "DedupImport", $contacts -> (,), $peer_ads -> (,), $delivered_wire -> dw_old).
+            a2a_messaging::import_core_state ($format_version -> a2a_messaging::core_format_version, $my_name -> "DedupImport", $contacts -> (,), $peer_ads -> (,), $delivered_wire -> dw_old).
         }
         else
         {
             dw_new is (global_id ->> a2a_messaging::delivered_entry_t[]) = (,).
             dw_new cid -> current.
-            a2a_messaging::import_core_state ($my_name -> "DedupImport", $contacts -> (,), $peer_ads -> (,), $delivered_wire -> dw_new).
+            a2a_messaging::import_core_state ($format_version -> a2a_messaging::core_format_version, $my_name -> "DedupImport", $contacts -> (,), $peer_ads -> (,), $delivered_wire -> dw_new).
         }
         return transaction::success [ _return_data ($imported -> (_count wids|)), _save_state NIL ].
     }
@@ -351,6 +351,11 @@ application actor loads libraries
         if shape == "v10_empty_type"
         {
             payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $name -> name, $type -> "", $pv -> a2a_versions::wire_version, $caps -> [])).
+        }
+        // GOLDEN v11: exactly what a core 0.14 (wire 11) redeemer put in the box.
+        if shape == "v11"
+        {
+            payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $name -> name, $type -> "agent", $pv -> 11, $caps -> ["core.notifications"], $command_catalog -> NIL)).
         }
         if shape == "too_old"
         {
@@ -635,6 +640,7 @@ application actor loads libraries
         exposure is (str ->> str) = (,).
         exposure xn -> xt.
         a2a_messaging::import_core_state (
+            $format_version -> a2a_messaging::core_format_version,
             $my_name -> "ExposureImported",
             $exposed_identities -> exposure,
             $contacts -> (,),
@@ -643,16 +649,14 @@ application actor loads libraries
         return transaction::success [ _return_data ($imported -> TRUE), _save_state NIL ].
     }
 
-    // Import a MINIMAL core blob that has NO $name_contacts at all —
-    // the pre-0.13 case. Everything import_core_state treats as mandatory is present.
-    trn qa_import_legacy_core _
+    // Import a MINIMAL pre-principal core blob: $fmt NIL = unstamped (format 0),
+    // else that stamp. Only the current format imports; older stamps are refused.
+    trn qa_import_legacy_core _:($fmt -> fmt: int+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        a2a_messaging::import_core_state (
-            $my_name -> "LegacyImported",
-            $contacts -> (,),
-            $peer_ads -> (,)
-        ).
+        blob is any = ($my_name -> "LegacyImported", $contacts -> (,), $peer_ads -> (,)).
+        if fmt != NIL { blob -> ($format_version -> fmt?, $my_name -> "LegacyImported", $contacts -> (,), $peer_ads -> (,)). }
+        a2a_messaging::import_core_state blob.
         return transaction::success [ _return_data ($imported -> TRUE), _save_state NIL ].
     }
 
@@ -680,6 +684,7 @@ application actor loads libraries
         peers is (global_id ->> a2a_protocol::contact_t) = (,).
         peers peer -> ($name -> "Far", $container_id -> peer).
         a2a_messaging::import_core_state (
+            $format_version -> a2a_messaging::core_format_version,
             $my_name -> "RowImported",
             $exposed_identities -> exposure,
             $contacts -> peers,
@@ -705,7 +710,7 @@ application actor loads libraries
             $describe -> fn (_: any) -> a2a_capabilities::app_manifest_t
             {
                 return ($version -> 1, $app_id -> "test.actor", $name -> "actor",
-                        $description -> "", $monitoring_status -> "off", $capabilities -> (,)).
+                        $description -> "", $capabilities -> (,)).
             },
             $supported -> [],
             $handlers -> (,),

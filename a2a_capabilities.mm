@@ -1,7 +1,7 @@
 // Shared ours capabilities library (core 1.6).
 //
 // Makes CAPABILITIES a first-class protocol property. Every node advertises an
-// app manifest (app_id + name + description + monitoring_status + a TYPED MAP
+// app manifest (app_id + name + description + a TYPED MAP
 // of capabilities), and capability VERBS use a {cap, verb, args, req_id}
 // envelope. This library owns envelope parsing + dispatch: it routes an inbound
 // envelope to the app-injected per-capability handler.
@@ -101,15 +101,13 @@ library a2a_capabilities loads libraries
     // fields are secret, $secrets carries only their status + epoch, so a secret
     // VALUE can never ride the manifest wire.
     metadef capability_t: ($cap -> str, $version -> int, $params -> str, $secrets -> (str ->> secret_field_t)).
-    // The node's self-description. monitoring_status is a first-class manifest
-    // field (governance-visible). $version is the manifest envelope version, bumped
+    // The node's self-description. $version is the manifest envelope version, bumped
     // whenever the manifest content changes so a controller knows to refetch.
     metadef app_manifest_t: (
         $version           -> int,
         $app_id            -> str,
         $name              -> str,
         $description       -> str,
-        $monitoring_status -> str,
         $capabilities      -> (str ->> capability_t)
     ).
     // Capability verb envelope. All fields
@@ -134,7 +132,7 @@ library a2a_capabilities loads libraries
         // redacted by the config capability). Fires on get_manifest.
         describe is (any -> app_manifest_t) = fn (_: any) -> app_manifest_t {
             abort "describe hook is unset in a2a_capabilities (call a2a_capabilities::init)." when TRUE.
-            return ($version -> 0, $app_id -> "", $name -> "", $description -> "", $monitoring_status -> "off", $capabilities -> (,)).
+            return ($version -> 0, $app_id -> "", $name -> "", $description -> "", $capabilities -> (,)).
         }
         // App-injected per-capability verb handlers, keyed by $cap id. Each
         // receives ($sender_id, $sender_name, $app_id, $verb, $args, $req_id,

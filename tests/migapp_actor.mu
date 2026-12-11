@@ -190,7 +190,7 @@ application actor loads libraries
     {
         a2a_capabilities::init (
             $describe -> fn (_: any) -> a2a_capabilities::app_manifest_t
-            { return ($version -> 1, $app_id -> "migapp.actor", $name -> "actor", $description -> "", $monitoring_status -> "off", $capabilities -> (,)). },
+            { return ($version -> 1, $app_id -> "migapp.actor", $name -> "actor", $description -> "", $capabilities -> (,)). },
             $supported -> [], $handlers -> (,),
             $on_unknown -> fn (_: any) -> transaction::action::type[] { return []. },
             $authorizer -> NIL, $advertise -> adv ).

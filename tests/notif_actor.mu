@@ -455,7 +455,7 @@ application actor loads libraries
             $describe -> fn (_: any) -> a2a_capabilities::app_manifest_t
             {
                 return ($version -> 1, $app_id -> "notif.actor", $name -> "actor",
-                        $description -> "", $monitoring_status -> "off", $capabilities -> (,)).
+                        $description -> "", $capabilities -> (,)).
             },
             $supported -> [],
             $handlers -> (,),

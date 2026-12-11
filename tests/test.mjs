@@ -122,12 +122,18 @@ async function main() {
     ok(/a\.ping/.test(restoredCatalogs) && /b\.ping/.test(restoredCatalogs) && !/changed\./.test(restoredCatalogs),
       `actual export→import round-trip restores both opaque command catalogs`);
 
+    // Format boundary (C5a): pre-principal state blobs are refused, not upgraded;
+    // the current-format round-trip above is the positive pairing.
     const CL = mk('catalog-legacy');
     await mkPacket(CL, 'catalog-legacy-seed');
-    await mutate(CL, '::actor::qa_import_legacy_core', {});
-    const absentCatalogs = ro(CL, '::actor::qa_get_command_catalogs', { cid: CA.cid }).Visualize();
-    ok(!/commands/.test(absentCatalogs),
-      `legacy core import with both catalog fields absent keeps compatible empty defaults`);
+    const nameBefore = ro(CL, '::actor::export_state', undefined).Visualize();
+    for (const [fmt, label] of [[null, 'unstamped (format 0)'], [1, 'format 1']]) {
+      const err = await mutate(CL, '::actor::qa_import_legacy_core', { fmt }).then(() => '', (e) => String(e.message || e));
+      ok(/predates principal identities/.test(err), `FB: a ${label} core blob is refused at import (${err.split('\n')[0].slice(0, 120)})`);
+    }
+    ok(ro(CL, '::actor::export_state', undefined).Visualize() === nameBefore, 'FB: the refused imports changed no state');
+    const futErr = await mutate(CL, '::actor::qa_import_legacy_core', { fmt: 3 }).then(() => '', (e) => String(e.message || e));
+    ok(/newer than this code/.test(futErr), 'FB: a newer-format blob is refused with the upgrade message');
 
     // Existing-contact refresh: unlike the fresh handshake above, these peers
     // establish with empty catalogs and only then add/change/remove commands.
@@ -224,15 +230,9 @@ async function main() {
       invite: binv(OLD, Buffer.from(oldInvite.Reduce('invite').GetBinary())), name: 'CatalogOldSender'
     });
     await sleep(5000);
-    await mutate(NEW, '::actor::qa_set_contact_pv', { cid: OLD.cid, pv: 10 });
-    await mutate(NEW, '::actor::qa_set_command_catalog', {
-      catalog: '{"commands":[{"name":"v11.only","input_schema":{}}]}'
-    });
-    await mutate(NEW, '::a2a_messaging::reconcile_advertise', {});
-    await sleep(2500);
-    let oldSeen = ro(OLD, '::actor::qa_get_command_catalogs', { cid: NEW.cid }).Visualize();
-    ok(!/v11\.only/.test(oldSeen), `catalog refresh does not target a peer without positive v11 evidence`);
-    await mutate(NEW, '::actor::qa_set_contact_pv', { cid: OLD.cid, pv: 11 });
+    // (The "no positive v11 evidence" half was removed with the v12 floor: every
+    // contact speaks the current dialect.)
+    let oldSeen = '';
     await mutate(NEW, '::actor::qa_set_command_catalog', {
       catalog: '{"commands":[{"name":"v11.upgraded","input_schema":{}}]}'
     });
@@ -372,7 +372,7 @@ async function main() {
     const oldStyle = await mutate(DP3, '::a2a_messaging::generate_invite', { identity: 'self', mode: 'public' });
     ok(oldStyle.Reduce('invite_id').Visualize() !== '', `old-export fallback probe minted public authority`);
     await mutate(DP3, '::actor::qa_import_without_public_fields', {});
-    ok(st(DP3).pi === 0, `format-1 export without additive public fields recovers no invites`);
+    ok(st(DP3).pi === 0, `an export without the public-invite fields recovers no invites`);
   }
 
   // ---------- T3 single-use (reuse blob1, already consumed) ----------
@@ -512,7 +512,7 @@ async function main() {
   ok(new RegExp(R.cid).test(lc(I2)), `imported state includes the original contact (responder)`);
   // version-0 path: strip the stamp from a re-exported blob → still imports.
   const exp0 = ro(I2, '::actor::export_state', undefined);
-  ok(exp0.Reduce('core').Reduce('format_version').Visualize() === '1', `re-export carries the stamp`);
+  ok(exp0.Reduce('core').Reduce('format_version').Visualize() === '2', `re-export carries the stamp`);
 
   // ---------- T11a format stamp + export hygiene ----------
   CUR = 'T11a format-stamp';
@@ -521,7 +521,7 @@ async function main() {
     const core = ro(I, '::actor::qa_export_core', undefined).Reduce('core');
     const vis = core.Visualize();
     ok(/format_version/.test(vis), `export_core_state carries a format_version stamp`);
-    ok(core.Reduce('format_version').Visualize() === '1', `format_version == 1`);
+    ok(core.Reduce('format_version').Visualize() === '2', `format_version == 2`);
     ok(!/pending_restore|deferred_msgs/.test(vis), `export carries no contact-restore state (restore was removed)`);
   }
 
@@ -563,82 +563,41 @@ async function main() {
   const capsOf = (id, cid) => ro(id, '::actor::qa_contact_pv_of', { cid }).Reduce('caps').Visualize();
   const nameOfContact = (id, cid) => ro(id, '::actor::qa_contact_name', { cid }).Reduce('name').Visualize();
 
-  // ---------- V1 legacy v2 leg-1 (the 0.2.0 incident shape: no $name) ----------
-  CUR = 'V1 legacy-v2-leg1';
-  console.log('\n=== V1 legacy v2 leg-1 (no $name — THE incident shape) ===');
-  m = await mutate(VI, '::a2a_messaging::generate_invite', { identity: 'self', identity: 'self' });   // NO assigned name — the incident precondition
-  const blobV1 = Buffer.from(m.Reduce('invite').GetBinary());
-  {
-    const before = st(VI); const rejB = VI.rejects.length; const legRejB = VL.rejects.length;
-    await mutate(VL, '::actor::qa_send_versioned_leg1', { invite: binv(VL, blobV1), shape: 'v2', name: '' });
-    await sleep(4000);
-    const after = st(VI);
-    ok(VI.rejects.length === rejB, `v2 leg-1: inviter did NOT abort (no EVAL_ERROR reject) — the incident is dead`);
-    ok(after.pi === before.pi - 1, `v2 leg-1: invite consumed (pi ${before.pi}→${after.pi})`);
-    ok(after.c === before.c + 1, `v2 leg-1: responder registered as contact (c ${before.c}→${after.c})`);
-    ok(nameOfContact(VI, VL.cid) === VL.cid, `v2 leg-1: no $name → contact named by sender cid (typed v2 branch)`);
-    ok(pvOf(VI, VL.cid) === '2', `v2 leg-1: contact_pv learned as 2 (shape-inferred)`);
-    ok(VL.rejects.slice(legRejB).some((x) => /Unsolicited completion|Redemption ephemeral key/.test(x)),
-      `v2 leg-1: inviter DID send leg-3 (arrived at the emulated legacy responder)`);
-  }
-
-  // ---------- V2 legacy v3 leg-1 ($name honored) ----------
-  CUR = 'V2 legacy-v3-leg1';
-  console.log('\n=== V2 legacy v3 leg-1 ($name, no $pv) ===');
-  m = await mutate(VI, '::a2a_messaging::generate_invite', { identity: 'self', identity: 'self' });
-  const blobV2 = Buffer.from(m.Reduce('invite').GetBinary());
-  {
-    const rejB = VI.rejects.length;
-    await mutate(VL3, '::actor::qa_send_versioned_leg1', { invite: binv(VL3, blobV2), shape: 'v3', name: 'LegacyBob' });
-    await sleep(4000);
-    ok(VI.rejects.length === rejB, `v3 leg-1: no abort at inviter`);
-    ok(nameOfContact(VI, VL3.cid) === 'LegacyBob', `v3 leg-1: $name honored (typed v3 branch)`);
-    ok(pvOf(VI, VL3.cid) === '3', `v3 leg-1: contact_pv learned as 3 (shape-inferred)`);
-  }
-
-  // ---------- V3 v5 leg-1 ($pv stamped + $caps piggyback) ----------
-  CUR = 'V3 v5-leg1';
-  console.log('\n=== V3 v5 leg-1 ($pv + $caps) ===');
-  m = await mutate(VI, '::a2a_messaging::generate_invite', { identity: 'self', identity: 'self' });
-  const blobV3 = Buffer.from(m.Reduce('invite').GetBinary());
-  {
-    const rejB = VI.rejects.length;
-    await mutate(VL5, '::actor::qa_send_versioned_leg1', { invite: binv(VL5, blobV3), shape: 'v5', name: 'NewCarol' });
-    await sleep(4000);
-    ok(VI.rejects.length === rejB, `v5 leg-1: no abort at inviter`);
-    ok(nameOfContact(VI, VL5.cid) === 'NewCarol', `v5 leg-1: $name honored (typed v5 branch)`);
-    ok(pvOf(VI, VL5.cid) === '5', `v5 leg-1: contact_pv learned as 5 ($pv stamped)`);
-    ok(/core\.notifications/.test(String(capsOf(VI, VL5.cid))), `v5 leg-1: piggybacked $caps learned into contact_caps`);
-  }
-
-  // ---------- V4 Additions A+B: below-floor leg-1 → error-as-data to inviter ----------
-  CUR = 'V4 too-old-leg1 (Additions A/B)';
-  console.log('\n=== V4 below-floor leg-1 ($pv=1) → inviter error-as-data, invite NOT consumed ===');
-  m = await mutate(VI, '::a2a_messaging::generate_invite', { identity: 'self', identity: 'self' });
-  const blobV4 = Buffer.from(m.Reduce('invite').GetBinary());
-  {
+  // ---------- V1-V4 old dialects at leg 1: refused as data, nothing consumed ----------
+  // Wire 12 is the only dialect (min_wire_version 12). Every older leg-1 shape —
+  // the GOLDEN v11 bundle of core 0.14, v5, v3, v2 and a $pv=1 body — reaches the
+  // inviter, surfaces one $protocol_error peer_version_unsupported to its client,
+  // and consumes nothing (no contact, no row, the invite stays redeemable).
+  const oldShapes = [['V1 golden-v11-leg1', VL, 'v11', 'OldDee', '11'], ['V2 v5-leg1', VL5, 'v5', 'OldCarol', '5'],
+    ['V3 v3-leg1', VL3, 'v3', 'OldBob', '0'], ['V3b v2-leg1', VL, 'v2', '', '0'], ['V4 too-old-leg1 (Additions A/B)', VLU, 'too_old', '', '1']];
+  m = await mutate(VI, '::a2a_messaging::generate_invite', { identity: 'self' });
+  const blobOld = Buffer.from(m.Reduce('invite').GetBinary());
+  for (const [cur, who, shape, name, pv] of oldShapes) {
+    CUR = cur;
+    console.log(`\n=== ${cur}: ${shape} leg-1 refused as data ===`);
     const before = st(VI); const rejB = VI.rejects.length; const errB = VI.errEvents.length;
-    await mutate(VLU, '::actor::qa_send_versioned_leg1', { invite: binv(VLU, blobV4), shape: 'too_old', name: '' });
-    await sleep(4000);
+    await mutate(who, '::actor::qa_send_versioned_leg1', { invite: binv(who, blobOld), shape, name });
+    await sleep(3000);
     const after = st(VI);
-    ok(VI.rejects.length === rejB, `A: inviter did NOT abort/rollback on a below-floor peer (no reject)`);
+    ok(VI.rejects.length === rejB, `${shape}: inviter did NOT abort (error-as-data, no reject)`);
     const errs = VI.errEvents.slice(errB);
-    ok(errs.length === 1, `A: exactly one $protocol_error event surfaced to the inviter's client`);
     const e = errs[0] ?? {};
-    ok(e.code === 'peer_version_unsupported', `A: error-as-data code is peer_version_unsupported (got ${e.code})`);
-    ok(e.surface === 'sir' && e.peerVersion === '1' && e.minSupported === '2',
-      `A: typed error carries surface=sir peer_version=1 min_supported=2`);
-    ok(e.context === 'invite_redeem', `B: context marks the invite second phase (invite_redeem)`);
-    ok(/An invite you created was accepted by a peer running an unsupported \(too old\) protocol version/.test(e.message)
-      && /update their client/.test(e.message),
-      `B: inviter-facing message is the clear human-readable wording`);
-    ok(after.pi === before.pi && after.c === before.c && after.p === before.p,
-      `B: NO state consumed (invite intact, no contact registered)`);
-    // The same invite redeems fine once the peer "updates" (proves not consumed).
-    await mutate(VLU, '::actor::qa_send_versioned_leg1', { invite: binv(VLU, blobV4), shape: 'v3', name: 'UpdatedPeer' });
-    await sleep(4000);
-    ok(st(VI).pi === before.pi - 1, `B: SAME invite redeems after the peer updates (invite was not consumed)`);
-    ok(nameOfContact(VI, VLU.cid) === 'UpdatedPeer', `B: post-update redeem registered the contact normally`);
+    ok(errs.length === 1 && e.code === 'peer_version_unsupported' && e.surface === 'sir',
+      `${shape}: one $protocol_error peer_version_unsupported on surface sir (got ${errs.length} ${e.code} ${e.surface})`);
+    ok(e.peerVersion === pv && e.minSupported === '12', `${shape}: error carries peer_version=${pv} min_supported=12 (got ${e.peerVersion}/${e.minSupported})`);
+    ok(e.context === 'invite_redeem' && /unsupported \(too old\) protocol version/.test(e.message) && /update their client/.test(e.message),
+      `${shape}: inviter-facing message is the clear invite-redeem wording`);
+    ok(after.pi === before.pi && after.c === before.c && after.p === before.p && after.rows === before.rows,
+      `${shape}: NO state consumed (invite intact, no contact, no row, no address document)`);
+  }
+  // Positive pairing: the SAME invite redeems normally with the current dialect.
+  CUR = 'V4 too-old-leg1 (Additions A/B)';
+  {
+    const before = st(VI);
+    await mutate(VLU, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(VLU, blobOld), name: 'UpdatedPeer' });
+    await sleep(4500);
+    ok(st(VI).pi === before.pi - 1 && st(VI).c === before.c + 1, `current dialect: the SAME invite redeems after the refusals (it was never consumed)`);
+    ok(pvOf(VI, VLU.cid) === '12', `current dialect: inviter learned contact_pv=12`);
   }
 
   // NOTE: V5 CAP-1 (the notify client's capability gate — notify_register denied
@@ -658,8 +617,8 @@ async function main() {
     await sleep(2500);
     ok(/v5-stamped-msg/.test(ro(R, '::actor::list_incoming_messages', undefined).Visualize()),
       `stamped $targ delivers normally (receiver tolerant of the added $pv)`);
-    ok(pvOf(R, I.cid) === '11', `responder learned contact_pv=11 (wire-11 leg-3 + stamped messages)`);
-    ok(pvOf(I, R.cid) === '11', `inviter learned contact_pv=11 (real current-build leg-1)`);
+    ok(pvOf(R, I.cid) === '12', `responder learned contact_pv=12 (wire-12 leg-3 + stamped messages)`);
+    ok(pvOf(I, R.cid) === '12', `inviter learned contact_pv=12 (real current-build leg-1)`);
   }
 
   // ---------- V7 upgrade-later + monotonic learning (owner scenario) ----------
@@ -681,14 +640,14 @@ async function main() {
     await sleep(2500);
     ok(/post-upgrade-hello/.test(ro(I, '::actor::list_incoming_messages', undefined).Visualize()),
       `post-upgrade stamped message delivered`);
-    ok(pvOf(I, R.cid) === '11', `UPGRADE: first stamped ordinary message re-learned contact_pv 2→11 (ongoing learning)`);
+    ok(pvOf(I, R.cid) === '12', `UPGRADE: first stamped ordinary message re-learned contact_pv 2→12 (ongoing learning)`);
     // Learned v5 caps (as the next bundle exchange would set), then stale legacy traffic.
     await mutate(I, '::actor::qa_set_contact_caps', { cid: R.cid, caps: ['core.notifications'] });
     await mutate(R, '::actor::qa_send_legacy_message', { target: I.cid, text: 'stale-legacy-msg' });
     await sleep(2500);
     ok(!/stale-legacy-msg/.test(ro(I, '::actor::list_incoming_messages', undefined).Visualize()),
       `legacy (pre-wire_id, unstamped, nameless) message is refused by the C4 inbound check`);
-    ok(pvOf(I, R.cid) === '11', `MONOTONIC: unstamped v2-shape message did NOT downgrade the learned pv`);
+    ok(pvOf(I, R.cid) === '12', `MONOTONIC: unstamped v2-shape message did NOT downgrade the learned pv`);
     ok(/core\.notifications/.test(String(capsOf(I, R.cid))),
       `MONOTONIC: learned v5 caps NOT clobbered by legacy traffic`);
   }
@@ -783,48 +742,34 @@ async function main() {
   }
 
   CUR = 'RC8 stale-caps self-heal';
-  console.log('\n=== RC8 hybrid gate: stale caps + learned pv>=7 → receipts fire (the upgrade fix) ===');
+  console.log('\n=== RC8 caps silent on receipts + a learned dialect → receipts fire ===');
   {
     await mutate(R, '::actor::qa_init_caps', { advertise: ['core.receipts.emit', 'core.receipts.receive'] });
     await mutate(R, '::actor::qa_set_contact_caps', { cid: I.cid, caps: ['core.notifications'] });  // stale pre-receipts caps (no opinion)
-    await mutate(R, '::actor::qa_set_contact_pv', { cid: I.cid, pv: 7 });
+    await mutate(R, '::actor::qa_set_contact_pv', { cid: I.cid, pv: 12 });
     const c0 = rcount(I);
     await mutate(I, '::a2a_messaging::send_message', { identity: 'self', contact: R.cid, text: 'rc8-selfheal' });
     await sleep(3000);
-    ok(rcount(I) === c0 + 1, 'RC8: delivered receipt fired despite stale caps (pv>=7 implied receive)');
+    ok(rcount(I) === c0 + 1, 'RC8: delivered receipt fired with caps silent on receipts (learned dialect implies receive)');
     await mutate(I, '::actor::qa_set_contact_caps', { cid: R.cid, caps: [] });
-    await mutate(I, '::actor::qa_set_contact_pv', { cid: R.cid, pv: 7 });
+    await mutate(I, '::actor::qa_set_contact_pv', { cid: R.cid, pv: 12 });
     ok(ro(I, '::actor::qa_receipt_expectation', { cid: R.cid }).Reduce('state').Visualize() === 'expected',
-      'RC8: expectation = expected via pv>=7 (caps silent)');
+      'RC8: expectation = expected via the learned dialect (caps silent)');
   }
 
   CUR = 'RC9 explicit opt-out';
   console.log('\n=== RC9 hybrid gate: caps WITH receipts opinion but no receive → strict opt-out ===');
   {
     await mutate(R, '::actor::qa_set_contact_caps', { cid: I.cid, caps: ['core.receipts.emit'] });  // opinion, no receive
-    await mutate(R, '::actor::qa_set_contact_pv', { cid: I.cid, pv: 7 });
+    await mutate(R, '::actor::qa_set_contact_pv', { cid: I.cid, pv: 12 });
     const c0 = rcount(I);
     await mutate(I, '::a2a_messaging::send_message', { identity: 'self', contact: R.cid, text: 'rc9-optout' });
     await sleep(2500);
     ok(rcount(I) === c0, 'RC9: NO receipt — explicit caps opinion without receive wins over pv (opt-out respected)');
   }
 
-  CUR = 'RC10 old peer stays silent';
-  console.log('\n=== RC10 hybrid gate: no caps opinion + pv 5 (old peer) → silent ===');
-  {
-    await mutate(R, '::actor::qa_set_contact_caps', { cid: I.cid, caps: [] });
-    const c0 = rcount(I);
-    // the OLD peer's message must itself carry the old dialect: the receiver
-    // learns pv from THIS message before gating (that's the self-heal), so a
-    // current-build send_message (stamps 7) cannot emulate a pv-5 peer.
-    await mutate(I, '::actor::qa_send_stamped_message', { target: R.cid, text: 'rc10-oldpeer', pv: 5, wire_id: 'rc10-w1' });
-    await sleep(2500);
-    ok(rcount(I) === c0, 'RC10: NO receipt toward a pv-5 peer (old clients stay silent, zero noise)');
-    await mutate(I, '::actor::qa_set_contact_caps', { cid: R.cid, caps: [] });
-    await mutate(I, '::actor::qa_set_contact_pv', { cid: R.cid, pv: 5 });
-    ok(ro(I, '::actor::qa_receipt_expectation', { cid: R.cid }).Reduce('state').Visualize() === 'unknown',
-      'RC10: expectation = unknown toward a pv-5 peer');
-  }
+  // RC10 (a pv-5 peer stays silent) was removed with the v12 floor: an older
+  // dialect cannot be a contact (establishment refuses it, see V1-V4).
 
   // ---------- DW receive-side E2E dedup/redrive window ----------
   CUR = 'DW bounded receive dedup';
@@ -878,14 +823,10 @@ async function main() {
     ok(+ro(F, '::actor::qa_dedup_state', { contact: I.cid }).Reduce('count').Visualize() === 50,
       'DW6: normalized current-shape import is restart-safe');
 
-    await mutate(F, '::actor::qa_dedup_import', { contact: I.cid, wire_ids: importIds, legacy: true });
-    imported = ro(F, '::actor::qa_dedup_state', { contact: I.cid });
-    ok(+imported.Reduce('count').Visualize() === 50 && imported.Reduce('ids').Visualize().includes('import-26') &&
-       imported.Reduce('ids').Visualize().includes('import-75'),
-      'DW7: old str[] import shape normalizes to newest 50');
-    await mutate(F, '::actor::qa_dedup_restart', {});
-    ok(+ro(F, '::actor::qa_dedup_state', { contact: I.cid }).Reduce('count').Visualize() === 50,
-      'DW7: normalized str[] import is restart-safe');
+    // The pre-H bare-string shape is gone with the format boundary: refused.
+    const dw7 = await mutate(F, '::actor::qa_dedup_import', { contact: I.cid, wire_ids: importIds, legacy: true }).then(() => '', (e) => String(e.message || e));
+    ok(dw7 !== '' && +ro(F, '::actor::qa_dedup_state', { contact: I.cid }).Reduce('count').Visualize() === 50,
+      'DW7: the old str[] delivered_wire shape is refused and the current window is unchanged');
 
     // 64-character normal IDs approximate production IDs. Measure the actual
     // serialized delivered_wire list and prove >50 traffic plateaus.
