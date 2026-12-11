@@ -7,14 +7,12 @@
 // via init (the agent keeps its inbox lifecycle, the messenger its per-contact
 // history); this library handles wire + validation + contact resolution only.
 //
-// Routing: this library's transactions are addressed ::a2a_messaging::<name>.
-// The four NETWORK-VISIBLE inbound names stay ::actor::* for compatibility
-// with pre-migration clients (Option A): consumers keep one-line ::actor::
-// delegating shims, and this library keeps SENDING to the ::actor:: names
-// (the *_tx constants below). Drop both only when no old clients remain.
+// Routing: this library's transactions are addressed ::a2a_messaging::<name>;
+// there are no ::actor:: delegating shims. Application data rides only the
+// e2e session (wire 12, principal identities).
 //
-// The contact/identity state is deliberately non-hidden: consumers read and
-// assign it directly during the migration's transition steps.
+// The contact/identity state is deliberately non-hidden: consumers read it
+// directly (list views, tests).
 library a2a_messaging loads libraries
     address_document,
     address_document_types,
@@ -30,14 +28,9 @@ library a2a_messaging loads libraries
     uses transactions
 {
     // Network-visible inbound transaction names (embedded in what peers send).
-    // Pre-migration clients listen on these, so the core keeps sending to them.
-    receive_message_tx = "::actor::receive_message".
-    // File transfer inbound (core 3.1). NEW surface, no legacy clients, so
-    // LIBRARY-routed like submit_invite_response/complete_invite — no ::actor:: shim.
-    receive_file_tx = "::a2a_messaging::receive_file".
+    // All are LIBRARY-routed (no ::actor:: shims).
     // core 3.0 ephemeral-invite redeem legs. NEW surfaces (no legacy clients), so
-    // both are LIBRARY-routed — no ::actor:: shim needed, unlike the pre-migration
-    // names above. leg 1 (responder->inviter) is a BARE send carrying a box; leg 3
+    // both are LIBRARY-routed. leg 1 (responder->inviter) is a BARE send carrying a box; leg 3
     // (inviter->responder) is ALSO a bare boxed send (NOT encrypted_channel — the
     // box to the responder's kept ephemeral key is the confidentiality/integrity).
     // See submit_invite_response / complete_invite below.
@@ -46,23 +39,10 @@ library a2a_messaging loads libraries
     // core 0.7.0 receipts inbound (LIBRARY-routed, new surface, no legacy
     // listeners; reachable only behind positive core.receipts.* caps).
     receive_receipt_tx         = "::a2a_messaging::receive_receipt".
-    // core 0.13 bilateral contact removal (LIBRARY-routed, new surface, no legacy
-    // listeners; emission gated fail-closed on core.contact.removal / a learned dialect).
-    receive_contact_removal_tx = "::a2a_messaging::receive_contact_removal".
-    // core 0.9.0 E2E-migration inbound (LIBRARY-routed, wire 9). offer/ack ride the
-    // legacy encrypted_channel; commit/confirm are inner txs on the fresh e2e session.
-    e2e_migrate_offer_tx       = "::a2a_messaging::e2e_migrate_offer".
-    e2e_migrate_ack_tx         = "::a2a_messaging::e2e_migrate_ack".
-    e2e_migrate_commit_tx      = "::a2a_messaging::e2e_migrate_commit".
-    e2e_migrate_confirm_tx     = "::a2a_messaging::e2e_migrate_confirm".
-    // core 0.10 (B1): stateless AD re-advertise pushed to pre-existing legacy contacts on
-    // upgrade, so an idle legacy pair learns both sides are now v2 and the migration FSM fires.
-    readvertise_ad_tx          = "::a2a_messaging::readvertise_ad".
     capability_advertise_tx    = "::a2a_capabilities::advertise".
     capability_advertise_ack_tx = "::a2a_capabilities::advertise_ack".
-    // core 0.9.0 boxed APP-E2E (Option B): app data over the MIGRATED session rides these named
-    // boxes ($targ = the e2e_signed_message). DISTINCT from legacy receive_message_tx so the wire
-    // separates e2e-carrying box from legacy box (an attacker cannot confuse them).
+    // APP-E2E: every application payload (message, file, removal notice) rides these
+    // named boxes ($targ = the e2e_signed_message) over the e2e session.
     receive_e2e_message_tx     = "::a2a_messaging::receive_e2e_message".
     receive_e2e_file_tx        = "::a2a_messaging::receive_e2e_file".
     // core 0.11 (session self-heal): authenticated re-key request. Sent by the side whose
@@ -71,20 +51,12 @@ library a2a_messaging loads libraries
     // so this fires only when the persisted state was lost/rejected and the account was
     // re-minted, making my old advertised bundle stale) so the peer refreshes my AD and
     // the elected initiator re-establishes a fresh born-DR session, then redrives unacked.
-    // A pre-0.11 peer does not understand the tx and ignores it (readvertise precedent).
     e2e_rekey_request_tx       = "::a2a_messaging::e2e_rekey_request".
 
     // Version stamp of the portable export blob. 2: principal identities (core
     // 1.0) — contact rows, per-row state, no pre-principal fields. A blob with
     // any other stamp is refused at import; there is no migration from 1.
     core_format_version = 2.
-    // Per-contact cap on messages queued during an E2E migration commit window.
-    deferred_msgs_cap = 50.
-    // core 0.9.0: give up re-driving a per-contact E2E migration after this many
-    // host-sweep attempts. Exhaustion surfaces a
-    // $migration_stalled notify and KEEPS the FSM state — legacy still flows in
-    // offered/acknowledged; committed keeps queueing — nothing silently downgrades.
-    mig_max_attempts = 30.
     // core 0.11 (session self-heal): give up re-sending an e2e_rekey_request for the SAME
     // dead session after this many decode failures (strictly per (cid, failed session_id);
     // cleared on the first successful decode from that cid). Low on purpose: one request
@@ -171,20 +143,6 @@ library a2a_messaging loads libraries
     // is retried by reconcile_advertise; v11 peers use the same ACK as positive
     // delivery proof for the additive command-catalog snapshot.
     contact_advertised_caps is (global_id ->> str) = (,).
-    // core 0.8.0: monotonic E2E anti-downgrade pin (SPEC §4). Positive-evidence,
-    // set TRUE the first time a peer advertises core.e2e and NEVER cleared — it
-    // CANNOT be derived from contact_caps (which is last-seen-wins, so a later
-    // caps-absent inbound would erase the evidence and permit a silent downgrade).
-    // Exported so the guarantee survives restart/migration. Gates send-side routing
-    // (e2e_route), never authz (REG-6).
-    contact_e2e_seen is (global_id ->> bool) = (,).
-    // core 0.10: born-on-DR marker. TRUE when a contact was FIRST established with a
-    // v2 (bundle-carrying) address document — it started on the double ratchet
-    // (born-DR), never on a legacy session. A pre-existing LEGACY contact (a v1 AD at
-    // registration, INCLUDING an A-down-levelled peer) is NEVER marked. Read by
-    // mig_should_trigger to keep migration STRICTLY for legacy sessions: a born-DR
-    // contact is already on the ratchet and must not be "migrated". Exported.
-    contact_born_dr is (global_id ->> bool) = (,).
     // core 3.0: invites I generated, keyed by invite id. Holds the NON-secret
     // per-invite material — the assigned contact name ("" = none), the ephemeral
     // encryption PUBLIC key shipped in the slim invite, and the crypto scheme id.
@@ -236,52 +194,6 @@ library a2a_messaging loads libraries
     // completion. Leg 1 carries $attempt; the inviter echoes it in leg 3's envelope.
     metadef pending_redemption_t: ($invite_id -> global_id, $local -> str, $inviter_cid -> global_id, $inviter_name -> str, $inviter_type -> str, $custom_name -> str, $mode -> a2a_protocol::invite_mode_t+).
     pending_redemptions is (global_id ->> pending_redemption_t) = (,).
-    // A message queued during an E2E migration commit window (mig_deferred).
-    // $message_kind is nullable only for import compatibility with pre-v10
-    // exported queues; every newly queued entry writes it explicitly.
-    metadef deferred_msg_t: ($text -> str, $wire_id -> str, $reply_to -> a2a_protocol::reply_ref_t+, $date -> time, $message_kind -> a2a_protocol::message_kind_t+, $from_name -> str+, $to_name -> str+).
-
-    // ---- core 0.9.0: per-connection E2E migration FSM (spec §5) -----------
-    // ABSENCE = legacy (pre-migration, or the peer is not yet capable). Every
-    // store is keyed by cid, so mixed-contact independence is structural: no
-    // global mode flag exists anywhere. Exported/imported additively (guarded,
-    // absent -> empty); a pre-0.9 blob imports with all three empty = legacy.
-    // Phase A lands the TYPES + STORES + export/import wiring only — NO handlers,
-    // NO route change, NO advertise wiring (those are phases C/D).
-    metadef mig_state_t: (
-        $phase        -> str,        // "offered" | "acknowledged" | "committed" | "active"
-        $initiator    -> bool,       // deterministic election result (mig_initiator; lower cid initiates)
-        $local_nonce  -> bin,        // my proposal nonce (agreement uniquifier, not key material)
-        $peer_nonce   -> bin+,       // set from acknowledged on
-        $epoch        -> bin+,       // set from acknowledged on (mig_epoch)
-        $session_id   -> bin+,       // CANONICAL session-id BYTES (adapt session_id()); set from committed on
-        $local_bundle -> bin+,       // _write'd SNAPSHOT of my identity bundle THIS attempt —
-                                     // retransmits reuse it byte-identically (§5.4-5); PUBLIC signed material
-                                     // only, so INV-4 holds (no session pickle ever rides the FSM entry)
-        $local_fp     -> bin+,       // e2e_bundle_fp of the snapshot — the epoch input AND the rotation
-                                     // detector (live-fp != $local_fp at retransmit => supersede)
-        $attempts     -> int,        // sweep re-send counter (cap: mig_max_attempts)
-        $updated      -> time
-    ).
-    // $local_bundle/$local_fp are bin+ ONLY for import compatibility (pre-0.9
-    // blobs lack them); semantically offered/acknowledged REQUIRE both non-NIL —
-    // they are written together with the phase in one record assignment, so no
-    // code path produces the phase without the snapshot (spec §5.4 phase invariant).
-    contact_migration is (global_id ->> mig_state_t) = (,).
-
-    // The COMMITTED-EPOCH pin — the §5.7 split of contact_e2e_seen. Set ONLY at
-    // the `active` transition (cryptographic commit); superseded only by a NEWER
-    // committed epoch via a full FSM run; NEVER cleared. Once set, legacy APP-DATA
-    // transport to this contact is PROHIBITED (§5.6 carves out migration-CONTROL
-    // legs). Strictly stronger than contact_e2e_seen (which is advertisement-class
-    // and kept, unchanged, with its 0.8.0 refusal semantics). Canonical bytes.
-    metadef e2e_epoch_t: ($epoch -> bin, $session_id -> bin).
-    contact_e2e_epoch is (global_id ->> e2e_epoch_t) = (,).
-
-    // Sends queued during the initiator's commit window; flushed E2E on `active`.
-    // Reuses deferred_msg_t; bounded by deferred_msgs_cap (same overflow abort).
-    mig_deferred is (global_id ->> deferred_msg_t[]) = (,).
-
     // ---- core 0.11: e2e session self-heal (restart desync recovery) --------
     // Re-key request rate-limit ledger, keyed by cid. Strictly per (cid, failed
     // session_id): a broker backlog of N messages on one dead session produces at
@@ -449,19 +361,6 @@ library a2a_messaging loads libraries
         on_file_received -> file_received_cb.
         on_file_sent -> file_sent_cb.
         if receipt_cb != NIL { on_receipt_received -> receipt_cb?. }
-        // core 0.9.0 (spec §5.5): register the decode-seam migration-pending predicate so
-        // the adapt e2e receive path STAGES an inbound migration-commit PRE_KEY (instead of
-        // unilaterally replacing the live session). TRUE only while a migration is genuinely
-        // IN-FLIGHT for the cid (offered/acknowledged/committed) — NEVER post-active: an
-        // epoch-pinned contact's self-heal pre-key must go through recovery/route, not raw
-        // staging. Empty FSM (no migration) -> FALSE -> pure 0.8.0 decode behavior.
-        e2e::set_mig_pending_hook (fn (c: global_id) -> bool
-        {
-            st = contact_migration c.
-            if st == NIL { return FALSE. }
-            ph = (st?) $phase.
-            return ph == "offered" || ph == "acknowledged" || ph == "committed".
-        }).
     }
 
     // Separate from init so an integration importing a2a_messaging can install
@@ -725,27 +624,13 @@ library a2a_messaging loads libraries
         ].
     }
 
-    // ---- shared identity-bundle helpers (invite legs + migration legs) ----
+    // ---- shared identity-bundle helpers (invite legs + re-key) ----
     // My identity bundle payload fields: my current AD (always carries the e2e
     // bundle). The caller appends its own correlation id and _write's the record.
     fn my_identity_bundle_fields (_) -> ($ad -> address_document_types::t_address_document)
     {
         return ($ad -> address_document::get_my_address_document()).
     }
-
-    // ---- core 0.8.0 E2E capability + monotonic anti-downgrade ----------------
-    // Positive-evidence pin: the FIRST time a peer's advertised caps include
-    // core.e2e, mark it — and never unmark. Called from every version-learning
-    // leg (via learn_contact_version), so the pin tracks the same evidence as
-    // contact_caps but MONOTONICALLY (contact_caps is last-seen-wins and would
-    // lose the evidence on a caps-absent inbound). A no-op when caps lack core.e2e.
-    // Inline cap-scan (not caps_contains, which is defined later — MUFL resolves
-    // symbols define-before-use).
-    fn note_e2e_seen (cid: global_id, caps: str[]) -> nil
-    {
-        sc caps -- ( -> c) { if c == a2a_capabilities::cap_e2e { contact_e2e_seen cid -> TRUE.  return. } }
-    }
-    fn e2e_pinned (cid: global_id) -> bool { return (contact_e2e_seen cid) == TRUE. }
 
     // Does the peer's cached AD carry an AD v2 $e2e_bundle (adapt owns the type
     // and populates it via process_address_document)? Read via `as any` so this
@@ -758,69 +643,32 @@ library a2a_messaging loads libraries
         return (((ad?) as any) $identity $e2e_bundle) != NIL.
     }
 
-    // Send-side APP-DATA routing (spec §5.6, five-state, error-as-data — NOT a hard
-    // abort; cf. receipt_gate which returns without aborting). Core is the single
-    // routing authority; the daemon obeys this verdict for its e2e app-send path.
-    // The four e2e_migrate_* CONTROL legs are EXEMPT (carve-out, must-fix #5): they
-    // ride encrypted_channel (mgb offer/ack) / the fresh e2e session (mgc commit/
-    // confirm) BY CONSTRUCTION and never pass through this route.
-    //   "e2e"               -> app data rides the migrated e2e session (daemon path)
-    //   "legacy"            -> first-contact / genuinely-v1 peer / pre-commit: box
-    //                          (or a pre-epoch e2e session for already-E2E pairs)
-    //   "migrating"         -> initiator commit window: QUEUE in mig_deferred, flush on active
-    //   "downgrade_refused" -> once E2E (pinned) but no current v2 bundle: fail CLOSED
-    //                          (never silently box a migrated peer) → typed refusal + recovery
+    // Send-side APP-DATA routing (v12, spec §5.6). Every application payload rides
+    // the e2e session; there is no legacy box path and no migration. The only
+    // non-e2e verdict is a typed refusal for a peer whose verified address document
+    // carries no e2e bundle (a v12 peer cannot produce one; kept fail-closed).
+    //   "e2e"           -> app data rides the e2e session (lazily established)
+    //   "no_e2e_bundle" -> typed refusal, never a silent box
     fn e2e_route (cid: global_id) -> str
     {
-        ep = contact_migration cid.
-        if (contact_e2e_epoch cid) != NIL
-        {   // cryptographically committed (epoch pinned): legacy PROHIBITED, irreversibly.
-            if peer_has_e2e_bundle cid { return "e2e". }   // session errors surface at the adapt seam
-            return "downgrade_refused".
-        }
-        // Only the INITIATOR sits in a committed app-send window (the responder's
-        // committed->active is atomic in one tx, so it never queues app data).
-        if ep != NIL && ((ep?) $phase) == "committed" && ((ep?) $initiator) == TRUE { return "migrating". }
-        seen = e2e_pinned cid.   v2 = peer_has_e2e_bundle cid.
-        if seen && v2 != TRUE { return "downgrade_refused". }   // imported 0.8.0 pin, AD absent
-        return ((seen || v2) ?? "e2e" ; "legacy").
+        if peer_has_e2e_bundle cid { return "e2e". }
+        return "no_e2e_bundle".
     }
 
-    // ---- core 0.9.0 migration helpers (spec §5.2) ----------------------------
+    // ---- re-key election helpers ---------------------------------------------
     // Deterministic total order on the hex container ids. MUFL '<' is lexicographic
     // on strings (pinned in tests/mufl_semantics), which is a total order — both
     // sides compute the same answer from the pinned cids (§5.9-2: any deterministic
     // shared order works). Used ONLY to elect exactly one proposer; never authz.
     fn str_lt (a: str, b: str) -> bool { return a < b. }
 
-    // Exactly-once agreement needs exactly one proposer: the LOWER cid initiates.
-    // Stable across restarts/imports/simultaneous upgrades — both sides derive it
-    // from the pinned ids, so no tie-breaking state is ever needed.
-    fn mig_initiator (peer: global_id) -> bool
+    // Re-key needs exactly one session minter: the LOWER cid initiates.
+    // Stable across restarts/imports — both sides derive it from the pinned ids,
+    // so no tie-breaking state is ever needed.
+    fn rekey_initiator (peer: global_id) -> bool
     { return str_lt (_str (_get_container_id())) (_str peer). }
 
-    // Fingerprint of an AD's E2E prekey bundle — the epoch input AND the rotation
-    // detector (a live-vs-snapshot fp mismatch at retransmit forces supersession).
-    fn e2e_bundle_fp (ad: address_document_types::t_address_document) -> bin
-    { return _hash_code_to_binary (_value_id (((ad as any) $identity $e2e_bundle))). }
-
-    // Epoch: both parties derive the SAME 32-byte id from authenticated inputs — the
-    // cid-ORDERED ids, both proposal nonces, both FRESH bundle fingerprints. Domain-
-    // separated; any input change (re-offer / re-published AD) => a new epoch, so a
-    // stale commit can never validate against a refreshed agreement. Callers MUST pass
-    // the inputs in cid order (lo < hi) so both sides agree regardless of who proposed.
-    fn mig_epoch (lo: global_id, hi: global_id, n_lo: bin, n_hi: bin, f_lo: bin, f_hi: bin) -> bin
-    {
-        return _hash_code_to_binary (_value_id (
-            $proto -> "ours/e2e-migration/v1",
-            $a -> lo, $b -> hi, $na -> n_lo, $nb -> n_hi, $fa -> f_lo, $fb -> f_hi )).
-    }
-
-    // FRESH identity bundle (§5.9-4): the migration legs must carry the CURRENT
-    // signed AD, so they build via produce_my_address_document (rebuild + re-sign,
-    // embedding e2e::my_public_bundle) rather than the CACHED get_my_address_document
-    // (which can pre-date the live account fallback). Same shape as
-    // my_identity_bundle_fields; only the AD source differs.
+    // My freshly produced address document (current e2e bundle), for re-key signals.
     fn my_identity_bundle_fields_fresh (_) -> ($ad -> address_document_types::t_address_document)
     {
         return ($ad -> address_document::produce_my_address_document()).
@@ -965,7 +813,7 @@ library a2a_messaging loads libraries
     // STAY in the buffer — they clear on the delivered receipt (at-least-once; receivers
     // key receipts/dedup by wire_id). No-op without a usable peer bundle.
     // Does this peer advertise the self-heal cap (Leg-5 compat gate)? A pre-0.11 peer never
-    // receives the unknown e2e_rekey_request tx — it gets a readvertise_ad instead.
+    // receives the unknown e2e_rekey_request tx.
     fn peer_supports_rekey (cid: global_id) -> bool
     {
         pcaps = contact_caps cid.
@@ -1051,14 +899,6 @@ library a2a_messaging loads libraries
                            $caps -> (a2a_capabilities::self_cap_ids NIL),
                            $failed_session_id -> fsid ) ).
         }
-        else
-        {
-            acts (_count acts|) -> encrypted_channel::send_encrypted_tx cid (
-                $name -> readvertise_ad_tx,
-                $targ -> ( $ad -> (b $ad), 
-                           $pv -> a2a_versions::wire_version,
-                           $caps -> (a2a_capabilities::self_cap_ids NIL) ) ).
-        }
         acts (_count acts|) -> _notify_agent ($event -> $e2e_rekey, $cid -> cid, $role -> $requester, $session_id -> fsid, $attempts -> att, $peer_supports -> supports).
         return acts.
     }
@@ -1066,7 +906,7 @@ library a2a_messaging loads libraries
     // the pair converges on) and drive a pre-key to the peer — redriving buffered sends, or a
     // contentless ping if there is nothing to carry. Returns [] (mints nothing) unless I am the
     // elected initiator (lower cid), the cid-keyed budget allows it, the advisory fsid is not
-    // stale, and no migration is in flight (the FSM owns re-key then). The NON-initiator never
+    // stale. The NON-initiator never
     // calls through here — it signals and waits for THIS side's pre-key.
     fn maybe_init_rekey (cid: global_id, fsid: bin+) -> transaction::action::type[]
     {
@@ -1076,14 +916,8 @@ library a2a_messaging loads libraries
         // bootstrap would surface as a broken app message). Its heal path remains
         // readvertise + the next real outbound establishing a fresh session.
         if (peer_supports_rekey cid) != TRUE { return []. }
-        if (mig_initiator cid) != TRUE { return []. }
+        if (rekey_initiator cid) != TRUE { return []. }
         if (peer_has_e2e_bundle cid) != TRUE { return []. }
-        st = contact_migration cid.
-        if st != NIL
-        {
-            ph = (st?) $phase.
-            if ph == "offered" || ph == "acknowledged" || ph == "committed" { return []. }
-        }
         now = (current_transaction_info::get_transaction_time())?.
         active is bin+ = e2e::active_session_id cid.
         if fsid != NIL && active != NIL && (active?) != (fsid?) { return []. }   // stale request — I already rotated
@@ -1105,8 +939,8 @@ library a2a_messaging loads libraries
         att is int = 1.
         if served != NIL { att -> ((served?) $attempts) + 1. }
         rekey_served cid -> ($attempts -> att, $updated -> now).
-        // Discard any orphaned staged slot (occupied outside an in-flight migration) so the
-        // fresh rotation is the SOLE promotion; then mint the new outbound session.
+        // Discard any orphaned staged slot so the fresh rotation is the SOLE
+        // promotion; then mint the new outbound session.
         if (e2e::staged_session_id cid) != NIL { e2e::discard_rotation cid. }
         e2e::stage_outbound_rotation cid (epb?).
         e2e::commit_rotation cid.
@@ -1115,101 +949,6 @@ library a2a_messaging loads libraries
         if (_count acts|) == 0 { sc rekey_ping_actions cid -- ( -> a) { acts (_count acts|) -> a. } }
         acts (_count acts|) -> _notify_agent ($event -> $e2e_rekey, $cid -> cid, $role -> $initiator, $session_id -> (e2e::active_session_id cid), $attempts -> att).
         return acts.
-    }
-
-    // Build + persist + send an OFFER (spec §5.4). Snapshot the fresh public bundle
-    // into the FSM entry FIRST, then build the wire targ FROM the snapshot (decoded),
-    // so first-send and every retransmit share ONE construction path and are
-    // byte-identical (the epoch depends on the snapshot's fp under a fixed nonce).
-    // INV-4: only public signed material (the identity bundle) is snapshotted,
-    // never a session pickle. Caller emits _save_state alongside these actions (atomic
-    // persist-with-send). Rides the legacy encrypted_channel (peer must be an established
-    // contact); the migration-control carve-out (phase D) keeps this send legal even when
-    // app-data route is refused.
-    fn mig_offer_actions (peer: global_id) -> transaction::action::type[]
-    {
-        b  = my_identity_bundle_fields_fresh NIL.
-        lb = _write ( $ad -> (b $ad) ).
-        fp = e2e_bundle_fp (b $ad).
-        n  = _hash_code_to_binary (_value_id (_new_id "ours e2e migration")).
-        now = (current_transaction_info::get_transaction_time())?.
-        contact_migration peer -> ( $phase -> "offered", $initiator -> (mig_initiator peer),
-            $local_nonce -> n, $peer_nonce -> NIL, $epoch -> NIL, $session_id -> NIL,
-            $local_bundle -> lb, $local_fp -> fp, $attempts -> 1, $updated -> now ).
-        s = _read_or_abort lb.
-        return [ encrypted_channel::send_encrypted_tx peer (
-            $name -> e2e_migrate_offer_tx,
-            $targ -> ( $ad -> (s $ad), $nonce -> n, $peer_nonce -> NIL,
-                       $pv -> a2a_versions::wire_version,
-                       $caps -> (a2a_capabilities::self_cap_ids NIL) ) ) ].
-    }
-
-    // §5.4 TRIGGER (liveness): on inbound stamped traffic from a peer we now know is 0.9-capable
-    // (its caps advertise cap_e2e_migrate, OR its learned pv>=9) and for which NO migration exists
-    // yet, emit OUR offer. ANY side offers on first evidence — NOT conditioned on mig_initiator
-    // (election is resolved in the handlers; a higher-cid offer functions as a solicitation that
-    // makes the elected lower-cid side emit the authoritative offer). Fail-closed (§1.5): if we
-    // don't advertise the cap, or the peer isn't known-0.9, emit nothing — an old peer never gets
-    // an offer. Returns [] (NO state write) when the trigger doesn't fire; the CALLER emits
-    // _save_state alongside the returned offer (mig_offer_actions persists `offered`).
-    // The trigger GATE (pure predicate — testable in isolation; THIS is the criterion-1 boundary:
-    // an old peer must NEVER satisfy it). TRUE iff: no migration yet ∧ WE advertise cap_e2e_migrate
-    // ∧ the peer is known-0.9 (its caps advertise cap_e2e_migrate, OR its learned pv>=9). Any gate
-    // fails → FALSE (no offer). Fail-closed (§1.5).
-    fn mig_should_trigger (cid: global_id) -> bool
-    {
-        if (contact_migration cid) != NIL { return FALSE. }                  // already in-flight / done
-        if (contact_e2e_epoch cid) != NIL { return FALSE. }                  // already epoch-pinned (migrated) — never re-offer; defense-in-depth vs any future contact_migration-clearing path (MR2)
-        if (contact_born_dr cid) == TRUE { return FALSE. }                   // born-on-DR (fresh v2 contact): already on the ratchet — migration is reserved STRICTLY for pre-existing legacy sessions
-        if (a2a_capabilities::self_advertises a2a_capabilities::cap_e2e_migrate) != TRUE { return FALSE. }
-        peer_capable is bool = FALSE.
-        caps = contact_caps cid.
-        if caps != NIL { sc caps? -- ( -> c) { if c == a2a_capabilities::cap_e2e_migrate { peer_capable -> TRUE. } } }
-        pv = contact_pv cid.
-        if peer_capable != TRUE && (pv == NIL || pv? < 9) { return FALSE. }  // not known-0.9
-        return TRUE.
-    }
-
-    fn mig_trigger_actions (cid: global_id) -> transaction::action::type[]
-    {
-        if (mig_should_trigger cid) != TRUE { return []. }
-        return mig_offer_actions cid.
-    }
-
-    // §5.4 PROACTIVE reconciler — the receive-INDEPENDENT counterpart of mig_trigger_actions: offer to
-    // EVERY contact that passes mig_should_trigger (already-known e2e peers with no migration yet). This
-    // is the core of the missing-trigger-path fix: an already-e2e-pinned pair (caps learned at invite,
-    // ZERO plaintext app traffic) never hits the plaintext receive trigger, so it must be offered
-    // proactively. Reused by advertise_migrate (runtime cap-enable) and sweep_e2e_migrations (the
-    // default-cap-boot / GC reconciler). Fail-closed + idempotent BY CONSTRUCTION — mig_should_trigger
-    // gates on self-advertise ∧ peer-known-0.9 ∧ contact_migration==NIL ∧ contact_e2e_epoch==NIL, so it
-    // is inert pre-cap and never re-offers an in-flight/migrated pair. The CALLER emits _save_state
-    // (mig_offer_actions persists each `offered` snapshot). One send action per newly-offered contact.
-    fn mig_offer_eligible_actions (_) -> transaction::action::type[]
-    {
-        acts is transaction::action::type[] = [].
-        sc contacts -- (cid -> c) ?? (mig_should_trigger cid) { sc mig_offer_actions cid -- ( -> a) { acts (_count acts|) -> a. } }
-        return acts.
-    }
-
-    // §5.6 flush: drain mig_deferred[cid] FIFO through the existing daemon notification path.
-    // The CALLER MUST have set the epoch pin FIRST (else a re-injected send routes "migrating" and
-    // re-queues). Clears the queue; an empty queue yields no actions; per-contact order preserved.
-    fn flush_mig_deferred_actions (cid: global_id) -> transaction::action::type[]
-    {
-        out is transaction::action::type[] = [].
-        q = mig_deferred cid.
-        if q == NIL || (_count q?|) == 0 { return out. }
-        sc q? -- ( -> m)
-        {
-            kind is a2a_protocol::message_kind_t = a2a_protocol::message_kind_text.
-            if (m $message_kind) != NIL { kind -> (m $message_kind) safe a2a_protocol::message_kind_t. }
-            out (_count out|) -> _notify_agent ( $event -> $migration_deferred_flush, $cid -> cid,
-                $wire_id -> (m $wire_id), $text -> (m $text), $reply_to -> (m $reply_to),
-                $message_kind -> kind, $route -> $e2e, $identity -> (m $from_name), $to_name -> (m $to_name) ).
-        }
-        delete mig_deferred cid.
-        return out.
     }
 
     // ---- core 0.5.0 versioning helpers ---------------------------------------
@@ -1732,78 +1471,33 @@ library a2a_messaging loads libraries
         // old-state import can produce one without it).
         abort "Contact has no address document." when (peer_ads target_id) == NIL.
 
-        // Phase D §5.6 — APP-DATA traffic barrier. Consult the route BEFORE the box send
-        // (core is the single routing authority; the daemon obeys the verdict for its e2e
-        // app-send path). Every non-legacy verdict is DATA, never an abort, never a silent box.
-        route = e2e_route target_id.
-        if route == "migrating"
-        {   // initiator commit window: QUEUE in mig_deferred, preserving per-contact
-            // order; flushed E2E on active. Bounded.
-            mq is deferred_msg_t[] = [].
-            mcur = mig_deferred target_id.
-            if mcur != NIL { mq -> mcur?. }
-            abort "Migration queue for this contact is full (" + (_str deferred_msgs_cap) + ") — commit window still open." when (_count mq|) >= deferred_msgs_cap.
-            mq (_count mq|) -> ($text -> text, $wire_id -> wire_id, $reply_to -> reply_to, $date -> sent_date, $message_kind -> message_kind, $from_name -> identity, $to_name -> to_name).
-            mig_deferred target_id -> mq.
-            return transaction::success [
-                _return_data ($sent_to -> target_id, $wire_id -> wire_id, $deferred -> TRUE, $migrating -> TRUE, $queued -> (_count mq|)),
-                _save_state NIL ].
-        }
-        if route == "downgrade_refused"
-        {   // epoch-pinned but no current v2 bundle: fail CLOSED (never box a migrated peer).
-            // Recovery (re-offer over the carve-out) is driven by the migration sweep.
-            return transaction::success [ _return_data ($sent_to -> target_id, $wire_id -> wire_id, $downgrade_refused -> TRUE, $code -> $e2e_downgrade_refused) ].
-        }
-        if route == "e2e" && (e2e_pinned target_id || (contact_e2e_epoch target_id) != NIL)
-        {   // KNOWN-E2E peer (epoch-pinned): CORE DELIVERS over the MIGRATED session (Option B —
-            // the thin daemon has no transport, and a bare e2e envelope can't be action::send-ed).
-            // encrypt_to advances m_sessions[cid] (the migrated session); the e2e ciphertext rides
-            // a DISTINCT box (receive_e2e_message_tx) so the wire separates it from legacy plaintext.
-            // A FRESH v2 contact (never pinned) falls through to the legacy box below (unchanged).
-            epb = ((((peer_ads target_id)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
-            einner = _write ( $text -> text, $wire_id -> wire_id, $reply_to -> reply_to,
-                              $pv -> a2a_versions::wire_version, $message_kind -> message_kind,
-                              $from_name -> identity, $to_name -> to_name ).
-            eenv = e2e::encrypt_to target_id einner epb.
-            // core 0.11 self-heal: retain until the delivered receipt — the redrive source
-            // if the peer restarted and this send lands on a dead session (silent-drop fix).
-            m_res = unacked_note target_id "m" wire_id einner sent_date op_key.
-            eacts is transaction::action::type[] = [
-                encrypted_channel::send_encrypted_tx target_id (
-                    $name -> receive_e2e_message_tx,
-                    $targ -> ( $e2e_envelope -> (eenv $e2e_envelope), $emsignature -> (eenv $emsignature) ) ) ].
-            sc on_message_sent ($target_id -> target_id, $identity -> identity, $to_name -> to_name, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a) { eacts (_count eacts|) -> a. }
-            sc post_send_middleware ($target_id -> target_id, $identity -> identity, $to_name -> to_name, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a) { eacts (_count eacts|) -> a. }
-            // §4 observability: source $session_id from the ACTUAL envelope (NOT a re-read of
-            // active_session_id — that would make the #1867 "session_id==pin" assertion CIRCULAR;
-            // the real envelope id proves the app traversed the migrated session).
-            eacts (_count eacts|) -> _notify_agent ( $event -> $e2e_app_send, $cid -> target_id, $session_id -> ((eenv $e2e_envelope) $session_id), $olm_type -> ((eenv $e2e_envelope) $olm_type), $wire_id -> wire_id, $retained -> (m_res $retained), $evicted -> (m_res $evicted) ).
-            eacts (_count eacts|) -> _return_data ($sent_to -> target_id, $wire_id -> wire_id, $route -> $e2e, $retained -> (m_res $retained)).
-            eacts (_count eacts|) -> _save_state NIL.
-            return transaction::success eacts.
-        }
-        // route == "legacy" (or a fresh-v2 "e2e", box legacy-allowed) -> unchanged box send below.
-        return encrypted_channel::execute_transaction target_id (fn (_) -> transaction::results::type {
-            actions is transaction::action::type[] = [
-                encrypted_channel::send_encrypted_tx target_id (
-                    $name -> receive_message_tx,
-                    $targ -> ($text -> text, $wire_id -> wire_id, $reply_to -> reply_to,
-                              $pv -> a2a_versions::wire_version, $message_kind -> message_kind,
-                              $from_name -> identity, $to_name -> to_name)
-                )
-            ].
-            sc on_message_sent ($target_id -> target_id, $identity -> identity, $to_name -> to_name, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a)
-            {
-                actions (_count actions|) -> a.
-            }
-            sc post_send_middleware ($target_id -> target_id, $identity -> identity, $to_name -> to_name, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a)
-            {
-                actions (_count actions|) -> a.
-            }
-            actions (_count actions|) -> _return_data ($sent_to -> target_id, $text -> text, $wire_id -> wire_id).
-            actions (_count actions|) -> _save_state NIL.
-            return transaction::success actions.
-        }).
+        // v12: application data rides ONLY the e2e session. A peer AD without an
+        // e2e bundle is a typed refusal (data, never an abort, never a box).
+        if (e2e_route target_id) != "e2e"
+        { return transaction::success [ _return_data ($sent_to -> target_id, $wire_id -> wire_id, $refused -> TRUE, $code -> $no_e2e_bundle) ]. }
+        // encrypt_to advances (or lazily establishes) m_sessions[cid]; the
+        // ciphertext rides receive_e2e_message_tx.
+        epb = ((((peer_ads target_id)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
+        einner = _write ( $text -> text, $wire_id -> wire_id, $reply_to -> reply_to,
+                          $pv -> a2a_versions::wire_version, $message_kind -> message_kind,
+                          $from_name -> identity, $to_name -> to_name ).
+        eenv = e2e::encrypt_to target_id einner epb.
+        // core 0.11 self-heal: retain until the delivered receipt — the redrive source
+        // if the peer restarted and this send lands on a dead session (silent-drop fix).
+        m_res = unacked_note target_id "m" wire_id einner sent_date op_key.
+        eacts is transaction::action::type[] = [
+            encrypted_channel::send_encrypted_tx target_id (
+                $name -> receive_e2e_message_tx,
+                $targ -> ( $e2e_envelope -> (eenv $e2e_envelope), $emsignature -> (eenv $emsignature) ) ) ].
+        sc on_message_sent ($target_id -> target_id, $identity -> identity, $to_name -> to_name, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a) { eacts (_count eacts|) -> a. }
+        sc post_send_middleware ($target_id -> target_id, $identity -> identity, $to_name -> to_name, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a) { eacts (_count eacts|) -> a. }
+        // §4 observability: source $session_id from the ACTUAL envelope (NOT a re-read of
+        // active_session_id — that would make the #1867 "session_id==pin" assertion CIRCULAR;
+        // the real envelope id proves the app traversed the migrated session).
+        eacts (_count eacts|) -> _notify_agent ( $event -> $e2e_app_send, $cid -> target_id, $session_id -> ((eenv $e2e_envelope) $session_id), $olm_type -> ((eenv $e2e_envelope) $olm_type), $wire_id -> wire_id, $retained -> (m_res $retained), $evicted -> (m_res $evicted) ).
+        eacts (_count eacts|) -> _return_data ($sent_to -> target_id, $wire_id -> wire_id, $route -> $e2e, $retained -> (m_res $retained)).
+        eacts (_count eacts|) -> _save_state NIL.
+        return transaction::success eacts.
     }
 
     // File transfer (core 3.1): a separate transaction from send_message — files and
