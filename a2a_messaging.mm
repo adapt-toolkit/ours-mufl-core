@@ -431,6 +431,11 @@ library a2a_messaging loads libraries
         // Integration modules install it without coupling messaging to them.
         // Default no-op preserves every existing consumer.
         post_send_middleware is (any -> transaction::action::type[]) = fn (_: any) -> transaction::action::type[] { return []. }
+        // Optional middleware fired once for EVERY contact row that goes away (local
+        // removal, a peer's named notice, a peer purge, remove_identity). Argument:
+        // ($identity, $peer, $remote) — the removed row key. Integrations drop the
+        // state they own for that row (C4b: notification handouts and tokens).
+        row_removed_middleware is (any -> transaction::action::type[]) = fn (_: any) -> transaction::action::type[] { return []. }
     }
 
     init = fn (_:(
@@ -471,6 +476,14 @@ library a2a_messaging loads libraries
     fn set_post_send_middleware (cb: (any -> transaction::action::type[])) -> nil
     {
         post_send_middleware -> cb.
+    }
+    fn set_row_removed_middleware (cb: (any -> transaction::action::type[])) -> nil
+    {
+        row_removed_middleware -> cb.
+    }
+    fn row_removed_actions (key: name_contact_key_t) -> transaction::action::type[]
+    {
+        return row_removed_middleware ($identity -> (key $local), $peer -> (key $peer), $remote -> (key $remote)).
     }
 
     // ---- shared action builders -------------------------------------------
@@ -2042,6 +2055,10 @@ library a2a_messaging loads libraries
     fn apply_peer_removal_actions (sender_id: global_id) -> transaction::action::type[]
     {
         acts is transaction::action::type[] = [].
+        sc name_contacts -- (k -> ) ?? (k $peer) == sender_id
+        {
+            sc row_removed_actions k -- ( -> a) { acts (_count acts|) -> a. }
+        }
         purge_contact_state sender_id.
         sc on_contact_removed ($container_id -> sender_id) -- ( -> a)
         {
@@ -2067,7 +2084,11 @@ library a2a_messaging loads libraries
         sc notice -- ( -> a) { acts (_count acts|) -> a. }
         notified = (_count notice|) > 0.
         old = name_contacts key.
-        if old != NIL { delete name_contacts key. }
+        if old != NIL
+        {
+            sc row_removed_actions key -- ( -> a) { acts (_count acts|) -> a. }
+            delete name_contacts key.
+        }
         left is int = 0.
         relabel is str = "".
         sc name_contacts -- (k -> r) ?? (k $peer) == peer
@@ -2097,8 +2118,8 @@ library a2a_messaging loads libraries
         key is name_contact_key_t = ($local -> to_name, $peer -> sender_id, $remote -> from_name).
         row = name_contacts key.
         if row == NIL { return []. }
+        acts is transaction::action::type[] = row_removed_actions key.
         delete name_contacts key.
-        acts is transaction::action::type[] = [].
         left is int = 0.
         relabel is str = "".
         sc name_contacts -- (k -> r) ?? (k $peer) == sender_id

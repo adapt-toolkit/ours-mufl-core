@@ -14,7 +14,7 @@
 // Trust model: the payload is NOT end-to-end private — the
 // service reads every payload and delivers plaintext to the device (transport
 // legs are encrypted by the wire and by WebPush itself). Tokens are PER-CONTACT
-// scoped: every token names the one sender ($scope == _str sender_cid) it was
+// scoped: every token names the one sender ($scope == row_scope of one contact row, C4b) it was
 // issued for, and sender authorization is possession of that scoped token PLUS
 // sender binding (the signature-verified envelope $from must equal $scope), so
 // a stolen token is useless without the named contact's signing key.
@@ -72,7 +72,7 @@ library a2a_notifications loads libraries
         $service_cid   -> global_id,  // the issuing service (binds token to one N)
         $recipient_cid -> global_id,  // whom it notifies
         $token_id      -> global_id,  // rotation/revocation handle
-        $scope         -> str,        // _str of the SENDER cid this token is issued to
+        $scope         -> str,        // row_scope of the contact row it is issued to (C4b)
         $iat           -> time
     ).
     metadef notify_token_t: ($c -> notify_token_core_t, $s -> crypto_signature).
@@ -121,6 +121,8 @@ library a2a_notifications loads libraries
         $wire_id       -> str,       // sender-stamped, "" tolerated
         $recipient_cid -> global_id,
         $sender_cid    -> global_id, // envelope $from (signature-authenticated; informational)
+        $identity      -> str,       // the recipient identity the wake is for (C4b, from the scope)
+        $from_name     -> str,       // the sender identity (C4b, from the scope)
         $payload       -> str,       // OPAQUE to the protocol (any payload; service reads it)
         $date          -> time
     ).
@@ -147,18 +149,18 @@ library a2a_notifications loads libraries
 
     // ---- service half: per-sender scoped token maps ---------------------------
     // notify_sender_tokens[recipient][sender]: scoped token minted by issue_tokens
-    // (E8 idempotent — re-issue keeps existing token; scope == _str sender).
+    // (E8 idempotent — re-issue keeps existing token; scope == the row scope).
     // The ONLY token store — registration carries no token.
-    notify_sender_tokens is (global_id ->> (global_id ->> notify_token_t)) = (,).
+    notify_sender_tokens is (global_id ->> (str ->> notify_token_t)) = (,).
     // notify_sender_muted[recipient][sender]: receive-mute flag set by
     // set_sender_muted. Stores FALSE when muted; ABSENT = enabled.
-    notify_sender_muted  is (global_id ->> (global_id ->> bool)) = (,).
+    notify_sender_muted  is (global_id ->> (str ->> bool)) = (,).
 
     // ---- client half: mirror of the per-sender tokens from the last confirm
     // my_notify_contact_tokens[service][sender]: the scoped token the service
     // returned for that sender in the confirm_registration; replaced wholesale
     // from $sender_tokens in each confirm (the confirm is the source of truth).
-    my_notify_contact_tokens is (global_id ->> (global_id ->> notify_token_t)) = (,).
+    my_notify_contact_tokens is (global_id ->> (str ->> notify_token_t)) = (,).
 
     hidden
     {
@@ -180,8 +182,8 @@ library a2a_notifications loads libraries
         //   down; the daemon may purge that recipient's log.
         on_unregistered is (any -> transaction::action::type[]) = fn (_: any) -> transaction::action::type[] { abort "on_unregistered hook is unset in a2a_notifications (call a2a_notifications::init)." when TRUE. return []. }
         // on_notify_registration ($service_cid, $registration -> my_registration_t,
-        //   $sender_tokens -> (global_id ->> notify_token_t),
-        //   $sender_muted -> (global_id ->> bool)):
+        //   $sender_tokens -> (str ->> notify_token_t),
+        //   $sender_muted -> (str ->> bool)):
         //   CLIENT side — a confirm landed; the host surfaces $vapid_pub so the
         //   browser can create/refresh its WebPush subscription. $sender_tokens/
         //   $sender_muted are the full per-contact maps from the confirm so a
@@ -208,10 +210,28 @@ library a2a_notifications loads libraries
     fn _save_state (_) = (transaction::action::return_data ($kind -> $save_state)).
     fn _return_data (payload: any) = (transaction::action::return_data ($kind -> $data, $payload -> payload)).
 
+    // ---- per-row scope (C4b) ------------------------------------------------
+    // Notification tokens are owned by a CONTACT ROW (v3 §10.2, §14.3): the row of
+    // the recipient identity `recipient_name` with the sender identity
+    // `sender_name` on principal `sender_cid`. The scope string is unambiguous —
+    // decimal length prefixes, so no name content can make two rows share a scope —
+    // and is only ever built and compared through this fn, never parsed.
+    fn row_scope (sender_cid: global_id, sender_name: str, recipient_name: str) -> str
+    {
+        return (_str sender_cid) + ":" + (_str (_strlen sender_name)) + ":" + sender_name + ":" + (_str (_strlen recipient_name)) + ":" + recipient_name.
+    }
+    // The scope of one of MY rows, seen from my side as the RECIPIENT of that
+    // contact's notifications: the contact (peer cid, remote name) sends, my
+    // identity receives.
+    fn my_row_scope (identity: str, contact_ref: str) -> str
+    {
+        key = a2a_messaging::resolve_contact identity contact_ref.
+        return row_scope (key $peer) (key $remote) identity.
+    }
+
     // ---- service-side helpers ----------------------------------------------
 
-    // Mint a per-contact token for one (recipient, sender) pair: scope is
-    // always _str of the sender cid the token is issued to. Detached signature
+    // Mint a per-row token for one (recipient, row scope) pair. Detached signature
     // over _value_id. The CALLER stores
     // the notify_sender_tokens slot + index entry.
     fn mint_notify_token_scoped (recipient: global_id, scope: str) -> notify_token_t
@@ -237,9 +257,9 @@ library a2a_notifications loads libraries
     {
         reg = notify_registrations recipient.
         abort "No registration to confirm." when reg == NIL.
-        sender_tokens_map is (global_id ->> notify_token_t) = (,).
+        sender_tokens_map is (str ->> notify_token_t) = (,).
         if (notify_sender_tokens recipient) != NIL { sender_tokens_map -> (notify_sender_tokens recipient)?. }
-        sender_muted_map is (global_id ->> bool) = (,).
+        sender_muted_map is (str ->> bool) = (,).
         if (notify_sender_muted recipient) != NIL { sender_muted_map -> (notify_sender_muted recipient)?. }
         return [
             encrypted_channel::send_encrypted_tx recipient (
@@ -344,7 +364,7 @@ library a2a_notifications loads libraries
     // $contact present → rotate ONLY that sender's slot; $contact NIL →
     // rotate ALL scoped slots (panic button). Recovery path for a leaked token
     // or wholesale reset.
-    trn notify_rotate_token _:($service -> service_ref: str, $contact -> contact_ref: str+)
+    trn notify_rotate_token _:($service -> service_ref: str, $identity -> identity: str+, $contact -> contact_ref: str+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
@@ -355,8 +375,12 @@ library a2a_notifications loads libraries
         // Resolve the optional $contact before entering the execute_transaction lambda
         // (resolve_contact reads state; resolving inside the callback is not needed).
         // sender_id NIL → rotate-all path on the service; non-NIL → per-sender path.
-        sender_id is global_id+ = NIL.
-        if contact_ref != NIL { sender_id -> a2a_messaging::resolve_peer (contact_ref?). }
+        sender_id is str+ = NIL.
+        if contact_ref != NIL
+        {
+            abort "notify_rotate_token needs $identity with $contact." when identity == NIL.
+            sender_id -> my_row_scope (identity?) (contact_ref?).
+        }
 
         return encrypted_channel::execute_transaction target_id (fn (_) -> transaction::results::type {
             // Build $targ: $sender present → service picks per-sender path;
@@ -378,11 +402,12 @@ library a2a_notifications loads libraries
     // $muted TRUE → block; FALSE → unblock (delete entry — absent = enabled).
     // Runtime-only: no token change, no re-index. Service re-confirms so alice's state
     // mirror stays coherent. $contact is the sender's global_id (cid string accepted by SDK).
-    trn notify_set_sender_muted _:($service -> service_ref: str, $contact -> contact_id: global_id, $muted -> muted: bool)
+    trn notify_set_sender_muted _:($service -> service_ref: str, $identity -> identity: str, $contact -> contact_ref: str, $muted -> muted: bool)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
         target_id = a2a_messaging::resolve_peer service_ref.
+        contact_id = my_row_scope identity contact_ref.
         abort "No notification registration with that service." when (my_notify_registrations target_id) == NIL.
 
         return encrypted_channel::execute_transaction target_id (fn (_) -> transaction::results::type {
@@ -401,11 +426,13 @@ library a2a_notifications loads libraries
     // re-mint (revoke-without-replace). Service deletes each sender's
     // index entry and notify_sender_tokens slot; posts against those token_ids abort at
     // step 3 (index lookup). Empty list / unknown-sender slots: tolerated (E4/E8).
-    trn notify_revoke_contact_tokens _:($service -> service_ref: str, $contacts -> contacts: global_id[])
+    trn notify_revoke_contact_tokens _:($service -> service_ref: str, $identity -> identity: str, $contacts -> contact_refs: str[])
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
         target_id = a2a_messaging::resolve_peer service_ref.
+        contacts is str[] = [].
+        sc contact_refs -- ( -> cr) { contacts (_count contacts|) -> (my_row_scope identity cr). }
         abort "No notification registration with that service." when (my_notify_registrations target_id) == NIL.
 
         return encrypted_channel::execute_transaction target_id (fn (_) -> transaction::results::type {
@@ -474,16 +501,18 @@ library a2a_notifications loads libraries
     // list into batches automatically so callers never need to handle paging.
     // Re-issuing a contact the service already has a token for is idempotent (E8).
     // Requires an existing registration with the service.
-    trn notify_issue_tokens _:($service -> service_ref: str, $contacts -> contacts: global_id[])
+    trn notify_issue_tokens _:($service -> service_ref: str, $identity -> identity: str, $contacts -> contact_refs: str[])
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
         target_id = a2a_messaging::resolve_peer service_ref.
+        contacts is str[] = [].
+        sc contact_refs -- ( -> cr) { contacts (_count contacts|) -> (my_row_scope identity cr). }
         abort "No notification registration with that service." when (my_notify_registrations target_id) == NIL.
 
         return encrypted_channel::execute_transaction target_id (fn (_) -> transaction::results::type {
             // Page the contact list into batches of issue_max_senders.
-            batch is global_id[] = [].
+            batch is str[] = [].
             actions is transaction::action::type[] = [].
             sc contacts -- ( -> sender)
             {
@@ -515,12 +544,12 @@ library a2a_notifications loads libraries
     // my_notify_contact_tokens (i.e. a confirm after notify_issue_tokens has
     // landed). Distribution is out of protocol — it rides ordinary
     // send_message/send_file or the messenger's distribution engine.
-    fn build_notify_address (service_ref: str, contact_ref: str) -> bin
+    fn build_notify_address (service_ref: str, identity: str, contact_ref: str) -> bin
     {
         target_id = a2a_messaging::resolve_peer service_ref.
         reg = my_notify_registrations target_id.
         abort "No notification registration with that service." when reg == NIL.
-        contact_id = a2a_messaging::resolve_peer contact_ref.
+        contact_id = my_row_scope identity contact_ref.
         outer = my_notify_contact_tokens target_id.
         abort "No scoped token for that contact — call notify_issue_tokens first." when outer == NIL.
         tok = (outer?) contact_id.
@@ -534,9 +563,9 @@ library a2a_notifications loads libraries
         return _write addr.
     }
 
-    trn readonly export_notify_address _:($service -> service_ref: str, $contact -> contact_ref: str)
+    trn readonly export_notify_address _:($service -> service_ref: str, $identity -> identity: str, $contact -> contact_ref: str)
     {
-        blob = build_notify_address service_ref contact_ref.
+        blob = build_notify_address service_ref identity contact_ref.
         return ($blob -> blob, $service_cid -> (_str (a2a_messaging::resolve_peer service_ref))).
     }
 
@@ -562,29 +591,34 @@ library a2a_notifications loads libraries
 
     // Reusable fire-and-forget builder. The caller supplies wire_id so a post
     // produced by send_message carries that message's actual stable id.
-    fn notification_send_action (address_blob: bin, payload: str, wire_id: str) -> transaction::action::type
+    // $from_name: my sending identity; $to_name: the recipient identity the handout
+    // came from. The token must be scoped to exactly that row.
+    fn notification_send_action (address_blob: bin, payload: str, wire_id: str, from_name: str, to_name: str) -> transaction::action::type
     {
         addr = decode_notify_address address_blob.
         abort "Notification payload exceeds " + (_str payload_max_bytes) + " bytes." when (_strlen payload) > payload_max_bytes.
+        abort "Notify address is not scoped to this identity pair." when (addr $token $c $scope) != row_scope (_get_container_id()) from_name to_name.
         return transaction::action::send (addr $service_cid) (
             $name -> post_notification_tx,
             $targ -> (
-                $token   -> (addr $token),
-                $payload -> payload,
-                $wire_id -> wire_id,
+                $token     -> (addr $token),
+                $payload   -> payload,
+                $wire_id   -> wire_id,
+                $from_name -> from_name,
+                $to_name   -> to_name,
                 $pv -> a2a_versions::wire_version
             )
         ).
     }
 
-    trn send_notification _:($address -> address_blob: bin, $payload -> payload: str)
+    trn send_notification _:($address -> address_blob: bin, $payload -> payload: str, $identity -> identity: str, $to_name -> to_name: str)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
         wire_id = _str (_new_id "ours notification").
         addr = decode_notify_address address_blob.
         return transaction::success [
-            notification_send_action address_blob payload wire_id,
+            notification_send_action address_blob payload wire_id identity to_name,
             _return_data ($sent_to -> (addr $service_cid), $wire_id -> wire_id)
         ].
     }
@@ -675,7 +709,7 @@ library a2a_notifications loads libraries
     // SERVICE inbound: mint (or re-use) a scoped token for each requested sender
     // cid and return the current per-sender map in the confirm.
     //
-    //   $senders: global_id[]+  — non-empty, max issue_max_senders (batch cap).
+    //   $senders: str[]+ (row scopes)  — non-empty, max issue_max_senders (batch cap).
     //
     // Edge cases:
     //   E8: re-issue for an already-known sender keeps the existing token bytes
@@ -693,13 +727,13 @@ library a2a_notifications loads libraries
         recipient = current_transaction_info::get_external_envelope_or_abort() $from.
         abort "No notification registration for this sender." when (notify_registrations recipient) == NIL.
 
-        senders is global_id[] = (args $senders) safe (global_id[]).
+        senders is str[] = (args $senders) safe (str[]).
         abort "issue_tokens requires at least one sender ($senders must be non-empty — V11)." when (_count senders) == 0.
         abort "issue_tokens batch exceeds the " + (_str issue_max_senders) + "-sender cap — V12." when (_count senders) > issue_max_senders.
 
         // E8: load existing per-sender map for this recipient (may be empty on
         // the first call).
-        existing_map is (global_id ->> notify_token_t) = (,).
+        existing_map is (str ->> notify_token_t) = (,).
         if (notify_sender_tokens recipient) != NIL { existing_map -> (notify_sender_tokens recipient)?. }
 
         sc senders -- ( -> sender)
@@ -707,7 +741,7 @@ library a2a_notifications loads libraries
             // Only mint when there is no existing token for this sender.
             if (existing_map sender) == NIL
             {
-                token = mint_notify_token_scoped recipient (_str sender).
+                token = mint_notify_token_scoped recipient sender.
                 existing_map sender -> token.
                 notify_token_index (token $c $token_id) -> recipient.
             }
@@ -735,19 +769,19 @@ library a2a_notifications loads libraries
         existing = notify_registrations recipient.
         abort "No notification registration for this sender." when existing == NIL.
 
-        sender is global_id+ = NIL.
-        if (args $sender) != NIL { sender -> (args $sender) safe global_id. }
+        sender is str+ = NIL.
+        if (args $sender) != NIL { sender -> (args $sender) safe str. }
 
         if sender != NIL
         {
             // Per-sender path: rotate exactly one scoped token atomically.
             sender_cid = sender?.
-            existing_map is (global_id ->> notify_token_t) = (,).
+            existing_map is (str ->> notify_token_t) = (,).
             if (notify_sender_tokens recipient) != NIL { existing_map -> (notify_sender_tokens recipient)?. }
             old_tok = existing_map sender_cid.
             abort "No scoped token for this sender." when old_tok == NIL.
             delete notify_token_index (old_tok? $c $token_id).
-            new_tok = mint_notify_token_scoped recipient (_str sender_cid).
+            new_tok = mint_notify_token_scoped recipient sender_cid.
             existing_map sender_cid -> new_tok.
             notify_sender_tokens recipient -> existing_map.
             notify_token_index (new_tok $c $token_id) -> recipient.
@@ -760,9 +794,9 @@ library a2a_notifications loads libraries
             // no-op rotate; the confirm still replays the (empty) maps.
             if (notify_sender_tokens recipient) != NIL
             {
-                existing_map is (global_id ->> notify_token_t) = (,).
+                existing_map is (str ->> notify_token_t) = (,).
                 existing_map -> (notify_sender_tokens recipient)?.
-                sender_keys is global_id[] = [].
+                sender_keys is str[] = [].
                 sc existing_map -- (s -> _) { sender_keys (_count sender_keys|) -> s. }
                 sc sender_keys -- ( -> s)
                 {
@@ -770,7 +804,7 @@ library a2a_notifications loads libraries
                     if old_tok != NIL
                     {
                         delete notify_token_index (old_tok? $c $token_id).
-                        new_tok = mint_notify_token_scoped recipient (_str s).
+                        new_tok = mint_notify_token_scoped recipient s.
                         existing_map s -> new_tok.
                         notify_token_index (new_tok $c $token_id) -> recipient.
                     }
@@ -798,10 +832,10 @@ library a2a_notifications loads libraries
         recipient = current_transaction_info::get_external_envelope_or_abort() $from.
         abort "No notification registration for this sender." when (notify_registrations recipient) == NIL.
 
-        sender = (args $sender) safe global_id.
+        sender = (args $sender) safe str.
         muted  = (args $muted)  safe bool.
 
-        inner is (global_id ->> bool) = (,).
+        inner is (str ->> bool) = (,).
         if (notify_sender_muted recipient) != NIL { inner -> (notify_sender_muted recipient)?. }
 
         if muted == TRUE
@@ -836,9 +870,9 @@ library a2a_notifications loads libraries
         recipient = current_transaction_info::get_external_envelope_or_abort() $from.
         abort "No notification registration for this sender." when (notify_registrations recipient) == NIL.
 
-        senders is global_id[] = (args $senders) safe (global_id[]).
+        senders is str[] = (args $senders) safe (str[]).
 
-        existing_map is (global_id ->> notify_token_t) = (,).
+        existing_map is (str ->> notify_token_t) = (,).
         if (notify_sender_tokens recipient) != NIL { existing_map -> (notify_sender_tokens recipient)?. }
 
         sc senders -- ( -> sender)
@@ -878,8 +912,8 @@ library a2a_notifications loads libraries
         // avoid mutation-while-iterating.
         if (notify_sender_tokens recipient) != NIL
         {
-            token_map is (global_id ->> notify_token_t) = (notify_sender_tokens recipient)?.
-            sender_keys is global_id[] = [].
+            token_map is (str ->> notify_token_t) = (notify_sender_tokens recipient)?.
+            sender_keys is str[] = [].
             sc token_map -- (s -> _) { sender_keys (_count sender_keys|) -> s. }
             sc sender_keys -- ( -> s)
             {
@@ -955,16 +989,21 @@ library a2a_notifications loads libraries
         // confirm is the single source of truth; re-confirms are idempotent
         // replays. The mute map is passed through to the hook so a consumer
         // (e.g. the messenger's distribution engine) can mirror it too.
-        sender_tokens_map is (global_id ->> notify_token_t) = (,).
+        // C4b (review #206): only scopes of rows I still hold are mirrored. A
+        // delayed confirm issued before a row's removal must not bring its token
+        // back; the service slot itself is revoked by the row-removed hook.
+        mine is (str ->> bool) = (,).
+        sc a2a_messaging::name_contacts -- (k -> _) { mine (row_scope (k $peer) (k $remote) (k $local)) -> TRUE. }
+        sender_tokens_map is (str ->> notify_token_t) = (,).
         if (args $sender_tokens) != NIL
         {
-            sender_tokens_map -> (args $sender_tokens) safe (global_id ->> notify_token_t).
+            sc ((args $sender_tokens) safe (str ->> notify_token_t)) -- (sc_ -> t) { if (mine sc_) != NIL { sender_tokens_map sc_ -> t. } }
         }
         my_notify_contact_tokens sender_id -> sender_tokens_map.
-        sender_muted_map is (global_id ->> bool) = (,).
+        sender_muted_map is (str ->> bool) = (,).
         if (args $sender_muted) != NIL
         {
-            sender_muted_map -> (args $sender_muted) safe (global_id ->> bool).
+            sc ((args $sender_muted) safe (str ->> bool)) -- (sc_ -> m) { if (mine sc_) != NIL { sender_muted_map sc_ -> m. } }
         }
 
         actions is transaction::action::type[] = [].
@@ -1011,22 +1050,25 @@ library a2a_notifications loads libraries
         reg = notify_registrations (token $c $recipient_cid).
         abort "No registration for the token's recipient." when reg == NIL.
 
-        // Sender binding (Q1 strict): envelope $from must equal the token's
-        // $scope. A token with any other scope — including the empty string —
-        // is not bound to this sender and dies here.
-        abort "Token is not bound to this sender." when (token $c $scope) != _str sender_id.
-        // Byte-equality vs notify_sender_tokens[recipient][sender]. Absent
-        // outer map or absent sender slot both abort (never-issued or revoked).
+        // Row binding (C4b): the token's $scope must be exactly the row of the
+        // signature-authenticated envelope $from with the claimed sender and
+        // recipient identity names. Any other scope dies here.
+        from_name = a2a_versions::opt_str (args $from_name) "".
+        to_name = a2a_versions::opt_str (args $to_name) "".
+        scope = row_scope sender_id from_name to_name.
+        abort "Token is not bound to this sender." when (token $c $scope) != scope.
+        // Byte-equality vs notify_sender_tokens[recipient][scope]. Absent
+        // outer map or absent slot both abort (never-issued or revoked).
         scoped_outer = notify_sender_tokens (token $c $recipient_cid).
         abort "Token is not bound to this sender." when scoped_outer == NIL.
-        scoped_tok_entry = (scoped_outer?) sender_id.
+        scoped_tok_entry = (scoped_outer?) scope.
         abort "Token is not bound to this sender." when scoped_tok_entry == NIL.
         abort "Presented token does not match the stored registration." when (_value_id token) != (_value_id scoped_tok_entry?).
         // Mute check: FALSE stored = muted; absent = enabled.
         muted_outer = notify_sender_muted (token $c $recipient_cid).
         if muted_outer != NIL
         {
-            muted_entry = muted_outer? sender_id.
+            muted_entry = muted_outer? scope.
             abort "Notifications from this sender are disabled." when muted_entry != NIL.
         }
 
@@ -1042,6 +1084,8 @@ library a2a_notifications loads libraries
             $wire_id       -> wire_id,
             $recipient_cid -> (token $c $recipient_cid),
             $sender_cid    -> sender_id,
+            $identity      -> to_name,
+            $from_name     -> from_name,
             $payload       -> payload,
             $date          -> (current_transaction_info::get_transaction_time())?
         ).
@@ -1111,15 +1155,15 @@ library a2a_notifications loads libraries
         // with the defaults (empty maps) in place — fixture test relies on this.
         if (data $notify_sender_tokens) != NIL
         {
-            notify_sender_tokens -> (data $notify_sender_tokens) safe (global_id ->> (global_id ->> notify_token_t)).
+            notify_sender_tokens -> (data $notify_sender_tokens) safe (global_id ->> (str ->> notify_token_t)).
         }
         if (data $notify_sender_muted) != NIL
         {
-            notify_sender_muted -> (data $notify_sender_muted) safe (global_id ->> (global_id ->> bool)).
+            notify_sender_muted -> (data $notify_sender_muted) safe (global_id ->> (str ->> bool)).
         }
         if (data $my_notify_contact_tokens) != NIL
         {
-            my_notify_contact_tokens -> (data $my_notify_contact_tokens) safe (global_id ->> (global_id ->> notify_token_t)).
+            my_notify_contact_tokens -> (data $my_notify_contact_tokens) safe (global_id ->> (str ->> notify_token_t)).
         }
         pending_notify_registers -> (,).
     }

@@ -8,8 +8,15 @@ operator can run) plus a `send_notification` transaction parallel to
 a push to the recipient's browser(s) — even while the recipient's own packet
 is offline.
 
-Tokens are **per-contact only**: every token is scoped to exactly one
-(recipient, sender) pair via `$scope == _str(sender_cid)`. There is no shared
+Tokens are **per contact row only** (v3 principal identities): every token is
+scoped to exactly one row — the recipient identity `recipient_name` and the
+sender identity `sender_name` on principal `sender_cid` — via
+`$scope == row_scope(sender_cid, sender_name, recipient_name)`, the
+length-prefixed string `_str(sender_cid) ":" len ":" sender_name ":" len ":"
+recipient_name`. Decimal length prefixes make the encoding unambiguous: no
+name content can make two rows share a scope, and the scope is only ever
+built and compared, never parsed. Two identities on one principal therefore
+hold two independent tokens, handouts and mute flags. There is no shared
 token, no unscoped fallback, and registration itself mints nothing — tokens
 come exclusively from `issue_tokens`.
 
@@ -37,8 +44,10 @@ control verbs**, so `control_auth_class`/`dispatch` are untouched).
   `post_notification` is accepted as a **bare signed send** from a packet the
   service has never met (no contact, no encrypted channel — the invite-leg
   precedent). The envelope `$from` is wrapper-verified by the send primitive
-  and MUST equal the token's `$scope` — a stolen handout is useless without
-  the named sender's signing key. `$from` is also recorded on the notification
+  and, with the post's claimed `$from_name`/`$to_name`, MUST rebuild the
+  token's `$scope` — a stolen handout is useless without the named sender's
+  signing key, and one row's handout cannot be used under another identity
+  name of the same principal. `$from` is also recorded on the notification
   (`$sender_cid`), giving per-relationship attribution.
 - **The service learns per-contact mute flags** (which of a recipient's
   contacts are muted). The service already sees `$sender_cid` on every post,
@@ -62,7 +71,7 @@ metadef notify_token_core_t: (
     $service_cid   -> global_id,  // the issuing service (binds token to one N)
     $recipient_cid -> global_id,  // whom it notifies
     $token_id      -> global_id,  // rotation/revocation handle
-    $scope         -> str,        // _str of the SENDER cid this token is issued to
+    $scope         -> str,        // row_scope of the contact row this token is issued to
     $iat           -> time
 ).
 metadef notify_token_t: ($c -> notify_token_core_t, $s -> crypto_signature).
@@ -108,7 +117,9 @@ metadef notification_t: (
     $notif_id      -> str,       // service-stamped — the mark_read handle
     $wire_id       -> str,       // sender-stamped, "" tolerated
     $recipient_cid -> global_id,
-    $sender_cid    -> global_id, // envelope $from (authenticated; == token $scope by validation)
+    $sender_cid    -> global_id, // envelope $from (authenticated; bound into $scope by validation)
+    $identity      -> str,       // the recipient identity (the post's $to_name)
+    $from_name     -> str,       // the sending identity (the post's $from_name)
     $payload       -> str,       // OPAQUE to the protocol; the service reads it
     $date          -> time
 ).
@@ -132,15 +143,15 @@ Inbound routing: every inbound name is **library-routed**
 |---|---|---|
 | `notify_register` | `$service -> str`, `$bindings -> webpush_binding_t[]+` | resolve the service via `a2a_messaging::resolve_contact`; encrypted send `register`; mark pending. `$bindings` NIL is valid (E11 — register first, bind after the browser subscribes). Registration mints NO token. |
 | `notify_update_bindings` | `$service -> str`, `$bindings -> webpush_binding_t[]` | must hold a registration; encrypted send `update_bindings` (**replace-all** semantics). |
-| `notify_issue_tokens` | `$service -> str`, `$contacts -> global_id[]` | must hold a registration; pages `$contacts` into batches of `issue_max_senders`; one encrypted `issue_tokens` send per batch. |
-| `notify_rotate_token` | `$service -> str`, `$contact -> str+` | must hold a registration. `$contact` present → resolve via `resolve_contact`, encrypted send `rotate_token ($sender)` (rotate ONE contact's token). `$contact` NIL → `rotate_token` with empty targ (rotate-ALL panic button). Marks pending. |
-| `notify_set_sender_muted` | `$service -> str`, `$contact -> global_id`, `$muted -> bool` | must hold a registration; encrypted send `set_sender_muted ($sender, $muted)`. Runtime-only toggle — no token change, no redistribution. |
-| `notify_revoke_contact_tokens` | `$service -> str`, `$contacts -> global_id[]` | must hold a registration; encrypted send `revoke_sender_tokens ($senders)` (delete-without-remint — the contact-removal path). |
+| `notify_issue_tokens` | `$service -> str`, `$identity -> str`, `$contacts -> str[]` | each contact ref resolves to a row of `$identity` (`resolve_contact`; abort `NO_SUCH_CONTACT`/`AMBIGUOUS_DESTINATION`) and is sent as its row scope; must hold a registration; pages `$contacts` into batches of `issue_max_senders`; one encrypted `issue_tokens` send per batch. |
+| `notify_rotate_token` | `$service -> str`, `$identity -> str+`, `$contact -> str+` | must hold a registration. `$contact` present (needs `$identity`) → resolve the row, encrypted send `rotate_token ($sender = row scope)` (rotate ONE row's token). `$contact` NIL → `rotate_token` with empty targ (rotate-ALL panic button). Marks pending. |
+| `notify_set_sender_muted` | `$service -> str`, `$identity -> str`, `$contact -> str`, `$muted -> bool` | must hold a registration; encrypted send `set_sender_muted ($sender = row scope, $muted)`. Runtime-only toggle — no token change, no redistribution. |
+| `notify_revoke_contact_tokens` | `$service -> str`, `$identity -> str`, `$contacts -> str[]` | must hold a registration; encrypted send `revoke_sender_tokens ($senders = row scopes)` (delete-without-remint). Contact-row removal does this automatically through the integration's row-removed middleware. |
 | `notify_unregister` | `$service -> str` | encrypted send `unregister`; clears the local registration + pending. |
 | `notify_mark_read` | `$service -> str`, `$notif_ids -> str[]+` | must hold a registration; encrypted send `mark_read`. ids `NIL` ⇒ **mark ALL read** (the on-open default). "Dismiss" == mark_read. |
-| `send_notification` | `$address -> bin`, `$payload -> str` | parse the handout (version == 1); abort oversize; stamp a `wire_id` (shared `_new_id` namespace); **ONE bare signed send** of `post_notification` to the blob's `$service_cid`; `_return_data ($sent_to, $wire_id)`. **No monitoring copy** (D-4) — the forced-monitoring contract covers *messages*. Fire-and-forget: no response leg. |
-| `export_notify_address` (readonly) | `$service -> str`, `$contact -> str` | the per-contact handout blob (`_write` of `notify_address_t` wrapping `my_notify_contact_tokens[service][contact]`). Aborts if no scoped token exists yet (`issue_tokens` first). Distribution rides ordinary messaging or the messenger's distribution engine. |
-| `confirm_registration` (INBOUND, external + encrypted) | vapid_pub, bindings, sender_tokens, sender_muted | `$from` must be a **pending or already-registered** service (E9 — an unsolicited confirm cannot plant a registration); stores `my_registration_t`; replaces `my_notify_contact_tokens[service]` **wholesale** from `$sender_tokens`; clears pending; fires `on_notify_registration` with the token AND mute maps. |
+| `send_notification` | `$address -> bin`, `$payload -> str`, `$identity -> str`, `$to_name -> str` | parse the handout (version == 1); abort oversize; abort `"Notify address is not scoped to this identity pair."` unless the token scope is `row_scope(my cid, $identity, $to_name)`; the post carries `$from_name = $identity` and `$to_name`; stamp a `wire_id` (shared `_new_id` namespace); **ONE bare signed send** of `post_notification` to the blob's `$service_cid`; `_return_data ($sent_to, $wire_id)`. **No monitoring copy** (D-4) — the forced-monitoring contract covers *messages*. Fire-and-forget: no response leg. |
+| `export_notify_address` (readonly) | `$service -> str`, `$identity -> str`, `$contact -> str` | the per-row handout blob (`_write` of `notify_address_t` wrapping `my_notify_contact_tokens[service][row scope]`). Aborts if no scoped token exists yet (`issue_tokens` first). Distribution rides ordinary messaging or the messenger's distribution engine. |
+| `confirm_registration` (INBOUND, external + encrypted) | vapid_pub, bindings, sender_tokens, sender_muted | `$from` must be a **pending or already-registered** service (E9 — an unsolicited confirm cannot plant a registration); stores `my_registration_t`; replaces `my_notify_contact_tokens[service]` **wholesale** from `$sender_tokens`, keeping only scopes of contact rows it still holds (a delayed confirm cannot resurrect a removed row's token; the same filter applies to the mute map handed to the hook); clears pending; fires `on_notify_registration` with the token AND mute maps. |
 
 ### Service half (a notifier packet)
 
@@ -154,7 +165,7 @@ shared gate pattern).
 | `set_vapid_public_key` | user-origin (host boot) | store the PUBLIC key echoed in every confirm. |
 | `register` | encrypted required | recipient = envelope `$from`; store a registration record (**mints NOTHING** — tokens come only from `issue_tokens`); reply `confirm_registration`. **Re-register is idempotent** (E8): existing scoped tokens untouched, bindings replaced only when provided, re-confirm either way. |
 | `update_bindings` | encrypted required | must be registered; replace bindings wholesale; re-confirm (idempotent). |
-| `issue_tokens` | encrypted required | `$senders -> global_id[]+` (non-empty, ≤ 256 — V11/V12). For each sender: existing scoped token → **kept** (idempotent, E8); else `mint_notify_token_scoped recipient (_str sender)`, store in `notify_sender_tokens[recipient][sender]`, index `token_id → recipient`. Re-confirms with the full maps. |
+| `issue_tokens` | encrypted required | `$senders -> str[]+` row scopes (non-empty, ≤ 256 — V11/V12). For each scope: existing scoped token → **kept** (idempotent, E8); else `mint_notify_token_scoped recipient scope`, store in `notify_sender_tokens[recipient][sender]`, index `token_id → recipient`. Re-confirms with the full maps. |
 | `rotate_token` | encrypted required | `$sender` present → delete ONLY that sender's old `token_id` index entry, mint/store/index a fresh scoped token (abort `"No scoped token for this sender."` when the slot is absent). `$sender` absent → **rotate-all**: every scoped slot, two-pass (collect keys, then rotate). Old handouts die instantly (E4). Re-confirms. |
 | `set_sender_muted` | encrypted required | `$muted TRUE` → write a flag entry into `notify_sender_muted[recipient][sender]` (**present = muted**); `$muted FALSE` → delete the entry (**absent = enabled**, minimal state). No token change. Re-confirms. |
 | `revoke_sender_tokens` | encrypted required | for each sender: delete its scoped `token_id` from the index (posts abort at step 3 — E4) AND its `notify_sender_tokens` slot. **No re-mint.** Idempotent: unknown senders tolerated. Re-confirms. |
@@ -170,12 +181,13 @@ shared gate pattern).
    `$c $recipient_cid` — rotation/revocation/unregister removed entries, so
    **revocation is a state lookup**, not a signature question. Additionally
    `notify_registrations ($c $recipient_cid)` must exist.
-4. **Sender binding:** envelope `$from` must satisfy
-   `$scope == _str($from)` — abort **`"Token is not bound to this sender."`**
-   A token with any other scope (including the empty string) dies here.
-   (Binding is evaluated before byte-equality: mufl cannot reverse
-   `_str(sender_id)` back to a `global_id`, so the bound identity comes from
-   the envelope; observably equivalent to checking equality first.)
+4. **Row binding:** with the envelope `$from` and the post's `$from_name` /
+   `$to_name` (absent = `""`), `$scope == row_scope($from, $from_name, $to_name)`
+   — abort **`"Token is not bound to this sender."`** A token with any other
+   scope (another principal, another identity name of the same principal, or
+   the empty string) dies here. (Binding is evaluated before byte-equality:
+   the scope is never parsed, so the bound row comes from the envelope and the
+   claimed names; observably equivalent to checking equality first.)
 5. **Byte-equality** against the stored scoped token:
    `_value_id (presented) == _value_id (notify_sender_tokens[recipient][sender])`
    — absent outer map / absent sender slot abort
@@ -252,12 +264,12 @@ contains **no secret material by construction**.
 | E11 | registration with zero bindings | valid — logged, nothing pushed, bindings added later. |
 | E12 | WebPush endpoint 404/410/5xx | daemon logs and continues (binding auto-prune is a later enhancement). |
 | E13 | daemon restart | packet state restores via the export/import helpers; the log is the daemon's own file; in-flight posts lost at most once (fire-and-forget contract). |
-| E14 | `$from` spoofing concern | `$from` is wrapper-verified by the send primitive (not forge-able by payload manipulation) and is **authorization-grade**: it must equal the token's `$scope` (validation step 4). |
+| E14 | `$from` spoofing concern | `$from` is wrapper-verified by the send primitive (not forge-able by payload manipulation) and is **authorization-grade**: with the claimed names it must rebuild the token's `$scope` (validation step 4). |
 | E15 | consumers compiled without this library | unaffected — inbound names are library-routed and never sent to them. |
-| V1 | `issue_tokens` for a cid that is not the recipient's contact | Token is minted (the service cannot and must not know the recipient's contact set; any cid R names is eligible). Harmless orphan; cleaned by rotate-all or `revoke_sender_tokens`. |
-| V2 | Contact removed after their scoped token was issued | Host fires `notify_revoke_contact_tokens [cid]` (best-effort). If that call never lands (service unreachable), the orphan token remains valid only for posts from that specific sender cid (sender binding). Rotate-all clears stragglers. |
+| V1 | `issue_tokens` for a scope that is not one of the recipient's rows | The client wrapper refuses refs that name no row of `$identity` (`NO_SUCH_CONTACT`). A raw `issue_tokens` is still minted (the service cannot and must not know the recipient's contact set; any scope R names is eligible). Harmless orphan; cleaned by rotate-all or `revoke_sender_tokens`. |
+| V2 | Contact row removed after its scoped token was issued | The integration's row-removed middleware drops the row's stored handout and its client mirror entry (if present) and sends `revoke_sender_tokens [row scope]` to every registered service that is still a contact — independent of the mirror, since a lost confirm (V5) can leave a minted slot unmirrored (best-effort, in the removal transaction; revocation is idempotent). If that never lands (service unreachable), the orphan token remains valid only for posts from that row (row binding); other rows on the same principal are unaffected. Rotate-all clears stragglers. |
 | V3 | `post_notification` from a muted sender | Aborts at step 6; nothing stored or pushed; invisible to the sender (no reply leg). |
-| V4 | Token presented with `$from ≠ $scope` | Aborts at step 4 (`"Token is not bound to this sender."`); logged by the daemon via the existing inbound-rejected path. |
+| V4 | Token presented by another principal or under another identity name (`row_scope($from, $from_name, $to_name) ≠ $scope`) | Aborts at step 4 (`"Token is not bound to this sender."`); logged by the daemon via the existing inbound-rejected path. |
 | V5 | Confirm lost after `issue_tokens` | Client re-calls `issue_tokens` — idempotent (existing tokens kept, E8). Re-confirm replays the full per-sender map. |
 | V6 | Distribution while a contact is degraded (no peer address document) | The messenger engine skips that contact; its ledger entry stays dirty; retried when the address document returns. |
 | V7 | A peer that ignores the handout's `$gen` field | Stores the blob (shape-identical), never acks; the engine's retry cap stops resends. Posting still works — the scoped token is valid for posts from its cid. |
@@ -288,3 +300,11 @@ shared (unscoped) token model was removed entirely — `registration_t` /
 nothing, `export_notify_address` is per-contact, and `retire_shared` (which
 never shipped) does not exist. There are no deployed v1-notifications clients;
 consumers are (re)built against 0.4. See `release-notes/0.4.md`.
+
+**Principal identities (v3).** Token ownership moves from the sender principal
+to the contact row: scopes are `row_scope` strings, every client operation
+names `$identity` and resolves `$contact` to a row, `send_notification` takes
+`$identity`/`$to_name`, posts carry `$from_name`/`$to_name`, `notification_t`
+gains `$identity`/`$from_name`, and handouts travel with their row names. A
+pre-v3 `_str(cid)` token never matches a row scope, so old handouts fail
+closed at the row binding; recipients re-issue per row.

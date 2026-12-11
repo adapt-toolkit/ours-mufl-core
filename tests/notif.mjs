@@ -73,15 +73,22 @@ async function main() {
   CUR = 'N2-post';
   console.log('\n=== N2 post happy path ===');
   const nbob = mk('nbob'); await mkPacket(nbob, 'seed-nbob'); await sleep(1000); // NEVER a contact of nsvc
-  // Per-contact only: alice asks the service to mint nbob's scoped token first,
-  // then exports nbob's handout from her contact-token mirror (nbob is not a
-  // contact of alice, so the qa probe stands in for export_notify_address).
-  await mutate(alice, '::a2a_notifications::notify_issue_tokens', { service: 'svc', contacts: [nbob.cid] });
+  // C4b: tokens belong to a contact ROW, so Alice and Bob become ordinary
+  // messaging contacts first (rows self<->self). Alice asks the service to mint
+  // the row's scoped token, then exports Bob's handout from her contact-token
+  // mirror (the qa probe reads the mirror by row scope).
+  {
+    const im = await mutate(alice, '::a2a_messaging::generate_invite', { identity: 'self', name: 'Bob' });
+    const iblob = Buffer.from(im.Reduce('invite').GetBinary());
+    await mutate(nbob, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(nbob, iblob), name: 'alice' });
+    await sleep(5000);
+  }
+  await mutate(alice, '::a2a_notifications::notify_issue_tokens', { service: 'svc', identity: 'self', contacts: [nbob.cid] });
   await sleep(2500);
   const naddr = Buffer.from(ro(alice, '::actor::qa_export_contact_notify_address',
                               { service: nsvc.cid, sender: nbob.cid }).Reduce('blob').GetBinary());
   await mutate(nbob, '::a2a_notifications::send_notification',
-               { address: binv(nbob, naddr), payload: 'hello, wake up' });
+               { identity: 'self', to_name: 'self', address: binv(nbob, naddr), payload: 'hello, wake up' });
   await sleep(2500);
   const n2s = nst(nsvc);
   ok(/hello, wake up/.test(n2s), `service hook received the payload`);
@@ -91,16 +98,9 @@ async function main() {
   // ---------- NI1 core-owned handout + post-send middleware ----------
   CUR = 'NI1-core-integration';
   console.log('\n=== NI1 core-owned notification integration ===');
-  // Alice and Bob become ordinary messaging contacts. Alice's scoped handout
-  // above is already bound to (recipient=Alice, scope=Bob).
-  {
-    const im = await mutate(alice, '::a2a_messaging::generate_invite', { identity: 'self', name: 'Bob' });
-    const iblob = Buffer.from(im.Reduce('invite').GetBinary());
-    await mutate(nbob, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(nbob, iblob), name: 'alice' });
-    await sleep(5000);
-  }
+  // Alice's scoped handout above is bound to (recipient=Alice, row self@Bob->self).
   await mutate(alice, '::a2a_notification_integration::send_notify_address',
-    { service: 'svc', contact: nbob.cid });
+    { service: 'svc', identity: 'self', contact: nbob.cid });
   await sleep(2000);
   ok(new RegExp(alice.cid).test(ro(nbob, '::actor::qa_notify_addr_store', undefined).Visualize()),
     `new library route validates and stores Alice's handout on Bob`);
@@ -121,7 +121,7 @@ async function main() {
   // A NIL handout is the mute/delete signal. It must suppress only the wake,
   // never the accepted message.
   await mutate(alice, '::a2a_notification_integration::delete_notify_address',
-    { contact: nbob.cid });
+    { identity: 'self', contact: nbob.cid });
   await sleep(1500);
   const ni1MutedBefore = nst(nsvc);
   await mutate(nbob, '::a2a_messaging::send_message',
@@ -150,7 +150,7 @@ async function main() {
   // ---------- N3 token rejection matrix + E9 (zero state change each) ----------
   CUR = 'N3-rejections';
   console.log('\n=== N3 rejection matrix ===');
-  for (const mode of ['flip_recipient', 'fake_token_id', 'foreign_service', 'flip_scope']) {
+  for (const mode of ['flip_recipient', 'fake_token_id', 'foreign_service', 'flip_scope', 'flip_iat']) {
     const before = nst(nsvc);
     await mutate(nbob, '::actor::qa_post_tampered', { address: binv(nbob, naddr), mode });
     await sleep(2000);
@@ -168,7 +168,7 @@ async function main() {
   await mutate(alice, '::actor::qa_send_notify_address',
     { target: neve.cid, address: binv(alice, naddr), legacy: false });
   await sleep(2000);
-  ok(neve.rejects.slice(neveRejectsBeforeBinding).some((x) => /scoped to this sender/.test(x)) &&
+  ok(neve.rejects.slice(neveRejectsBeforeBinding).some((x) => /scoped to this contact row/.test(x)) &&
      !new RegExp(alice.cid).test(ro(neve, '::actor::qa_notify_addr_store', undefined).Visualize()),
     `handout scoped to Bob is rejected when Alice sends it to Eve`);
   const aBefore = nst(alice);
@@ -183,7 +183,7 @@ async function main() {
   console.log('\n=== N8 oversize payload ===');
   const n8Before = nst(nsvc);
   const senderErr = await mutate(nbob, '::a2a_notifications::send_notification',
-    { address: binv(nbob, naddr), payload: 'x'.repeat(4001) }).then(() => null, (e) => e.message);
+    { identity: 'self', to_name: 'self', address: binv(nbob, naddr), payload: 'x'.repeat(4001) }).then(() => null, (e) => e.message);
   ok(senderErr !== null && /exceeds/.test(senderErr), `sender-side oversize payload aborts locally (${(senderErr || '').split('\n')[0]})`);
   await mutate(nbob, '::actor::qa_post_tampered', { address: binv(nbob, naddr), mode: 'oversize' });
   await sleep(2000);
@@ -200,11 +200,11 @@ async function main() {
   ok(!addr1.equals(addr2), `rotation minted a different token (handout bytes differ)`);
   const n4Before = nst(nsvc);
   await mutate(nbob, '::a2a_notifications::send_notification',
-               { address: binv(nbob, addr1), payload: 'stale-handout-ping' });
+               { identity: 'self', to_name: 'self', address: binv(nbob, addr1), payload: 'stale-handout-ping' });
   await sleep(2000);
   ok(nst(nsvc) === n4Before && !/stale-handout-ping/.test(nst(nsvc)), `old handout is rejected after rotation (E4)`);
   await mutate(nbob, '::a2a_notifications::send_notification',
-               { address: binv(nbob, addr2), payload: 'post-rotate-ping' });
+               { identity: 'self', to_name: 'self', address: binv(nbob, addr2), payload: 'post-rotate-ping' });
   await sleep(2000);
   ok(/post-rotate-ping/.test(nst(nsvc)), `new handout delivers after rotation`);
 
@@ -223,7 +223,7 @@ async function main() {
     `client contact-token mirror cleared on unregister (no stale-token source)`);
   const n5Before = nst(nsvc);
   await mutate(nbob, '::a2a_notifications::send_notification',
-               { address: binv(nbob, addr2), payload: 'post-unregister-ping' });
+               { identity: 'self', to_name: 'self', address: binv(nbob, addr2), payload: 'post-unregister-ping' });
   await sleep(2000);
   ok(nst(nsvc) === n5Before && !/post-unregister-ping/.test(nst(nsvc)), `post against a torn-down registration aborts, zero state change`);
 
@@ -234,12 +234,12 @@ async function main() {
   // AND re-issue nbob's scoped token before posting again.
   await mutate(alice, '::a2a_notifications::notify_register', { service: 'svc', bindings: null });
   await sleep(2500);
-  await mutate(alice, '::a2a_notifications::notify_issue_tokens', { service: 'svc', contacts: [nbob.cid] });
+  await mutate(alice, '::a2a_notifications::notify_issue_tokens', { service: 'svc', identity: 'self', contacts: [nbob.cid] });
   await sleep(2500);
   const addr3 = Buffer.from(ro(alice, '::actor::qa_export_contact_notify_address',
                                { service: nsvc.cid, sender: nbob.cid }).Reduce('blob').GetBinary());
-  await mutate(nbob, '::a2a_notifications::send_notification', { address: binv(nbob, addr3), payload: 'n6-one' });
-  await mutate(nbob, '::a2a_notifications::send_notification', { address: binv(nbob, addr3), payload: 'n6-two' });
+  await mutate(nbob, '::a2a_notifications::send_notification', { identity: 'self', to_name: 'self', address: binv(nbob, addr3), payload: 'n6-one' });
+  await mutate(nbob, '::a2a_notifications::send_notification', { identity: 'self', to_name: 'self', address: binv(nbob, addr3), payload: 'n6-two' });
   await sleep(2000);
   ok(/n6-one/.test(nst(nsvc)) && /n6-two/.test(nst(nsvc)), `two posts landed for the re-registered alice`);
   await mutate(alice, '::a2a_notifications::notify_mark_read', { service: 'svc', notif_ids: ['qa-notif-id-1'] });
@@ -316,7 +316,7 @@ async function main() {
   // alice is registered with nsvc (re-registered in N6, state carried through N7).
   // nbob and neve are never contacts of nsvc.
   await mutate(alice, '::a2a_notifications::notify_issue_tokens',
-    { service: 'svc', contacts: [nbob.cid, neve.cid] });
+    { service: 'svc', identity: 'self', contacts: [nbob.cid, neve.cid] });
   await sleep(3000);
   const n10Svc = nst2(nsvc);
   const n10Alice = nst2(alice);
@@ -353,7 +353,7 @@ async function main() {
   console.log('\n=== N11 idempotence ===');
   const n11Before = nst2(nsvc);
   await mutate(alice, '::a2a_notifications::notify_issue_tokens',
-    { service: 'svc', contacts: [nbob.cid] });
+    { service: 'svc', identity: 'self', contacts: [nbob.cid] });
   await sleep(3000);
   const n11After = nst2(nsvc);
   // Extract bob's token_id from before and after: they must be identical (byte-stable).
@@ -384,7 +384,7 @@ async function main() {
   const confirmsBefore12 = ro(alice, '::actor::qa_notify_state', undefined)
     .Reduce('regconfirm_log').Visualize();
   await mutate(alice, '::a2a_notifications::notify_issue_tokens',
-    { service: 'svc', contacts: Array(257).fill(nbob.cid) });
+    { service: 'svc', identity: 'self', contacts: Array(257).fill(nbob.cid) });
   await sleep(6000); // two service round-trips: 256 + 1
   const confirmsAfter12 = ro(alice, '::actor::qa_notify_state', undefined)
     .Reduce('regconfirm_log').Visualize();
@@ -398,16 +398,20 @@ async function main() {
   ok(/token_id/.test(nst2(alice)),
     `alice contact_tokens set after paged issue_tokens`);
 
-  // ---------- N13 non-contact cid mints anyway (V1) ----------
+  // ---------- N13 non-contact: client refuses; service still mints (V1) ----------
   CUR = 'N13-noncontact-mint';
   console.log('\n=== N13 non-contact cid mints (V1) ===');
-  // alice2.cid: a legitimate packet cid that is NOT a contact of either alice or nsvc.
-  // The service mints regardless (can't know R's contact set — V1).
-  await mutate(alice, '::a2a_notifications::notify_issue_tokens',
-    { service: 'svc', contacts: [alice2.cid] });
+  // C4b: tokens are per contact ROW, so the client refuses a ref that names no
+  // row of the identity. The service cannot know R's contact set (V1) and mints
+  // for any scope string it is handed.
+  const n13Err = await mutate(alice, '::a2a_notifications::notify_issue_tokens',
+    { service: 'svc', identity: 'self', contacts: [alice2.cid] }).then(() => null, (e) => e.message);
+  ok(n13Err !== null && /NO_SUCH_CONTACT/.test(n13Err), `client issue_tokens for a non-contact aborts NO_SUCH_CONTACT`);
+  await mutate(alice, '::actor::qa_issue_tokens_direct',
+    { service: nsvc.cid, senders: [`${alice2.cid}:4:self:4:self`] });
   await sleep(3000);
   ok(new RegExp(alice2.cid).test(nst2(nsvc)),
-    `service mints scoped token for alice2.cid (never met by nsvc — V1 non-contact mint)`);
+    `service mints scoped token for an alice2.cid scope (never met by nsvc — V1 non-contact mint)`);
 
   // ---------- N14 zero-contact issue → abort (V11) ----------
   CUR = 'N14-zero-senders';
@@ -439,7 +443,7 @@ async function main() {
   await mutate(alice, '::a2a_notifications::notify_register', { service: 'svc', bindings: null });
   await sleep(2500);
   await mutate(alice, '::a2a_notifications::notify_issue_tokens',
-    { service: 'svc', contacts: [nbob.cid, neve.cid] });
+    { service: 'svc', identity: 'self', contacts: [nbob.cid, neve.cid] });
   await sleep(2500);
 
   // ---------- N16 export/import round-trip includes the three new maps ----------
@@ -477,7 +481,7 @@ async function main() {
   );
   const n17Before = nst(nsvc);
   await mutate(nbob, '::a2a_notifications::send_notification',
-               { address: binv(nbob, n17ScopedAddrBlob), payload: 'scoped-hello' });
+               { identity: 'self', to_name: 'self', address: binv(nbob, n17ScopedAddrBlob), payload: 'scoped-hello' });
   await sleep(2500);
   const n17After = nst(nsvc);
   ok(/scoped-hello/.test(n17After), `scoped token: nbob posts via scoped handout, hook fired`);
@@ -490,10 +494,17 @@ async function main() {
   CUR = 'N18-from-ne-scope';
   console.log('\n=== N18 sender binding mismatch ($from != $scope) ===');
   const n18Before = nst(nsvc);
-  // neve tries to post with nbob's scoped token — envelope $from == neve.cid, token.$scope == _str(nbob.cid).
-  await mutate(neve, '::a2a_notifications::send_notification',
-               { address: binv(neve, n17ScopedAddrBlob), payload: 'evil-neve' });
+  // neve tries to post with nbob's scoped token — envelope $from == neve.cid,
+  // token.$scope == row scope of nbob. The client refuses locally; the raw post
+  // (qa as_is) reaches the service and dies at the row binding check.
+  const n18Err = await mutate(neve, '::a2a_notifications::send_notification',
+               { identity: 'self', to_name: 'self', address: binv(neve, n17ScopedAddrBlob), payload: 'evil-neve' })
+    .then(() => null, (e) => e.message);
+  ok(n18Err !== null && /not scoped to this identity pair/.test(n18Err), `$from≠$scope: client send_notification refuses a foreign row's handout`);
+  const n18Rej = nsvc.rejects.length;
+  await mutate(neve, '::actor::qa_post_tampered', { address: binv(neve, n17ScopedAddrBlob), mode: 'as_is' });
   await sleep(2500);
+  ok(nsvc.rejects.slice(n18Rej).some((m) => /not bound to this sender/.test(m)), `$from≠$scope: raw post aborts at the service binding check`);
   ok(nst(nsvc) === n18Before, `$from≠$scope: service rejects (step 5 binding check), zero state change`);
   ok(!/evil-neve/.test(nst(nsvc)), `$from≠$scope: payload does not appear in log`);
 
@@ -505,7 +516,7 @@ async function main() {
     { recipient: alice.cid, sender: nbob.cid }).Reduce('token_id').Visualize();
   // Mute via the REAL service inbound (round-trip): alice tells nsvc to mute nbob.
   await mutate(alice, '::a2a_notifications::notify_set_sender_muted',
-    { service: 'svc', contact: nbob.cid, muted: true });
+    { service: 'svc', identity: 'self', contact: nbob.cid, muted: true });
   await sleep(2500);
   // Hook plumbing: the confirm's on_notify_registration hook carries the
   // $sender_muted map (the messenger engine's mirror feed) with nbob's entry.
@@ -514,16 +525,16 @@ async function main() {
     `confirm hook carries $sender_muted with nbob's entry after mute`);
   const n19Before = nst(nsvc);
   await mutate(nbob, '::a2a_notifications::send_notification',
-               { address: binv(nbob, n17ScopedAddrBlob), payload: 'muted-ping' });
+               { identity: 'self', to_name: 'self', address: binv(nbob, n17ScopedAddrBlob), payload: 'muted-ping' });
   await sleep(2500);
   ok(nst(nsvc) === n19Before, `muted: post from muted sender aborts (step 6), no hook fired, zero state change`);
   ok(!/muted-ping/.test(nst(nsvc)), `muted: payload does not appear in log`);
   // Unmute via the REAL service inbound ($muted FALSE → delete entry; absent = enabled).
   await mutate(alice, '::a2a_notifications::notify_set_sender_muted',
-    { service: 'svc', contact: nbob.cid, muted: false });
+    { service: 'svc', identity: 'self', contact: nbob.cid, muted: false });
   await sleep(2500);
   await mutate(nbob, '::a2a_notifications::send_notification',
-               { address: binv(nbob, n17ScopedAddrBlob), payload: 'unmuted-ping' });
+               { identity: 'self', to_name: 'self', address: binv(nbob, n17ScopedAddrBlob), payload: 'unmuted-ping' });
   await sleep(2500);
   ok(/unmuted-ping/.test(nst(nsvc)), `unmuted: same token delivers after mute cleared (no re-issue needed)`);
   // Unmute deletes the entry — the hook's mute-map feed no longer names nbob.
@@ -544,7 +555,7 @@ async function main() {
   await mutate(nsvc, '::actor::qa_notify_clear_sender_slot', { recipient: alice.cid, sender: nbob.cid });
   const n21Before = nst(nsvc);
   await mutate(nbob, '::a2a_notifications::send_notification',
-               { address: binv(nbob, n17ScopedAddrBlob), payload: 'absent-slot-ping' });
+               { identity: 'self', to_name: 'self', address: binv(nbob, n17ScopedAddrBlob), payload: 'absent-slot-ping' });
   await sleep(2500);
   ok(nst(nsvc) === n21Before, `absent slot: scoped post aborts at step 4, zero state change`);
   ok(!/absent-slot-ping/.test(nst(nsvc)), `absent slot: payload does not appear in log`);
@@ -559,7 +570,7 @@ async function main() {
   await mutate(alice, '::a2a_notifications::notify_register', { service: 'svc', bindings: null });
   await sleep(2500);
   await mutate(alice, '::a2a_notifications::notify_issue_tokens',
-    { service: 'svc', contacts: [neve.cid, nbob.cid] });
+    { service: 'svc', identity: 'self', contacts: [neve.cid, nbob.cid] });
   await sleep(2500);
   // Capture token_ids (qa_scoped_token_id reads notify_sender_tokens[alice][sender].$c.$token_id).
   const n23NeveTokId1 = ro(nsvc, '::actor::qa_scoped_token_id',
@@ -571,7 +582,7 @@ async function main() {
   // alice's contact 'Eve' — this covers export_notify_address end-to-end).
   const n23NeveBlob1 = Buffer.from(
     ro(alice, '::a2a_notifications::export_notify_address',
-       { service: 'svc', contact: 'Eve' }).Reduce('blob').GetBinary()
+       { service: 'svc', identity: 'self', contact: 'Eve' }).Reduce('blob').GetBinary()
   );
   const n23NbobBlob = Buffer.from(
     ro(alice, '::actor::qa_export_contact_notify_address',
@@ -579,7 +590,7 @@ async function main() {
   );
   // Per-sender rotate: rotate ONLY neve's token (contact = neve.cid).
   await mutate(alice, '::a2a_notifications::notify_rotate_token',
-    { service: 'svc', contact: neve.cid });
+    { service: 'svc', identity: 'self', contact: neve.cid });
   await sleep(2500);
   // neve's token_id must change; nbob's must be unchanged.
   const n23NeveTokId2 = ro(nsvc, '::actor::qa_scoped_token_id',
@@ -593,7 +604,7 @@ async function main() {
   // neve's OLD blob must abort at index lookup (old token_id deleted from notify_token_index).
   const n23Before = nst(nsvc);
   await mutate(neve, '::a2a_notifications::send_notification',
-               { address: binv(neve, n23NeveBlob1), payload: 'neve-old-token-ping' });
+               { identity: 'self', to_name: 'self', address: binv(neve, n23NeveBlob1), payload: 'neve-old-token-ping' });
   await sleep(2500);
   ok(nst(nsvc) === n23Before, `neve's old scoped blob aborts after per-sender rotate (zero state change)`);
   ok(!/neve-old-token-ping/.test(nst(nsvc)), `neve old payload absent`);
@@ -603,12 +614,12 @@ async function main() {
        { service: nsvc.cid, sender: neve.cid }).Reduce('blob').GetBinary()
   );
   await mutate(neve, '::a2a_notifications::send_notification',
-               { address: binv(neve, n23NeveBlob2), payload: 'neve-new-token-ping' });
+               { identity: 'self', to_name: 'self', address: binv(neve, n23NeveBlob2), payload: 'neve-new-token-ping' });
   await sleep(2500);
   ok(/neve-new-token-ping/.test(nst(nsvc)), `neve's new scoped blob delivers after per-sender rotation`);
   // nbob's blob is unchanged — must still deliver (only neve's token was rotated).
   await mutate(nbob, '::a2a_notifications::send_notification',
-               { address: binv(nbob, n23NbobBlob), payload: 'nbob-unrotated-ping' });
+               { identity: 'self', to_name: 'self', address: binv(nbob, n23NbobBlob), payload: 'nbob-unrotated-ping' });
   await sleep(2500);
   ok(/nbob-unrotated-ping/.test(nst(nsvc)), `nbob's token unaffected by neve's per-sender rotation`);
 
@@ -630,12 +641,12 @@ async function main() {
   // OLD neve and nbob scoped blobs must abort (old token_ids deleted from index).
   const n24Before = nst(nsvc);
   await mutate(neve, '::a2a_notifications::send_notification',
-               { address: binv(neve, n24NeveBlob1), payload: 'neve-rotate-all-old-ping' });
+               { identity: 'self', to_name: 'self', address: binv(neve, n24NeveBlob1), payload: 'neve-rotate-all-old-ping' });
   await sleep(2500);
   ok(nst(nsvc) === n24Before, `rotate-all: neve's old scoped blob aborts after rotate-all (zero state change)`);
   ok(!/neve-rotate-all-old-ping/.test(nst(nsvc)), `rotate-all: neve old payload absent`);
   await mutate(nbob, '::a2a_notifications::send_notification',
-               { address: binv(nbob, n24NbobBlob1), payload: 'nbob-rotate-all-old-ping' });
+               { identity: 'self', to_name: 'self', address: binv(nbob, n24NbobBlob1), payload: 'nbob-rotate-all-old-ping' });
   await sleep(2500);
   ok(nst(nsvc) === n24Before, `rotate-all: nbob's old scoped blob aborts after rotate-all (zero state change)`);
   ok(!/nbob-rotate-all-old-ping/.test(nst(nsvc)), `rotate-all: nbob old payload absent`);
@@ -649,11 +660,11 @@ async function main() {
        { service: nsvc.cid, sender: nbob.cid }).Reduce('blob').GetBinary()
   );
   await mutate(neve, '::a2a_notifications::send_notification',
-               { address: binv(neve, n24NeveBlob2), payload: 'neve-rotate-all-new-ping' });
+               { identity: 'self', to_name: 'self', address: binv(neve, n24NeveBlob2), payload: 'neve-rotate-all-new-ping' });
   await sleep(2500);
   ok(/neve-rotate-all-new-ping/.test(nst(nsvc)), `rotate-all: neve's new scoped blob delivers`);
   await mutate(nbob, '::a2a_notifications::send_notification',
-               { address: binv(nbob, n24NbobBlob2), payload: 'nbob-rotate-all-new-ping' });
+               { identity: 'self', to_name: 'self', address: binv(nbob, n24NbobBlob2), payload: 'nbob-rotate-all-new-ping' });
   await sleep(2500);
   ok(/nbob-rotate-all-new-ping/.test(nst(nsvc)), `rotate-all: nbob's new scoped blob delivers`);
   // The registration record itself carries no token — rotate-all must leave it
@@ -675,12 +686,12 @@ async function main() {
   );
   // Revoke neve's token (no re-mint): alice tells nsvc to delete neve's index entry + slot.
   await mutate(alice, '::a2a_notifications::notify_revoke_contact_tokens',
-    { service: 'svc', contacts: [neve.cid] });
+    { service: 'svc', identity: 'self', contacts: [neve.cid] });
   await sleep(2500);
   // neve's posts must abort (index entry deleted, slot gone, no re-mint).
   const n25Before = nst(nsvc);
   await mutate(neve, '::a2a_notifications::send_notification',
-               { address: binv(neve, n25NeveBlob), payload: 'revoked-neve-ping' });
+               { identity: 'self', to_name: 'self', address: binv(neve, n25NeveBlob), payload: 'revoked-neve-ping' });
   await sleep(2500);
   ok(nst(nsvc) === n25Before, `neve's posts abort after revoke (index gone, zero state change)`);
   ok(!/revoked-neve-ping/.test(nst(nsvc)), `revoked neve payload absent`);
@@ -690,14 +701,14 @@ async function main() {
     `neve absent from alice's contact_token mirror after revoke (confirm contains no neve re-mint)`);
   // nbob still delivers (unaffected by revoke of neve).
   await mutate(nbob, '::a2a_notifications::send_notification',
-               { address: binv(nbob, n25NbobBlob), payload: 'post-revoke-nbob-ping' });
+               { identity: 'self', to_name: 'self', address: binv(nbob, n25NbobBlob), payload: 'post-revoke-nbob-ping' });
   await sleep(2500);
   ok(/post-revoke-nbob-ping/.test(nst(nsvc)), `nbob unaffected by neve revoke, still delivers`);
   // Revoke of never-issued sender: no-op success (E4/E8 — delete of absent slot tolerated).
   const n25V2Before = nst2(nsvc);
   const n25RejBefore = nsvc.rejects.length;
   await mutate(alice, '::a2a_notifications::notify_revoke_contact_tokens',
-    { service: 'svc', contacts: [v1Fresh.cid] });
+    { service: 'svc', identity: 'self', contacts: ['svc'] });
   await sleep(2500);
   ok(nst2(nsvc) === n25V2Before,
     `revoke never-issued sender: no-op (E4/E8) — service v2 state unchanged`);
@@ -723,6 +734,173 @@ async function main() {
     `service gate: set_sender_muted from unregistered caller: zero service state change`);
   ok(nsvc.rejects.slice(n26RejBefore).some((m) => /No notification registration/i.test(m)),
     `service gate: set_sender_muted from unregistered caller aborts at registered-recipient gate`);
+
+  // ---------- N27 two rows on one principal (C4b per-row ownership) ----------
+  // Bob exposes a second identity 'work'; Alice then holds two rows on Bob's
+  // ONE principal: (self, bob, self) and (self, bob, work). Tokens, handouts,
+  // mutes and removal are per row; one row never borrows or kills the other's.
+  CUR = 'N27-two-rows';
+  console.log('\n=== N27 two rows on one principal ===');
+  await mutate(nbob, '::a2a_messaging::expose_identity', { name: 'work', type: 'agent' });
+  {
+    const im = await mutate(nbob, '::a2a_messaging::generate_invite', { identity: 'work', name: 'AliceW' });
+    const iblob = Buffer.from(im.Reduce('invite').GetBinary());
+    await mutate(alice, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(alice, iblob), name: 'BobWork' });
+    await sleep(5000);
+  }
+  const bSelf = `self@${nbob.cid}`; const bWork = `work@${nbob.cid}`;
+  await mutate(alice, '::a2a_notifications::notify_register', { service: 'svc', bindings: null });
+  await sleep(2500);
+  await mutate(alice, '::a2a_notifications::notify_issue_tokens',
+    { service: 'svc', identity: 'self', contacts: [bSelf, bWork] });
+  await sleep(3000);
+  const tid = (sn) => ro(nsvc, '::actor::qa_scoped_token_id',
+    { recipient: alice.cid, sender: nbob.cid, sender_name: sn }).Reduce('token_id').Visualize();
+  const n27Self1 = tid('self'); const n27Work1 = tid('work');
+  ok(n27Self1 !== '' && n27Work1 !== '' && n27Self1 !== n27Work1,
+    `two rows on one principal get two distinct scoped tokens`);
+  const exp = (c) => Buffer.from(ro(alice, '::a2a_notifications::export_notify_address',
+    { service: 'svc', identity: 'self', contact: c }).Reduce('blob').GetBinary());
+  const hSelf = exp(bSelf); const hWork = exp(bWork);
+  ok(!hSelf.equals(hWork), `per-row handouts differ`);
+  // Each row's handout posts only under its own sender identity name.
+  await mutate(nbob, '::a2a_notifications::send_notification',
+    { identity: 'work', to_name: 'self', address: binv(nbob, hWork), payload: 'n27-work-ping' });
+  await sleep(2500);
+  ok(/n27-work-ping/.test(nst(nsvc)), `work row posts with its own handout`);
+  { const v = nst(nsvc); const i = v.indexOf('n27-work-ping');
+    ok(/from_name/.test(v) && v.slice(Math.max(0, i - 400), i).includes('work'),
+      `posted notification records the sending identity name (work)`); }
+  const n27e1 = await mutate(nbob, '::a2a_notifications::send_notification',
+    { identity: 'self', to_name: 'self', address: binv(nbob, hWork), payload: 'n27-borrow' }).then(() => null, (e) => e.message);
+  ok(n27e1 !== null && /not scoped to this identity pair/.test(n27e1), `self row cannot send with the work row's handout (client)`);
+  for (const [h, fn, label] of [[hWork, 'self', 'work handout claiming self'], [hSelf, 'work', 'self handout claiming work']]) {
+    const before = nst(nsvc); const rj = nsvc.rejects.length;
+    await mutate(nbob, '::actor::qa_post_tampered', { address: binv(nbob, h), mode: 'as_is', from_name: fn });
+    await sleep(2000);
+    ok(nst(nsvc) === before && nsvc.rejects.slice(rj).some((m) => /not bound to this sender/.test(m)),
+      `service refuses another row's name (${label}), zero state change`);
+  }
+  // Mute ONE row; the other keeps delivering.
+  await mutate(alice, '::a2a_notifications::notify_set_sender_muted',
+    { service: 'svc', identity: 'self', contact: bWork, muted: true });
+  await sleep(2500);
+  const n27m = nst(nsvc);
+  await mutate(nbob, '::a2a_notifications::send_notification',
+    { identity: 'work', to_name: 'self', address: binv(nbob, hWork), payload: 'n27-muted-work' });
+  await mutate(nbob, '::a2a_notifications::send_notification',
+    { identity: 'self', to_name: 'self', address: binv(nbob, hSelf), payload: 'n27-self-while-work-muted' });
+  await sleep(2500);
+  ok(!/n27-muted-work/.test(nst(nsvc)), `muted work row: post dropped`);
+  ok(/n27-self-while-work-muted/.test(nst(nsvc)), `self row on the same principal still delivers while work is muted`);
+  await mutate(alice, '::a2a_notifications::notify_set_sender_muted',
+    { service: 'svc', identity: 'self', contact: bWork, muted: false });
+  await sleep(2500);
+  // Handouts: two stored rows on Bob; deleting one leaves the other.
+  await mutate(alice, '::a2a_notification_integration::send_notify_address', { service: 'svc', identity: 'self', contact: bSelf });
+  await mutate(alice, '::a2a_notification_integration::send_notify_address', { service: 'svc', identity: 'self', contact: bWork });
+  await sleep(2500);
+  const store = () => ro(nbob, '::actor::qa_notify_addr_store', undefined).Visualize();
+  // Store keys are rows (local = Bob's identity, peer = Alice, remote = Alice's identity).
+  const hasRow = (v, local) => new RegExp(`"local"\\s*->\\s*"${local}"`).test(v);
+  ok(hasRow(store(), 'work') && hasRow(store(), 'self'), `Bob stores one handout per row (self and work)`);
+  const storeCount = (v) => (v.match(/"local"\s*->/g) || []).length;
+  const n27c2 = storeCount(store());
+  await mutate(alice, '::a2a_notification_integration::delete_notify_address', { identity: 'self', contact: bWork });
+  await sleep(2000);
+  ok(storeCount(store()) === n27c2 - 1 && hasRow(store(), 'self'), `deleting the work row's handout leaves the self row's handout`);
+  // Removing one ROW revokes only that row's token at the service; removing a
+  // row drops only that row's stored handout.
+  await mutate(alice, '::a2a_notification_integration::send_notify_address', { service: 'svc', identity: 'self', contact: bWork });
+  await sleep(2500);
+  ok(hasRow(store(), 'work') && hasRow(store(), 'self'), `work handout re-stored before row removal`);
+  await mutate(alice, '::a2a_messaging::remove_contact', { identity: 'self', contact: bWork });
+  await sleep(3000);
+  // This unit does not advertise core.contact.removal, so no notice reaches Bob;
+  // Bob removing his own (work) row exercises the receiver-side row-removed hook.
+  await mutate(nbob, '::a2a_messaging::remove_contact', { identity: 'work', contact: alice.cid });
+  await sleep(1500);
+  ok(!hasRow(store(), 'work') && hasRow(store(), 'self'), `removing Bob's work row drops only that row's stored handout`);
+  const n27Self2 = tid('self');
+  const n27Work2 = await Promise.resolve().then(() => tid('work')).then((v) => v, () => '');
+  ok(n27Work2 === '', `removing the work row revokes its token at the service`);
+  ok(n27Self2 === n27Self1, `the self row's token survives the other row's removal`);
+  await mutate(nbob, '::a2a_notifications::send_notification',
+    { identity: 'self', to_name: 'self', address: binv(nbob, hSelf), payload: 'n27-self-after-remove' });
+  await sleep(2500);
+  ok(/n27-self-after-remove/.test(nst(nsvc)), `self row still delivers after the work row is removed`);
+  // Delimiter-bearing names: the length-prefixed scope never collides where a
+  // naive "sender:recipient" join would ("a:b"+"c" vs "a"+"b:c").
+  const rs = (sn, rn) => ro(alice, '::actor::qa_row_scope', { sender: nbob.cid, sender_name: sn, recipient_name: rn }).Reduce('scope').Visualize();
+  ok(rs('a:b', 'c') !== rs('a', 'b:c') && rs('1:a', 'b') !== rs('1', 'a:b') && rs('', 'x') !== rs('x', ''),
+    `delimiter-bearing names produce distinct row scopes`);
+
+  // ---------- N28 per-row rotation, lost-confirm removal, stale confirm, incoming notice ----------
+  CUR = 'N28-row-lifecycle';
+  console.log('\n=== N28 per-row rotate / lost-confirm removal / stale confirm / incoming notice ===');
+  {
+    const im = await mutate(nbob, '::a2a_messaging::generate_invite', { identity: 'work', name: 'AliceW2' });
+    await mutate(alice, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(alice, Buffer.from(im.Reduce('invite').GetBinary())), name: 'BobWork2' });
+    await sleep(5000);
+  }
+  await mutate(alice, '::a2a_notifications::notify_issue_tokens', { service: 'svc', identity: 'self', contacts: [bSelf, bWork] });
+  await sleep(3000);
+  const tidOr = (sn) => { try { return tid(sn); } catch { return ''; } };
+  const r28Self1 = tidOr('self'); const r28Work1 = tidOr('work');
+  ok(r28Self1 !== '' && r28Work1 !== '' && r28Self1 !== r28Work1, `N28 setup: both rows on one principal hold tokens`);
+  // Targeted rotation of ONE row of a principal leaves its other row alone.
+  await mutate(alice, '::a2a_notifications::notify_rotate_token', { service: 'svc', identity: 'self', contact: bWork });
+  await sleep(2500);
+  const r28Work2 = tidOr('work');
+  ok(r28Work2 !== '' && r28Work2 !== r28Work1 && tidOr('self') === r28Self1,
+    `rotating the work row changes only its token (self unchanged) on the same principal`);
+  const hWork2 = exp(bWork);
+  // Lost confirm: the service holds the work slot, Alice's mirror does not.
+  await mutate(alice, '::actor::qa_clear_client_mirror', { service: nsvc.cid, sender: nbob.cid, sender_name: 'work' });
+  const mirErr = await Promise.resolve().then(() => exp(bWork)).then(() => '', (e) => String(e.message || e));
+  ok(/No scoped token/.test(mirErr), `lost-confirm setup: Alice's mirror has no work entry while the service slot exists (${tidOr('work') !== ''})`);
+  await mutate(alice, '::a2a_messaging::remove_contact', { identity: 'self', contact: bWork });
+  await sleep(3000);
+  ok(tidOr('work') === '', `removing a row revokes its service slot even when the client mirror lacked it`);
+  ok(tidOr('self') === r28Self1, `the other row's slot survives`);
+  // A delayed full-map confirm that still names the removed row does not
+  // bring its token back into the mirror.
+  await mutate(nsvc, '::actor::qa_send_fake_confirm', { target: alice.cid, address: binv(nsvc, hWork2), vapid: 'VAPID_PUB_TEST' });
+  await sleep(2500);
+  const staleErr = await Promise.resolve().then(() => ro(alice, '::actor::qa_export_contact_notify_address',
+    { service: nsvc.cid, sender: nbob.cid, sender_name: 'work' })).then(() => '', (e) => String(e.message || e));
+  ok(/No token for this sender/.test(staleErr), `a stale confirm naming a removed row is not mirrored (${staleErr.split('\n')[0].slice(0, 80)})`);
+
+  // Incoming named removal notice: fresh pair with removal caps. P (recipient,
+  // registered with nsvc) holds two rows on Q; Q removes its work row, the
+  // notice drops P's matching row, and P's hook revokes only that row's slot.
+  const P = mk('np'); const Q = mk('nq');
+  await mkPacket(P, 'seed-n28-p'); await mkPacket(Q, 'seed-n28-q'); await sleep(1000);
+  await mutate(P, '::actor::qa_init_caps', { advertise: ['core.contact.removal'] });
+  await mutate(Q, '::actor::qa_init_caps', { advertise: ['core.contact.removal'] });
+  {
+    const im = await mutate(nsvc, '::a2a_messaging::generate_invite', { identity: 'self', name: 'P' });
+    await mutate(P, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(P, Buffer.from(im.Reduce('invite').GetBinary())), name: 'svc' });
+    await sleep(4500);
+  }
+  await mutate(Q, '::a2a_messaging::expose_identity', { name: 'work', type: 'agent' });
+  for (const qid of ['self', 'work']) {
+    const im = await mutate(Q, '::a2a_messaging::generate_invite', { identity: qid, name: `P-${qid}` });
+    await mutate(P, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(P, Buffer.from(im.Reduce('invite').GetBinary())), name: `Q-${qid}` });
+    await sleep(4500);
+  }
+  await mutate(P, '::a2a_notifications::notify_register', { service: 'svc', bindings: null });
+  await sleep(2500);
+  await mutate(P, '::a2a_notifications::notify_issue_tokens', { service: 'svc', identity: 'self', contacts: [`self@${Q.cid}`, `work@${Q.cid}`] });
+  await sleep(3000);
+  const ptid = (sn) => { try { return ro(nsvc, '::actor::qa_scoped_token_id', { recipient: P.cid, sender: Q.cid, sender_name: sn }).Reduce('token_id').Visualize(); } catch { return ''; } };
+  const pSelf1 = ptid('self');
+  ok(pSelf1 !== '' && ptid('work') !== '', `notice setup: P holds tokens for both of Q's rows`);
+  const qrm = await mutate(Q, '::a2a_messaging::remove_contact', { identity: 'work', contact: P.cid });
+  ok(isT(qrm.Reduce('notified').Visualize()), `Q's row removal sends a named notice`);
+  await sleep(4000);
+  ok(!/"name"->"Q-work"/.test(ro(P, '::a2a_messaging::list_contacts', { identity: 'self' }).Visualize()), `the incoming notice drops P's work row`);
+  ok(ptid('work') === '' && ptid('self') === pSelf1, `the incoming notice revokes only the removed row's slot at the service`);
 
   // ---------- V5 CAP-1 gate (deny only on positive evidence) ----------
   // Moved here from test.mjs: this exercises the a2a_notifications CLIENT

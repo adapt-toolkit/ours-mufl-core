@@ -173,6 +173,12 @@ application actor loads libraries
     }
 
     // ================= NOTIFICATION TEST PROBES =================
+    trn readonly qa_row_scope _:($sender -> s: global_id, $sender_name -> sn: str, $recipient_name -> rn: str)
+    {
+        return ($scope -> a2a_notifications::row_scope s sn rn).
+    }
+    // Probe row names default to the "self" identity on both sides.
+    fn qa_nm (n: str+) -> str { if n == NIL { return "self". } return n?. }
 
     // Deployed-peer compatibility shim: old senders still address ::actor::*;
     // state and validation are owned by the integration library.
@@ -183,16 +189,22 @@ application actor loads libraries
     }
     // Send either the new library-routed handout or the deployed ::actor::*
     // shape. Nullable address deletes the receiver's stored handout.
-    trn qa_send_notify_address _:($target -> tgt: global_id, $address -> blob: bin+, $legacy -> legacy: bool)
+    // C4b: the handout names its row; $from_name/$to_name default to "self"
+    // ($omit_names sends the pre-C4b nameless shape, which receivers ignore).
+    trn qa_send_notify_address _:($target -> tgt: global_id, $address -> blob: bin+, $legacy -> legacy: bool, $from_name -> fnm: str+, $to_name -> tnm: str+, $omit_names -> omit: bool+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
+        from_name is str = "self". if fnm != NIL { from_name -> fnm?. }
+        to_name is str = "self". if tnm != NIL { to_name -> tnm?. }
+        targ is any = ($address -> blob, $from_name -> from_name, $to_name -> to_name).
+        if omit != NIL && omit? { targ -> ($address -> blob). }
         return encrypted_channel::execute_transaction tgt (fn (_) -> transaction::results::type {
             tx_name is str = "::a2a_notification_integration::receive_notify_address".
             if legacy { tx_name -> "::actor::receive_notify_address". }
             return transaction::success [
                 encrypted_channel::send_encrypted_tx tgt (
                     $name -> tx_name,
-                    $targ -> ($address -> blob)
+                    $targ -> targ
                 ),
                 _return_data ($sent_to -> tgt)
             ].
@@ -231,12 +243,12 @@ application actor loads libraries
     // must appear as a key in notify_token_index; if the indexing line were removed
     // from handle_issue_tokens the token would exist in sender_tokens but be absent
     // from the index and the N10 assertion would fail.
-    trn readonly qa_scoped_token_id _:($recipient -> r: global_id, $sender -> s: global_id)
+    trn readonly qa_scoped_token_id _:($recipient -> r: global_id, $sender -> s: global_id, $sender_name -> sn: str+, $recipient_name -> rn: str+)
     {
         outer = a2a_notifications::notify_sender_tokens r.
         abort "No sender tokens for recipient." when outer == NIL.
         inner_map = outer?.
-        tok = inner_map s.
+        tok = inner_map (a2a_notifications::row_scope s (qa_nm sn) (qa_nm rn)).
         abort "No token for this sender." when tok == NIL.
         return ($token_id -> (tok? $c $token_id)).
     }
@@ -288,8 +300,13 @@ application actor loads libraries
     // the minted-by-me check), flip_scope ($scope flipped, id/recipient intact —
     // dies ONLY on the _value_id byte-equality), oversize (valid token, 4096-char
     // payload — dies on the service-side cap).
-    trn qa_post_tampered _:($address -> blob: bin, $mode -> mode: str)
+    // C4b: the post claims ($from_name, $to_name), default "self"/"self". Mode
+    // "as_is" forwards the token unmodified (bypasses send_notification's local
+    // scope check, so the SERVICE binding check is what is exercised).
+    trn qa_post_tampered _:($address -> blob: bin, $mode -> mode: str, $from_name -> fnm: str+, $to_name -> tnm: str+)
     {
+        from_name is str = "self". if fnm != NIL { from_name -> fnm?. }
+        to_name is str = "self". if tnm != NIL { to_name -> tnm?. }
         addr = (_read_or_abort blob) safe a2a_notifications::notify_address_t.
         token is a2a_notifications::notify_token_t = addr $token.
         old = token $c.
@@ -330,6 +347,17 @@ application actor loads libraries
             ).
             token -> ($c -> core, $s -> (token $s)).
         }
+        if mode == "flip_iat"
+        {
+            // Every checked field intact except $iat (re-stamped now, later than
+            // the mint): only the byte-equality against the STORED token rejects it.
+            core is a2a_notifications::notify_token_core_t = (
+                $version -> (old $version), $service_cid -> (old $service_cid),
+                $recipient_cid -> (old $recipient_cid),
+                $token_id -> (old $token_id), $scope -> (old $scope), $iat -> (current_transaction_info::get_transaction_time())?
+            ).
+            token -> ($c -> core, $s -> (token $s)).
+        }
         if mode == "oversize"
         {
             big is str = "x".
@@ -341,7 +369,7 @@ application actor loads libraries
         return transaction::success [
             transaction::action::send (addr $service_cid) (
                 $name -> "::a2a_notifications::post_notification",
-                $targ -> ($token -> token, $payload -> payload, $wire_id -> "qa-tamper")
+                $targ -> ($token -> token, $payload -> payload, $wire_id -> "qa-tamper", $from_name -> from_name, $to_name -> to_name)
             ),
             _return_data ($sent -> TRUE)
         ].
@@ -352,12 +380,12 @@ application actor loads libraries
     // Export a notify_address_t blob using a scoped (per-sender) token from
     // my_notify_contact_tokens[service][sender]. Lets a sender post via the
     // UNCHANGED send_notification trn using a scoped-token handout (N17).
-    trn readonly qa_export_contact_notify_address _:($service -> svc: global_id, $sender -> s: global_id)
+    trn readonly qa_export_contact_notify_address _:($service -> svc: global_id, $sender -> s: global_id, $sender_name -> sn: str+, $recipient_name -> rn: str+)
     {
         outer = a2a_notifications::my_notify_contact_tokens svc.
         abort "No contact tokens for this service." when outer == NIL.
         inner_map = outer?.
-        tok = inner_map s.
+        tok = inner_map (a2a_notifications::row_scope s (qa_nm sn) (qa_nm rn)).
         abort "No token for this sender." when tok == NIL.
         addr is a2a_notifications::notify_address_t = (
             $version      -> 1,
@@ -370,39 +398,74 @@ application actor loads libraries
 
     // Set mute: write FALSE (= muted per §4.1) into notify_sender_muted[recipient][sender].
     // Stand-in for set_sender_muted until that service inbound lands (a later task).
-    trn qa_notify_set_muted _:($recipient -> r: global_id, $sender -> s: global_id)
+    trn qa_notify_set_muted _:($recipient -> r: global_id, $sender -> s: global_id, $sender_name -> sn: str+, $recipient_name -> rn: str+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        inner is (global_id ->> bool) = (,).
+        inner is (str ->> bool) = (,).
         if (a2a_notifications::notify_sender_muted r) != NIL { inner -> (a2a_notifications::notify_sender_muted r)?. }
-        inner s -> FALSE.
+        inner (a2a_notifications::row_scope s (qa_nm sn) (qa_nm rn)) -> FALSE.
         a2a_notifications::notify_sender_muted r -> inner.
         return transaction::success [ _return_data ($muted -> TRUE), _save_state NIL ].
     }
 
     // Clear mute: delete the entry — absent = enabled per §7.
-    trn qa_notify_clear_muted _:($recipient -> r: global_id, $sender -> s: global_id)
+    trn qa_notify_clear_muted _:($recipient -> r: global_id, $sender -> s: global_id, $sender_name -> sn: str+, $recipient_name -> rn: str+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
+        sc_ = a2a_notifications::row_scope s (qa_nm sn) (qa_nm rn).
         if (a2a_notifications::notify_sender_muted r) != NIL
         {
-            inner is (global_id ->> bool) = (a2a_notifications::notify_sender_muted r)?.
-            if (inner s) != NIL { delete inner s. a2a_notifications::notify_sender_muted r -> inner. }
+            inner is (str ->> bool) = (a2a_notifications::notify_sender_muted r)?.
+            if (inner sc_) != NIL { delete inner sc_. a2a_notifications::notify_sender_muted r -> inner. }
         }
         return transaction::success [ _return_data ($cleared -> TRUE), _save_state NIL ].
     }
 
     // Clear sender slot: delete notify_sender_tokens[recipient][sender].
     // Used in N21 to create the absent-slot abort condition.
-    trn qa_notify_clear_sender_slot _:($recipient -> r: global_id, $sender -> s: global_id)
+    trn qa_notify_clear_sender_slot _:($recipient -> r: global_id, $sender -> s: global_id, $sender_name -> sn: str+, $recipient_name -> rn: str+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
+        sc_ = a2a_notifications::row_scope s (qa_nm sn) (qa_nm rn).
         if (a2a_notifications::notify_sender_tokens r) != NIL
         {
-            inner is (global_id ->> a2a_notifications::notify_token_t) = (a2a_notifications::notify_sender_tokens r)?.
-            if (inner s) != NIL { delete inner s. a2a_notifications::notify_sender_tokens r -> inner. }
+            inner is (str ->> a2a_notifications::notify_token_t) = (a2a_notifications::notify_sender_tokens r)?.
+            if (inner sc_) != NIL { delete inner sc_. a2a_notifications::notify_sender_tokens r -> inner. }
         }
         return transaction::success [ _return_data ($cleared -> TRUE), _save_state NIL ].
+    }
+
+    // C4b: drop one row's entry from the CLIENT mirror only (a lost confirm:
+    // the service holds the slot, the client never mirrored it).
+    trn qa_clear_client_mirror _:($service -> svc: global_id, $sender -> s: global_id, $sender_name -> sn: str+, $recipient_name -> rn: str+)
+    {
+        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
+        sc_ = a2a_notifications::row_scope s (qa_nm sn) (qa_nm rn).
+        if (a2a_notifications::my_notify_contact_tokens svc) != NIL
+        {
+            inner is (str ->> a2a_notifications::notify_token_t) = (a2a_notifications::my_notify_contact_tokens svc)?.
+            if (inner sc_) != NIL { delete inner sc_. a2a_notifications::my_notify_contact_tokens svc -> inner. }
+        }
+        return transaction::success [ _return_data ($cleared -> TRUE), _save_state NIL ].
+    }
+    trn qa_init_caps _:($advertise -> adv: str[])
+    {
+        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
+        a2a_capabilities::init (
+            $describe -> fn (_: any) -> a2a_capabilities::app_manifest_t
+            {
+                return ($version -> 1, $app_id -> "notif.actor", $name -> "actor",
+                        $description -> "", $monitoring_status -> "off", $capabilities -> (,)).
+            },
+            $supported -> [],
+            $handlers -> (,),
+            $on_unknown -> fn (_: any) -> transaction::action::type[] { return []. },
+            $authorizer -> NIL,
+            $on_advertise -> a2a_messaging::handle_capability_advertise,
+            $on_advertise_ack -> a2a_messaging::handle_capability_advertise_ack,
+            $advertise -> adv
+        ).
+        return transaction::success [ _return_data ($set -> TRUE) ].
     }
 
     // Return exactly the $sender_muted map the LAST on_notify_registration hook
@@ -419,14 +482,14 @@ application actor loads libraries
     // Send set_sender_muted directly to the service without going through the
     // client-side wrapper (bypasses the client's registration check). Used in N26
     // to probe the service-side registered-recipient gate.
-    trn qa_set_sender_muted_direct _:($service -> svc: global_id, $sender -> s: global_id, $muted -> m: bool)
+    trn qa_set_sender_muted_direct _:($service -> svc: global_id, $sender -> s: global_id, $muted -> m: bool, $sender_name -> sn: str+, $recipient_name -> rn: str+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
         return encrypted_channel::execute_transaction svc (fn (_) -> transaction::results::type {
             return transaction::success [
                 encrypted_channel::send_encrypted_tx svc (
                     $name -> "::a2a_notifications::set_sender_muted",
-                    $targ -> ($sender -> s, $muted -> m)
+                    $targ -> ($sender -> (a2a_notifications::row_scope s (qa_nm sn) (qa_nm rn)), $muted -> m)
                 ),
                 _return_data ($sent_to -> svc)
             ].
@@ -435,13 +498,22 @@ application actor loads libraries
 
     // E9: a well-formed confirm_registration over a REAL channel, from a contact
     // that is neither a pending nor a registered service of the target.
-    trn qa_send_fake_confirm _:($target -> target: global_id)
+    // C4b: $address (optional) replays that handout's token in $sender_tokens
+    // under its scope — a delayed full-map confirm naming a removed row.
+    trn qa_send_fake_confirm _:($target -> target: global_id, $address -> ablob: bin+, $vapid -> vp: str+)
     {
+        toks is (str ->> a2a_notifications::notify_token_t) = (,).
+        if ablob != NIL
+        {
+            addr = (_read_or_abort ablob?) safe a2a_notifications::notify_address_t.
+            toks (addr $token $c $scope) -> (addr $token).
+        }
+        vapid is str = "EVIL_VAPID". if vp != NIL { vapid -> vp?. }
         return encrypted_channel::execute_transaction target (fn (_) -> transaction::results::type {
             return transaction::success [
                 encrypted_channel::send_encrypted_tx target (
                     $name -> "::a2a_notifications::confirm_registration",
-                    $targ -> ($vapid_pub -> "EVIL_VAPID", $bindings -> NIL, $sender_tokens -> (,), $sender_muted -> (,))
+                    $targ -> ($vapid_pub -> vapid, $bindings -> NIL, $sender_tokens -> toks, $sender_muted -> (,))
                 ),
                 _return_data ($sent -> TRUE)
             ].
