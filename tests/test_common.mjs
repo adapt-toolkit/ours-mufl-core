@@ -19,7 +19,8 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Pure per-node state record.
 export function mk(name) {
-  return { name, pw: null, cid: '', pending: [], rejects: [], events: [], errEvents: [], contactEvents: [] };
+  return { name, pw: null, cid: '', pending: [], rejects: [], events: [], errEvents: [], contactEvents: [],
+           captureSaves: false, saves: 0, lastSaved: null, traceEvents: false, eventTrace: [] };
 }
 
 // Build a harness bound to one broker + unit dir. Returns the driver helpers,
@@ -36,6 +37,7 @@ export async function createHarness({ brokerUrl, unitDir, logTag = 't' }) {
       if (kind === 'notify_agent') {
         const ev = d.Reduce('payload').Reduce('event').Visualize();
         id.events.push(ev);
+        if (id.traceEvents) { try { id.eventTrace.push(d.Reduce('payload').Visualize().replace(/\s+/g, ' ').slice(0, 400)); } catch { /* best effort */ } }
         // Capture the full error-as-data payload for $protocol_error events
         // (Additions A/B assertions read code/message/context off it).
         // Contact registration events name both sides (local identity, remote
@@ -60,7 +62,16 @@ export async function createHarness({ brokerUrl, unitDir, logTag = 't' }) {
         }
         return;
       }
-      if (kind === 'save_state') return;
+      if (kind === 'save_state') {
+        // Opt-in durability capture (C4 review #191): count every save_state and
+        // keep the export_state snapshot a host would have persisted at that point
+        // (the SDK host serializes ::actor::export_state on this RET).
+        if (id.captureSaves) {
+          id.saves += 1;
+          id.lastSaved = Buffer.from(id.pw.packet.ExecuteTransaction(object_to_adapt_value({ name: '::actor::export_state', targ: undefined })).Serialize());
+        }
+        return;
+      }
       const p = id.pending.shift(); if (!p) return;
       clearTimeout(p.timer); p.resolve(d.Reduce('payload'));
     };
@@ -101,5 +112,17 @@ export async function createHarness({ brokerUrl, unitDir, logTag = 't' }) {
     if (expose) await mutate(id, '::a2a_messaging::expose_identity', { name: 'self', type: 'agent' });
   }
 
-  return { wrapper, UNIT_DIR, unitHash, mk, wire, mutate, ro, binv, mkPacket, sleep, log };
+  // Same-cid restart from a saved snapshot: tear the packet down, recreate it
+  // from the same seed (same cid), import the snapshot and commit the staged e2e
+  // sessions — what the SDK host's restoreIdentity does with state_data.bin.
+  async function restartFromSnapshot(id, seed, snapshot) {
+    wrapper.remove_packet(id.cid);
+    await sleep(500);
+    await mkPacket(id, seed, { expose: false });
+    await mutate(id, '::actor::import_state', id.pw.packet.ParseValue(new Uint8Array(snapshot)));
+    // The host's boot restore then validates and assigns the staged e2e sessions.
+    return mutate(id, '::a2a_messaging::commit_e2e_restore', undefined);
+  }
+
+  return { wrapper, UNIT_DIR, unitHash, mk, wire, mutate, ro, binv, mkPacket, restartFromSnapshot, sleep, log };
 }

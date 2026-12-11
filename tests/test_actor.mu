@@ -759,6 +759,38 @@ application actor loads libraries
             ].
         }).
     }
+    // C4 review #190: an authenticated e2e removal notice with chosen names
+    // (a notice naming a row the receiver does not hold).
+    trn qa_send_raw_e2e_removal _:($target -> tgt: global_id, $from_name -> fname: str, $to_name -> tname: str)
+    {
+        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
+        body is any = ($contact_removal -> TRUE, $reason -> "qa", $pv -> a2a_versions::wire_version, $from_name -> fname, $to_name -> tname).
+        epb = ((((a2a_messaging::peer_ads tgt)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
+        eenv = e2e::encrypt_to tgt (_write body) epb.
+        return transaction::success [
+            encrypted_channel::send_encrypted_tx tgt (
+                $name -> a2a_messaging::receive_e2e_message_tx,
+                $targ -> ( $e2e_envelope -> (eenv $e2e_envelope), $emsignature -> (eenv $emsignature) ) ),
+            _return_data ($sent -> TRUE),
+            _save_state NIL
+        ].
+    }
+    // C4 review #191: an e2e file with chosen names and wire id (dedup cells).
+    trn qa_send_raw_e2e_file _:($target -> tgt: global_id, $from_name -> fname: str, $to_name -> tname: str, $filename -> fn_: str, $wire_id -> wid: str)
+    {
+        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
+        body is any = ($filename -> fn_, $mime -> "text/plain", $data -> (_write "qa"), $wire_id -> wid, $reply_to -> NIL,
+                       $pv -> a2a_versions::wire_version, $from_name -> fname, $to_name -> tname).
+        epb = ((((a2a_messaging::peer_ads tgt)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
+        eenv = e2e::encrypt_to tgt (_write body) epb.
+        return transaction::success [
+            encrypted_channel::send_encrypted_tx tgt (
+                $name -> a2a_messaging::receive_e2e_file_tx,
+                $targ -> ( $e2e_envelope -> (eenv $e2e_envelope), $emsignature -> (eenv $emsignature) ) ),
+            _return_data ($sent -> TRUE),
+            _save_state NIL
+        ].
+    }
     // C4: a receipt with chosen names (correlation cells).
     trn qa_send_named_receipt _:($target -> tgt: global_id, $kind -> kind: str, $wire_ids -> wids: str[], $from_name -> fname: str, $to_name -> tname: str, $code -> code: str)
     {

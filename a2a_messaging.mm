@@ -3147,14 +3147,26 @@ library a2a_messaging loads libraries
             rex = contacts sender_id.
             if rex == NIL
             {
-                // Idempotent: already gone (or never a contact). Success, no writes.
-                return transaction::success [].
+                // Idempotent: already gone (or never a contact). No contact writes,
+                // but the decode above ADVANCED the ratchet — persist it.
+                return transaction::success [ _save_state NIL ].
             }
             e_from = opt_name (iv $from_name).
             e_to = opt_name (iv $to_name).
             if e_from != "" && e_to != ""
             {
-                return transaction::success (apply_named_removal_actions sender_id e_to e_from rm_reason "e2e").
+                // C4 review #190: a notice naming an absent row is a contact no-op,
+                // yet the decode above advanced the session that the sender's other
+                // rows still use — always persist it. A notice that leaves the peer
+                // known can also be the first proof of the migrated session, so the
+                // implicit-confirm promotion runs as on every other e2e path.
+                nacts is transaction::action::type[] = apply_named_removal_actions sender_id e_to e_from rm_reason "e2e".
+                if do_ic && (contacts sender_id) != NIL && (contact_migration sender_id) != NIL
+                {
+                    sc mig_e2e_promote_actions sender_id ((contact_migration sender_id)?) -- ( -> a) { nacts (_count nacts|) -> a. }
+                }
+                nacts (_count nacts|) -> _save_state NIL.
+                return transaction::success nacts.
             }
             rm_name = rex? $name.
             racts2 is transaction::action::type[] = apply_peer_removal_actions sender_id.

@@ -1347,6 +1347,78 @@ async function main() {
     await sleep(2500);
     ok(/c4-w-retained/.test(unackedOf(B, A.cid)), 'RC: a receipt naming another operation does not clear the retention for that wire id');
 
+    // Same wire id, two valid named operations (C4 review #191). A holds two
+    // rows on B (planner, reviewer). Dedup is keyed by the named operation, so the
+    // same wire id addressed to the other row is a distinct delivery, while an
+    // exact duplicate is delivered once and re-acked with its own names.
+    CUR = 'C4 dedup-names';
+    await mutate(A, '::a2a_messaging::expose_identity', { name: 'reviewer', type: 'agent' });
+    {
+      const g = await mutate(B, '::a2a_messaging::generate_invite', { identity: 'messenger' });
+      await mutate(A, '::a2a_messaging::add_contact', { identity: 'reviewer', invite: binv(A, Buffer.from(g.Reduce('invite').GetBinary())) });
+      await sleep(4500);
+    }
+    const cnt = (v, re) => (v.match(re) || []).length;
+    const dupRcpt = (to) => cnt(receiptsOf(B).replace(/\s+/g, ''), new RegExp(`"from_name"->"${to}"[^)]*c4-w-dup|c4-w-dup[^)]*"from_name"->"${to}"`, 'g'));
+    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'messenger', to_name: 'planner', text: 'dup-to-planner', wire_id: 'c4-w-dup', e2e: true, named: true });
+    await sleep(2500);
+    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'messenger', to_name: 'reviewer', text: 'dup-to-reviewer', wire_id: 'c4-w-dup', e2e: true, named: true });
+    await sleep(2500);
+    ok(/dup-to-planner/.test(inboxOf(A)) && /dup-to-reviewer/.test(inboxOf(A)),
+      'DN: the same wire id to two different rows delivers both operations');
+    const rp1 = dupRcpt('planner'); const rr1 = dupRcpt('reviewer');
+    ok(rp1 >= 1 && rr1 >= 1, `DN: each operation is acked with its own names (planner=${rp1}, reviewer=${rr1})`);
+    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'messenger', to_name: 'planner', text: 'dup-to-planner', wire_id: 'c4-w-dup', e2e: true, named: true });
+    await sleep(2500);
+    ok(cnt(inboxOf(A), /dup-to-planner/g) === 1 && cnt(inboxOf(A), /dup-to-reviewer/g) === 1,
+      'DN: an exact duplicate is not delivered again');
+    ok(dupRcpt('planner') === rp1 + 1 && dupRcpt('reviewer') === rr1,
+      `DN: the exact duplicate is re-acked with its own names only (planner ${rp1}->${dupRcpt('planner')}, reviewer ${rr1}->${dupRcpt('reviewer')})`);
+
+    // File analogue: the shared delivered-dedup promise keyed by the named operation.
+    const filesOf = (id) => ro(id, '::actor::list_incoming_files', undefined).Visualize();
+    const fdupRcpt = (to) => cnt(receiptsOf(B).replace(/\s+/g, ''), new RegExp(`"from_name"->"${to}"[^)]*c4-wf-dup|c4-wf-dup[^)]*"from_name"->"${to}"`, 'g'));
+    await mutate(B, '::actor::qa_send_raw_e2e_file', { target: A.cid, from_name: 'messenger', to_name: 'planner', filename: 'fdup-planner.txt', wire_id: 'c4-wf-dup' });
+    await sleep(2500);
+    await mutate(B, '::actor::qa_send_raw_e2e_file', { target: A.cid, from_name: 'messenger', to_name: 'reviewer', filename: 'fdup-reviewer.txt', wire_id: 'c4-wf-dup' });
+    await sleep(2500);
+    ok(/fdup-planner/.test(filesOf(A)) && /fdup-reviewer/.test(filesOf(A)), 'DN: the same file wire id to two different rows delivers both files');
+    const fp1 = fdupRcpt('planner'); const fr1 = fdupRcpt('reviewer');
+    await mutate(B, '::actor::qa_send_raw_e2e_file', { target: A.cid, from_name: 'messenger', to_name: 'planner', filename: 'fdup-planner.txt', wire_id: 'c4-wf-dup' });
+    await sleep(2500);
+    ok(cnt(filesOf(A), /fdup-planner/g) === 1 && cnt(filesOf(A), /fdup-reviewer/g) === 1, 'DN: an exact duplicate file is not deposited again');
+    ok(fp1 >= 1 && fr1 >= 1 && fdupRcpt('planner') === fp1 + 1 && fdupRcpt('reviewer') === fr1,
+      `DN: the exact duplicate file is re-acked with its own names only (planner ${fp1}->${fdupRcpt('planner')}, reviewer ${fr1})`);
+
+    // An authenticated e2e notice naming a row B does not hold (C4 review #190):
+    // a contact no-op, but the decrypt advanced the session B's surviving rows use,
+    // so the transaction must save. Captured as the host would persist it, then a
+    // same-cid restart from that snapshot keeps the surviving rows working.
+    CUR = 'C4 noop-removal-durability';
+    B.captureSaves = true; B.saves = 0; B.lastSaved = null;
+    const rowsB0 = st(B).rows;
+    await mutate(A, '::actor::qa_send_raw_e2e_removal', { target: B.cid, from_name: 'ghost', to_name: 'messenger' });
+    await sleep(3000);
+    ok(st(B).rows === rowsB0 && st(B).c === 1, `NR0: a notice naming an absent row removes nothing (rows=${st(B).rows})`);
+    ok(B.saves >= 1, `NR0: the no-op removal transaction saves the advanced session (saves=${B.saves})`);
+    const liveB = Buffer.from(ro(B, '::actor::export_state', undefined).Serialize());
+    ok(B.lastSaved !== null && B.lastSaved.equals(liveB), 'NR0: the saved snapshot equals the live state after the notice (nothing left unsaved)');
+    B.captureSaves = false;
+    const snapB = B.lastSaved ?? liveB;
+    const cr = await h.restartFromSnapshot(B, 'c4-B-02', snapB);
+    ok(cr.Reduce('status').Visualize() === 'ok', `NR0: the snapshot's e2e sessions commit on restart (${cr.Reduce('status').Visualize()})`);
+    await sleep(1500);
+    ok(st(B).rows === rowsB0 && st(B).c === 1, 'NR0: the restarted receiver restores both rows from the snapshot');
+    const evR = B.events.length; B.traceEvents = true;
+    const ra = await mutate(A, '::a2a_messaging::send_message', { identity: 'planner', contact: 'messenger', text: 'c4-after-restart-a' });
+    await sleep(5000);
+    ok(/c4-after-restart-a/.test(inboxOf(B)) && !B.eventTrace.some((e) => /e2e_rekey|e2e_app_reject/.test(e)),
+      `NR0: after the restart, the surviving row receives on the restored session without a re-key (route=${ra.Reduce('route').Visualize()}, B events: ${B.events.slice(evR).join(',')})`);
+    B.traceEvents = false;
+    await mutate(B, '::a2a_messaging::send_message', { identity: 'messenger', contact: `reviewer@${A.cid}`, text: 'c4-after-restart-b' });
+    await sleep(3000);
+    ok(/c4-after-restart-b/.test(inboxOf(A)), 'NR0: after the restart, the receiver sends on the restored session');
+
     // legacy-box pair (no core.e2e -> unpinned -> legacy route): same inbound check
     CUR = 'C4 legacy-path';
     const L1 = mk('C4L1'); const L2 = mk('C4L2');
