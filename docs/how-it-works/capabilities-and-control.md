@@ -41,3 +41,25 @@ in `a2a_capabilities.mm` advertise wire features and carry no control verbs:
 | `cap_contact_removal` | `"core.contact.removal"` | Bilateral contact removal notice. |
 
 Use `has_capability` to test a peer's or your own manifest for an id.
+
+## Command catalogs, one per name
+
+Each local identity has its own command catalog (`set_self_command_catalog identity catalog`).
+A peer only ever sees the catalogs of the names that hold a contact row with it:
+
+- the invite legs carry the catalog of the inviting or redeeming name;
+- `reconcile_advertise` sends each peer one snapshot with the catalogs of the names it has
+  rows with, and the acknowledgement fingerprint covers exactly that per-peer map;
+- a peer's catalogs are stored per remote name (`get_contact_command_catalog peer remote`),
+  replaced exactly by each snapshot, and dropped with the last row that names them.
+
+`send_message` with kind `command` requires the addressed row's remote name to advertise a
+catalog.
+
+## Reserved `ours.link.*` dispatch
+
+A message of kind `command` whose body names a command starting with `ours.link.` (the SDK
+encodes a command as `{"command":"<name>",…}`) is accepted from a **known peer principal**
+even when no contact row exists for the name pair. It reaches the host hook flagged
+`$link -> TRUE`; the daemon interprets it, never the application's command handler. Any other
+command without a row is rejected with `not_a_contact` like any other message.

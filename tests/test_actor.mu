@@ -82,7 +82,8 @@ application actor loads libraries
                 if (arg $message_kind) != NIL { mk -> (arg $message_kind) safe a2a_protocol::message_kind_t. }
                 inbox (_count inbox|) -> ($sender -> sid, $text -> txt, $wire_id -> wid, $reply_wire -> rw, $message_kind -> mk,
                                           $identity -> ((arg $identity) safe str), $from_name -> ((arg $from_name) safe str),
-                                          $from_type -> ((arg $from_type) safe str), $sender_name -> ((arg $sender_name) safe str)).
+                                          $from_type -> ((arg $from_type) safe str), $sender_name -> ((arg $sender_name) safe str),
+                                          $link -> ((arg $link) == TRUE)).
                 return [ _notify_agent ($event -> $message_received), _save_state NIL ].
             },
             $on_message_sent -> fn (_: any) -> transaction::action::type[] { return []. },
@@ -456,10 +457,11 @@ application actor loads libraries
         return transaction::success [ _return_data ($set -> TRUE), _save_state NIL ].
     }
 
-    trn qa_set_command_catalog _:($catalog -> catalog: str+)
+    // C5: catalogs are per name; $identity defaults to "self".
+    trn qa_set_command_catalog _:($catalog -> catalog: str+, $identity -> identity: str+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        a2a_messaging::set_self_command_catalog catalog.
+        a2a_messaging::set_self_command_catalog (identity == NIL ?? "self" ; identity?) catalog.
         return transaction::success [ _return_data ($set -> TRUE), _save_state NIL ].
     }
 
@@ -485,17 +487,17 @@ application actor loads libraries
         return transaction::success [ _return_data ($cleared -> TRUE), _save_state NIL ].
     }
 
-    trn qa_set_contact_command_catalog _:($cid -> cid: global_id, $catalog -> catalog: str+)
+    trn qa_set_contact_command_catalog _:($cid -> cid: global_id, $catalog -> catalog: str+, $remote -> remote: str+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        a2a_messaging::learn_contact_command_catalog cid catalog.
+        a2a_messaging::learn_contact_command_catalog cid (remote == NIL ?? "self" ; remote?) catalog.
         return transaction::success [ _return_data ($set -> TRUE), _save_state NIL ].
     }
 
-    trn readonly qa_get_command_catalogs _:($cid -> cid: global_id)
+    trn readonly qa_get_command_catalogs _:($cid -> cid: global_id, $identity -> identity: str+, $remote -> remote: str+)
     {
-        return ($self -> (a2a_messaging::get_self_command_catalog NIL),
-                $contact -> (a2a_messaging::get_contact_command_catalog cid)).
+        return ($self -> (a2a_messaging::get_self_command_catalog (identity == NIL ?? "self" ; identity?)),
+                $contact -> (a2a_messaging::get_contact_command_catalog cid (remote == NIL ?? "self" ; remote?))).
     }
 
     // Typed test-only mint seam: compilation and transaction argument validation
@@ -788,6 +790,23 @@ application actor loads libraries
         return transaction::success [
             encrypted_channel::send_encrypted_tx tgt (
                 $name -> (surface == "file" ?? a2a_messaging::receive_e2e_file_tx ; a2a_messaging::receive_e2e_message_tx),
+                $targ -> ( $e2e_envelope -> (eenv $e2e_envelope), $emsignature -> (eenv $emsignature) ) ),
+            _return_data ($sent -> TRUE),
+            _save_state NIL
+        ].
+    }
+    // C5: a command with chosen names and body, sent over the real e2e message
+    // path WITHOUT the sender-side catalog/row gate (link-dispatch cells).
+    trn qa_send_raw_command _:($target -> tgt: global_id, $from_name -> fname: str, $to_name -> tname: str, $text -> txt: str, $wire_id -> wid: str)
+    {
+        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
+        body = ($text -> txt, $wire_id -> wid, $reply_to -> NIL, $pv -> a2a_versions::wire_version,
+                $message_kind -> a2a_protocol::message_kind_command, $from_name -> fname, $to_name -> tname).
+        epb = ((((a2a_messaging::peer_ads tgt)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
+        eenv = e2e::encrypt_to tgt (_write body) epb.
+        return transaction::success [
+            encrypted_channel::send_encrypted_tx tgt (
+                $name -> a2a_messaging::receive_e2e_message_tx,
                 $targ -> ( $e2e_envelope -> (eenv $e2e_envelope), $emsignature -> (eenv $emsignature) ) ),
             _return_data ($sent -> TRUE),
             _save_state NIL

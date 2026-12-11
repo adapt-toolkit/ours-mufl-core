@@ -138,10 +138,14 @@ library a2a_messaging loads libraries
     // guarded on import (pre-0.5 exports import unchanged).
     contact_pv is (global_id ->> int) = (,).
     contact_caps is (global_id ->> str[]) = (,).
-    // Wire-v10 command catalogs. JSON is validated and serialized by the SDK;
-    // core stores and forwards it opaquely under the enclosing payload limits.
-    self_command_catalog is a2a_protocol::command_catalog_json_t+ = NIL.
-    contact_command_catalog is (global_id ->> a2a_protocol::command_catalog_json_t) = (,).
+    // Command catalogs, one per name (C5). JSON is validated and serialized by
+    // the SDK; core stores and forwards it opaquely under the payload limits.
+    // Own catalogs are keyed by local identity name; a peer's catalogs by
+    // (peer principal, remote name). A peer only ever receives the catalogs of
+    // my names it holds a contact row with.
+    metadef contact_catalog_key_t: ($peer -> global_id, $remote -> str).
+    self_command_catalog is (str ->> a2a_protocol::command_catalog_json_t) = (,).
+    contact_command_catalog is (contact_catalog_key_t ->> a2a_protocol::command_catalog_json_t) = (,).
     // ACK-confirmed capability fingerprint per contact. A missing/stale entry
     // is retried by reconcile_advertise; v11 peers use the same ACK as positive
     // delivery proof for the additive command-catalog snapshot.
@@ -943,36 +947,70 @@ library a2a_messaging loads libraries
         if (_count caps|) != 0 { contact_caps cid -> caps. }
     }
 
-    fn set_self_command_catalog (catalog: a2a_protocol::command_catalog_json_t+) -> nil
+    // The catalog of ONE local name. A real change invalidates the capability
+    // delivery ledger (every peer is re-sent its per-name snapshot); an
+    // unchanged startup registration stays fully deduplicated.
+    fn set_self_command_catalog (identity: str, catalog: a2a_protocol::command_catalog_json_t+) -> nil
     {
-        // A real catalog change invalidates the shared capability-delivery
-        // ledger. Unchanged startup registration remains fully deduplicated.
-        if self_command_catalog != catalog { contact_advertised_caps -> (,). }
-        self_command_catalog -> catalog.
+        prev = self_command_catalog identity.
+        if prev == catalog { return NIL. }
+        if catalog == NIL { delete self_command_catalog identity. }
+        else { self_command_catalog identity -> catalog?. }
+        contact_advertised_caps -> (,).
     }
 
-    fn get_self_command_catalog (_) -> a2a_protocol::command_catalog_json_t+
+    fn get_self_command_catalog (identity: str) -> a2a_protocol::command_catalog_json_t+
     {
-        return self_command_catalog.
+        return self_command_catalog identity.
     }
 
-    fn get_contact_command_catalog (cid: global_id) -> a2a_protocol::command_catalog_json_t+
+    fn get_contact_command_catalog (cid: global_id, remote: str) -> a2a_protocol::command_catalog_json_t+
     {
-        return contact_command_catalog cid.
+        return contact_command_catalog ($peer -> cid, $remote -> remote).
     }
 
     // Call only after the surrounding contact/identity authentication gates.
-    // NIL is authoritative "no commands" and clears any previously learned
-    // catalog for the same authenticated peer.
-    fn learn_contact_command_catalog (cid: global_id, catalog: a2a_protocol::command_catalog_json_t+) -> nil
+    // NIL is authoritative "no commands" for that remote name and clears any
+    // previously learned catalog for it.
+    fn learn_contact_command_catalog (cid: global_id, remote: str, catalog: a2a_protocol::command_catalog_json_t+) -> nil
     {
+        key is contact_catalog_key_t = ($peer -> cid, $remote -> remote).
         if catalog == NIL
         {
-            if contact_command_catalog cid != NIL { delete contact_command_catalog cid. }
+            if contact_command_catalog key != NIL { delete contact_command_catalog key. }
             return NIL.
         }
-        contact_command_catalog cid -> catalog?.
+        contact_command_catalog key -> catalog?.
     }
+
+    fn forget_contact_command_catalogs (cid: global_id) -> nil
+    {
+        dead is contact_catalog_key_t[] = [].
+        sc contact_command_catalog -- (k -> ) ?? (k $peer) == cid { dead (_count dead|) -> k. }
+        sc dead -- ( -> k) { delete contact_command_catalog k. }
+    }
+
+    // A remote name's catalog goes with the last local row that names it.
+    fn drop_contact_command_catalog_if_unused (cid: global_id, remote: str) -> nil
+    {
+        sc name_contacts -- (k -> ) ?? (k $peer) == cid && (k $remote) == remote { return NIL. }
+        key is contact_catalog_key_t = ($peer -> cid, $remote -> remote).
+        if contact_command_catalog key != NIL { delete contact_command_catalog key. }
+    }
+
+    // The per-name catalogs one peer may see: those of my names that hold a
+    // contact row with it.
+    fn peer_command_catalogs (cid: global_id) -> (str ->> a2a_protocol::command_catalog_json_t)
+    {
+        m is (str ->> a2a_protocol::command_catalog_json_t) = (,).
+        sc name_contacts -- (k -> ) ?? (k $peer) == cid
+        {
+            c = self_command_catalog (k $local).
+            if c != NIL { m (k $local) -> c?. }
+        }
+        return m.
+    }
+
 
     fn fingerprint_caps (caps: str[]) -> str
     {
@@ -987,16 +1025,25 @@ library a2a_messaging loads libraries
         return fingerprint_caps (a2a_capabilities::self_cap_ids NIL).
     }
 
+    // Wire/ACK fingerprint of the caps + per-peer catalog snapshot.
+    fn peer_catalog_fingerprint (cid: global_id) -> str
+    {
+        return ((caps_fingerprint NIL) + "|") + (_str (_value_id (peer_command_catalogs cid))).
+    }
+
     fn receive_command_catalog_snapshot (args: any, cid: global_id, caps: str[], fp: str) -> nil
     {
         if (args $command_catalog_present) == TRUE
         {
-            catalog is a2a_protocol::command_catalog_json_t+ = NIL.
-            if (args $command_catalog) != NIL
-            { catalog -> (args $command_catalog) safe a2a_protocol::command_catalog_json_t. }
+            // Exact per-name replacement: names absent from the snapshot have no
+            // commands (removals propagate).
+            cats is (str ->> a2a_protocol::command_catalog_json_t) = (,).
+            if (args $command_catalogs) != NIL
+            { cats -> (args $command_catalogs) safe (str ->> a2a_protocol::command_catalog_json_t). }
             abort "Capability advertisement fingerprint mismatch."
-                when fp != ((fingerprint_caps caps) + "|") + (_str (_value_id catalog)).
-            learn_contact_command_catalog cid catalog.
+                when fp != ((fingerprint_caps caps) + "|") + (_str (_value_id cats)).
+            forget_contact_command_catalogs cid.
+            sc cats -- (remote -> c) { contact_command_catalog ($peer -> cid, $remote -> remote) -> c. }
             return NIL.
         }
         abort "Capability advertisement fingerprint mismatch." when fp != fingerprint_caps caps.
@@ -1380,7 +1427,7 @@ library a2a_messaging loads libraries
             $type -> local_type,
             $pv   -> a2a_versions::wire_version,
             $caps -> (a2a_capabilities::self_cap_ids NIL),
-            $command_catalog -> self_command_catalog
+            $command_catalog -> self_command_catalog identity
         ).
         data = _crypto_encrypt_message (kpr $secret_key) eph_pub_inviter payload.
 
@@ -1442,7 +1489,7 @@ library a2a_messaging loads libraries
         if requested_kind != NIL { message_kind -> requested_kind?. }
         // An advertised catalog is positive peer evidence for the v10 command
         // producer path. Absence fails closed before any queue entry or SEND.
-        abort "Contact does not advertise command support." when message_kind == a2a_protocol::message_kind_command && (contact_command_catalog target_id) == NIL.
+        abort "Contact does not advertise command support." when message_kind == a2a_protocol::message_kind_command && (contact_command_catalog ($peer -> target_id, $remote -> to_name)) == NIL.
         sent_date = (current_transaction_info::get_transaction_time())?.
         wire_id = _str (_new_id "ours message").
 
@@ -1569,7 +1616,7 @@ library a2a_messaging loads libraries
         if peer_ads target_id != NIL { delete peer_ads target_id. }
         if contact_pv target_id != NIL { delete contact_pv target_id. }
         if contact_caps target_id != NIL { delete contact_caps target_id. }
-        if contact_command_catalog target_id != NIL { delete contact_command_catalog target_id. }
+        forget_contact_command_catalogs target_id.
         if contact_advertised_caps target_id != NIL { delete contact_advertised_caps target_id. }
 
         // core 0.11 self-heal stores (review fix): unacked_e2e is EXPORTED plaintext —
@@ -1647,6 +1694,7 @@ library a2a_messaging loads libraries
         if old != NIL
         {
             delete name_contacts key.
+            drop_contact_command_catalog_if_unused peer (key $remote).
         }
         left is int = 0.
         relabel is str = "".
@@ -1679,6 +1727,7 @@ library a2a_messaging loads libraries
         if row == NIL { return []. }
         acts is transaction::action::type[] = [].
         delete name_contacts key.
+        drop_contact_command_catalog_if_unused sender_id from_name.
         left is int = 0.
         relabel is str = "".
         sc name_contacts -- (k -> r) ?? (k $peer) == sender_id
@@ -1747,6 +1796,7 @@ library a2a_messaging loads libraries
             return transaction::success [ _return_data ($removed -> FALSE, $name -> name) ].
         }
         delete exposed_identities name.
+        if (self_command_catalog name) != NIL { delete self_command_catalog name. }
         dead_invites is global_id[] = [].
         sc pending_invites -- (iid -> rec) ?? (rec $local) == name { dead_invites (_count dead_invites|) -> iid. }
         sc dead_invites -- ( -> iid)
@@ -1925,7 +1975,7 @@ library a2a_messaging loads libraries
         contact_name -> (reg $name).
         // Passive version learning (SPEC §3): dialect + piggybacked caps.
         learn_contact_version sender_id (narrowed $pv) (a2a_versions::sir_caps narrowed).
-        learn_contact_command_catalog sender_id (narrowed $command_catalog).
+        learn_contact_command_catalog sender_id joiner_identity (narrowed $command_catalog).
         peer_ads sender_id -> (vb $ad).
 
         // ---- core 0.13: consume iff ONE-TIME -------------------------------
@@ -1972,7 +2022,7 @@ library a2a_messaging loads libraries
             $type -> local_type,
             $pv   -> a2a_versions::wire_version,
             $caps -> (a2a_capabilities::self_cap_ids NIL),
-            $command_catalog -> self_command_catalog
+            $command_catalog -> self_command_catalog local_identity
         ).
         leg3_data = _crypto_encrypt_message (kpi $secret_key) epk_r leg3_payload.
         actions is transaction::action::type[] = [
@@ -2076,7 +2126,7 @@ library a2a_messaging loads libraries
         ).
         contact_name -> (reg $name).
         learn_contact_version sender_id (narrowed $pv) (a2a_versions::cin_caps narrowed).
-        learn_contact_command_catalog sender_id (narrowed $command_catalog).
+        learn_contact_command_catalog sender_id inviter_identity (narrowed $command_catalog).
         peer_ads sender_id -> (vb $ad).
         delete pending_redemptions attempt.
         delete pending_redemption_keys attempt.
@@ -2336,6 +2386,35 @@ library a2a_messaging loads libraries
         }
 
         actions is transaction::action::type[] = [].
+
+        // C5 reserved dispatch rule (spec §11.4): a command whose name starts with
+        // "ours.link." from a KNOWN peer principal reaches the host even without a
+        // contact row for the name pair, flagged $link -> TRUE. The daemon, never
+        // the application's command handler, interprets it (the target name may
+        // not even be exposed yet). The SDK serialises a command body as
+        // JSON.stringify({command, arguments}), so the name is the literal prefix.
+        if message_kind == a2a_protocol::message_kind_command && (contacts sender_id) != NIL
+           && (_str_find text "{\"command\":\"ours.link." 0) == 0
+        {
+            sc on_message_received (
+                $sender_id   -> sender_id,
+                $sender_name -> "",
+                $identity    -> in_to,
+                $from_name   -> in_from,
+                $from_type   -> "",
+                $text        -> text,
+                $date        -> msg_date,
+                $wire_id     -> wire_id,
+                $reply_to    -> reply_to,
+                $message_kind -> message_kind,
+                $link        -> TRUE
+            ) -- ( -> a) { actions (_count actions|) -> a. }
+            post_sid_l is bin+ = e2e::active_session_id sender_id.
+            if pre_sid != NIL && post_sid_l != NIL && (pre_sid?) != (post_sid_l?)
+            { sc redrive_unacked_actions sender_id -- ( -> a) { actions (_count actions|) -> a. } }
+            sc e2e_deliver_tail sender_id wire_id env_sid in_to in_from -- ( -> a) { actions (_count actions|) -> a. }
+            return transaction::success actions.
+        }
 
         // C4 inbound check BEFORE the hook. A rejection COMMITS: the decode above
         // advanced the ratchet, so the state is saved and the next valid message
@@ -2804,7 +2883,7 @@ library a2a_messaging loads libraries
         fp = (args $fingerprint) safe str.
         // A stale/replayed ACK cannot suppress a newer catalog snapshot: the
         // contact must echo the combined caps + catalog fingerprint.
-        expected is str = ((caps_fingerprint NIL) + "|") + (_str (_value_id self_command_catalog)).
+        expected is str = peer_catalog_fingerprint sender_id.
         if fp != expected { return transaction::success []. }
         contact_advertised_caps sender_id -> fp.
         return transaction::success [ _save_state NIL ].
@@ -2825,18 +2904,21 @@ library a2a_messaging loads libraries
         cap_n    is int = 0.
         // Per-contact ACK ledger: retry missing/stale peers on the next cadence,
         // but never re-spam a peer that confirmed this exact caps + catalog set.
-        catalog_fp = (cur_fp + "|") + (_str (_value_id self_command_catalog)).
-        sc contacts -- (cid -> ) ?? (contact_advertised_caps cid) != catalog_fp
+        sc contacts -- (cid -> )
         {
-            actions (_count actions|) -> encrypted_channel::send_encrypted_tx cid (
-                $name -> capability_advertise_tx,
-                $targ -> ($pv -> cur_pv,
-                          $caps -> (a2a_capabilities::self_cap_ids NIL),
-                          $fingerprint -> catalog_fp,
-                          $command_catalog -> self_command_catalog,
-                          $command_catalog_present -> TRUE)
-            ).
-            cap_n -> cap_n + 1.
+            catalog_fp = peer_catalog_fingerprint cid.
+            if (contact_advertised_caps cid) != catalog_fp
+            {
+                actions (_count actions|) -> encrypted_channel::send_encrypted_tx cid (
+                    $name -> capability_advertise_tx,
+                    $targ -> ($pv -> cur_pv,
+                              $caps -> (a2a_capabilities::self_cap_ids NIL),
+                              $fingerprint -> catalog_fp,
+                              $command_catalogs -> peer_command_catalogs cid,
+                              $command_catalog_present -> TRUE)
+                ).
+                cap_n -> cap_n + 1.
+            }
         }
         advertised_pv   -> cur_pv.
         advertised_caps -> cur_fp.
@@ -3078,11 +3160,11 @@ library a2a_messaging loads libraries
         }
         if (data $self_command_catalog) != NIL
         {
-            self_command_catalog -> (data $self_command_catalog) safe a2a_protocol::command_catalog_json_t.
+            self_command_catalog -> (data $self_command_catalog) safe (str ->> a2a_protocol::command_catalog_json_t).
         }
         if (data $contact_command_catalog) != NIL
         {
-            contact_command_catalog -> (data $contact_command_catalog) safe (global_id ->> a2a_protocol::command_catalog_json_t).
+            contact_command_catalog -> (data $contact_command_catalog) safe (contact_catalog_key_t ->> a2a_protocol::command_catalog_json_t).
         }
         // Contact rows. Every row must name an exposed identity and a peer that has
         // a peer-principal record; anything else is inconsistent state and aborts.

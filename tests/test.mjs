@@ -1058,6 +1058,70 @@ async function main() {
     ok(/"scanner"->"printer"/.test(ro(Y, '::a2a_messaging::list_exposed_identities', undefined).Visualize()), 'NE-2: a custom actor type imports verbatim');
   }
 
+  // ---------- C5 catalog-per-name + reserved ours.link.* dispatch ----------
+  CUR = 'C5 catalog-per-name';
+  console.log('\n=== C5 catalog-per-name: per-name catalogs, per-peer snapshots, link dispatch ===');
+  {
+    const fails = async (f) => { try { await f(); return ''; } catch (e) { return String(e?.message ?? e).split('\n')[0]; } };
+    const A = mk('CNA'); const B = mk('CNB');
+    await mkPacket(A, 'c5-cat-A-01'); await mkPacket(B, 'c5-cat-B-02'); await sleep(1200);
+    await mutate(A, '::actor::qa_init_caps', { advertise: [] });
+    await mutate(B, '::actor::qa_init_caps', { advertise: [] });
+    for (const n of ['planner', 'reviewer', 'loner']) await mutate(A, '::a2a_messaging::expose_identity', { name: n, type: 'agent' });
+    await mutate(B, '::a2a_messaging::expose_identity', { name: 'messenger', type: 'application' });
+    const pCat = '{"commands":[{"name":"plan.make","input_schema":{}}]}';
+    const lCat = '{"commands":[{"name":"loner.secret","input_schema":{}}]}';
+    await mutate(A, '::actor::qa_set_command_catalog', { identity: 'planner', catalog: pCat });
+    await mutate(A, '::actor::qa_set_command_catalog', { identity: 'loner', catalog: lCat });
+    for (const who of ['planner', 'reviewer']) {
+      const g = await mutate(A, '::a2a_messaging::generate_invite', { identity: who });
+      await mutate(B, '::a2a_messaging::add_contact', { identity: 'messenger', invite: binv(B, Buffer.from(g.Reduce('invite').GetBinary())) });
+      await sleep(4500);
+    }
+    const seen = (remote) => ro(B, '::actor::qa_get_command_catalogs', { cid: A.cid, identity: 'messenger', remote }).Visualize();
+    ok(/plan\.make/.test(seen('planner')) && !/plan\.make/.test(seen('reviewer')),
+      `catalog-per-name: the invite legs carry the inviting NAME's catalog only (planner has it, reviewer none)`);
+    ok(!/loner\.secret/.test(ro(B, '::actor::qa_export_core', undefined).Visualize()),
+      'catalog-per-name: a name with no row to the peer never reaches it');
+    let err = await fails(() => mutate(B, '::a2a_messaging::send_message',
+      { identity: 'messenger', contact: 'reviewer', text: '{"command":"plan.make","arguments":{}}', message_kind: 'command' }));
+    ok(/does not advertise command support/.test(err), `catalog-per-name: a command to reviewer validates against reviewer's (absent) catalog (${err.slice(0, 80)})`);
+    const okSend = await mutate(B, '::a2a_messaging::send_message',
+      { identity: 'messenger', contact: 'planner', text: '{"command":"plan.make","arguments":{}}', message_kind: 'command' });
+    ok(okSend.Reduce('wire_id').Visualize().length > 0, 'catalog-per-name: the same command to planner is accepted');
+
+    // Per-peer snapshot on change: reviewer gains a catalog; planner's stays.
+    await mutate(A, '::actor::qa_set_command_catalog', { identity: 'reviewer', catalog: '{"commands":[{"name":"rev.check","input_schema":{}}]}' });
+    const rc = await mutate(A, '::a2a_messaging::reconcile_advertise', {});
+    ok(+rc.Reduce('capability_advertised').Visualize() === 1, 'catalog-per-name: one snapshot per peer after a per-name change');
+    await sleep(2500);
+    ok(/rev\.check/.test(seen('reviewer')) && /plan\.make/.test(seen('planner')) && !/rev\.check/.test(seen('planner')),
+      'catalog-per-name: the snapshot replaces per name (reviewer learns rev.check, planner keeps plan.make)');
+    const rc2 = await mutate(A, '::a2a_messaging::reconcile_advertise', {});
+    ok(+rc2.Reduce('capability_advertised').Visualize() === 0, 'catalog-per-name: the per-peer ACK settles the snapshot');
+    await mutate(A, '::actor::qa_set_command_catalog', { identity: 'planner', catalog: null });
+    await mutate(A, '::a2a_messaging::reconcile_advertise', {});
+    await sleep(2500);
+    ok(!/plan\.make/.test(seen('planner')) && /rev\.check/.test(seen('reviewer')), 'catalog-per-name: removing one name\'s catalog propagates for that name only');
+
+    // link-command-without-contact
+    CUR = 'C5 link-command-without-contact';
+    const inboxA = () => ro(A, '::actor::list_incoming_messages', undefined).Visualize();
+    await mutate(B, '::actor::qa_send_raw_command', { target: A.cid, from_name: 'bot', to_name: 'loner',
+      text: '{"command":"ours.link.request","arguments":{"link_id":"L1"}}', wire_id: 'c5-link-1' });
+    await sleep(2500);
+    const ia = inboxA();
+    ok(/ours\.link\.request/.test(ia) && /"link"->true/.test(ia) && /"identity"->"loner"/.test(ia) && /"from_name"->"bot"/.test(ia),
+      'link-command-without-contact: an ours.link.request from a known peer reaches the host with $link:true, without a row');
+    const before = inboxA();
+    await mutate(B, '::actor::qa_send_raw_command', { target: A.cid, from_name: 'bot', to_name: 'loner',
+      text: '{"command":"plan.make","arguments":{}}', wire_id: 'c5-link-2' });
+    await sleep(2500);
+    ok(inboxA() === before, 'link-command-without-contact: any other command without a row is not delivered');
+    const rej = ro(B, '::actor::qa_receipts_log', undefined).Visualize();
+    ok(/c5-link-2/.test(rej) && /"code"->"not_a_contact"/.test(rej), 'link-command-without-contact: it is rejected with not_a_contact');
+  }
+
   // ---------- RM removed hierarchy / monitoring / introduction surfaces ----------
   // The identity hierarchy, monitoring, configuration, cluster and introduction
   // transactions were deleted (principal-identities C1). Each must be unroutable,
