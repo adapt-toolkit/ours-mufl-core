@@ -291,10 +291,10 @@ application actor loads libraries
         // full AD type here needlessly deepens meta-stage type reduction (AD-v2
         // embeds t_e2e_bundle) — the per-unit fuel budget is scarce (corpus split).
         foreign = _read_or_abort fad.
-        payload = _write ($ad -> foreign, $invite_id -> (inv $d)).
+        payload = _write ($ad -> foreign, $invite_id -> (inv $d), $name -> "Forger", $type -> "agent", $pv -> a2a_versions::wire_version, $caps -> []).
         data = _crypto_encrypt_message (kpr $secret_key) (inv $k) payload.
         return transaction::success [
-            transaction::action::send (inv $c) ($name -> "::a2a_messaging::submit_invite_response", $targ -> ($invite_id -> (inv $d), $epk -> (kpr $public_key), $v -> (inv $v), $data -> data)),
+            transaction::action::send (inv $c) ($name -> "::a2a_messaging::submit_invite_response", $targ -> ($invite_id -> (inv $d), $attempt -> (_new_id "qa attempt"), $epk -> (kpr $public_key), $v -> (inv $v), $data -> data)),
             _return_data ($sent -> TRUE)
         ].
     }
@@ -304,10 +304,10 @@ application actor loads libraries
         kpr = _crypto_construct_encryption_keypair (inv $v).
         my_ad = address_document::get_my_address_document().
         forged = ($version -> (my_ad $version), $identity -> (my_ad $identity), $authorizations -> (,)).   // untyped: embedded as $ad -> any, verified downstream (fuel budget)
-        payload = _write ($ad -> forged, $invite_id -> (inv $d)).
+        payload = _write ($ad -> forged, $invite_id -> (inv $d), $name -> "Forger", $type -> "agent", $pv -> a2a_versions::wire_version, $caps -> []).
         data = _crypto_encrypt_message (kpr $secret_key) (inv $k) payload.
         return transaction::success [
-            transaction::action::send (inv $c) ($name -> "::a2a_messaging::submit_invite_response", $targ -> ($invite_id -> (inv $d), $epk -> (kpr $public_key), $v -> (inv $v), $data -> data)),
+            transaction::action::send (inv $c) ($name -> "::a2a_messaging::submit_invite_response", $targ -> ($invite_id -> (inv $d), $attempt -> (_new_id "qa attempt"), $epk -> (kpr $public_key), $v -> (inv $v), $data -> data)),
             _return_data ($sent -> TRUE)
         ].
     }
@@ -974,7 +974,10 @@ application actor loads libraries
         ad = my_ad as any.   // any, not typed AD: embedded as $ad -> any downstream (meta-stage fuel budget)
         if mode == "foreign" { ad -> (_read_or_abort fad). }
         if mode == "forged"  { ad -> ($version -> (my_ad $version), $identity -> (my_ad $identity), $authorizations -> (,)). }
-        payload is bin = _write ($ad -> ad, $invite_id -> iid).
+        // Current (v12) shape so the AD gates (cid-bind / PoP) are what is tested,
+        // not the version floor. Names the fake invite's identity exactly.
+        payload is bin = _write ($ad -> ad, $invite_id -> iid, $name -> "Fake", $type -> "agent",
+                                 $pv -> a2a_versions::wire_version, $caps -> []).
         if mode == "match" || mode == "mismatch" || mode == "empty"
         {
             payload -> (_write ($ad -> ad, $invite_id -> iid, $name -> (mode == "match" ?? "Fake" ; (mode == "empty" ?? "" ; "NotFake")), $type -> "agent",

@@ -51,7 +51,14 @@ registers exactly **one** shape per wire surface: the current one. These surface
 - `sir`: the leg-1 identity bundle;
 - `cin`: the leg-3 identity bundle;
 - `msg`: the application message body;
-- `rcp`: receipts.
+- `fil`: the file body;
+- `rmv`: the contact-removal notice (both names required; there is no nameless
+  "remove every row" form);
+- `rcp`: receipts (stamped and named, or ignored).
+
+The re-key request, AD re-advertise and re-key ping control bodies apply the same floor:
+an unstamped or older body is ignored (or, after an e2e decode, refused as a protocol error)
+before any write.
 
 ```mufl
 wire_version = 12.
@@ -94,6 +101,14 @@ with **zero state writes**. The stable codes are `peer_version_unsupported` and
 A redeem from an older dialect therefore does not consume the invite: once the peer
 updates, it can redeem the very same invite. Crypto/tamper and identity-verification
 failures remain hard aborts.
+
+When an e2e body is refused after a successful decode, the transaction still saves state.
+The decode advanced the session, and the sender's later messages depend on it.
+
+An invite blob minted by a pre-break package (single `$n` name and an `$iv` invite
+version, no `$l`/`$t` identity name and type) is refused by `add_contact` before any state
+write: `INVITE_UNSUPPORTED: this invite predates principal identities`. The invite's `$v`
+is the crypto scheme, not a protocol version, so it is not read as a dialect.
 
 ### State format
 
