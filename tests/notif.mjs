@@ -253,7 +253,7 @@ async function main() {
   // Negative: a packet with no registration cannot even fire the client trn.
   const n6err = await mutate(nbob, '::a2a_notifications::notify_mark_read', { service: 'svc', notif_ids: null })
     .then(() => null, (e) => e.message);
-  ok(n6err !== null && /[Uu]nknown contact|[Nn]o notification registration/.test(n6err), `mark_read without a registration aborts locally`);
+  ok(n6err !== null && /NO_SUCH_CONTACT|[Nn]o notification registration/.test(n6err), `mark_read without a registration aborts locally`);
 
   // ---------- N7 export/import round-trip (both halves; no secrets) ----------
   CUR = 'N7-export-import';
