@@ -581,24 +581,42 @@ library a2a_messaging loads libraries
         return (_str_to_lower (_str cid)) == (_str_to_lower text).
     }
 
-    // Split an explicit address "name@<64-hex CID>" (parsed on the LAST '@': the CID
-    // part holds no '@', so it is exactly the last 64 characters after a final '@').
-    // NIL when `ref` does not have that syntax.
+    // Exactly 64 hex digits (any case) — the CID syntax.
+    hex_digits = "0123456789abcdef".
+    hex64_positions = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63].
+    fn is_hex64 (text: str) -> bool
+    {
+        if (_strlen text) != 64 { return FALSE. }
+        lower = _str_to_lower text.
+        ok is bool = TRUE.
+        sc hex64_positions -- ( -> k) ?? ok
+        {
+            if (_str_find hex_digits (_str_left (_str_right lower (64 - k)) 1) 0) < 0 { ok -> FALSE. }
+        }
+        return ok.
+    }
+
+    // Split an explicit address "name@<64-hex CID>" (parsed on the LAST '@': a valid
+    // CID part holds no '@', so it is exactly the last 64 characters after a final
+    // '@'). NIL unless the name part is non-empty and the CID part is valid hex.
     fn split_address (ref: str) -> ($remote -> str, $cid -> str)+
     {
         n = _strlen ref.
         if n < 66 { return NIL. }
         if (_str_left (_str_right ref 65) 1) != "@" { return NIL. }
-        return ($remote -> (_str_left ref (n - 65)), $cid -> (_str_right ref 64)).
+        cid_part = _str_right ref 64.
+        if (is_hex64 cid_part) != TRUE { return NIL. }
+        return ($remote -> (_str_left ref (n - 65)), $cid -> cid_part).
     }
 
-    // Resolve a contact reference among the rows of ONE local identity, in this
-    // order (v3 §7.1), each form handled on its own so an alias cannot shadow it:
-    //   1. explicit "remote@<CID>" — selects that address exactly (CID any case);
-    //   2. a bare 64-hex CID — must match exactly one row of that identity;
-    //   3. a display name (unique per identity).
-    // Several matches in one form abort AMBIGUOUS_DESTINATION listing the
-    // candidate addresses; no match in any form aborts NO_SUCH_CONTACT.
+    // Resolve a contact reference among the rows of ONE local identity (v3 §7.1).
+    // The SYNTAX decides the form, and a recognised form is never reinterpreted:
+    //   1. a valid explicit "remote@<64-hex CID>" selects that address exactly
+    //      (CID any case), else NO_SUCH_CONTACT;
+    //   2. a valid bare 64-hex CID must match exactly one row of that identity,
+    //      else AMBIGUOUS_DESTINATION (several) or NO_SUCH_CONTACT (none);
+    //   3. anything else is a display name (unique per identity).
+    // A display alias therefore can never capture an address or a CID.
     fn resolve_contact (identity: str, ref: str) -> name_contact_key_t
     {
         addr = split_address ref.
@@ -609,14 +627,16 @@ library a2a_messaging loads libraries
             {
                 exact -> k.
             }
-            if exact != NIL { return exact?. }
+            abort "NO_SUCH_CONTACT: identity \"" + identity + "\" has no contact " + ref + "." when exact == NIL.
+            return exact?.
         }
-        if (_strlen ref) == 64
+        if is_hex64 ref
         {
             cid_hits is name_contact_key_t[] = [].
             sc name_contacts -- (k -> ) ?? (k $local) == identity && (cid_text_eq (k $peer) ref) { cid_hits (_count cid_hits|) -> k. }
+            abort "NO_SUCH_CONTACT: identity \"" + identity + "\" has no contact on " + ref + "." when (_count cid_hits|) == 0.
             abort "AMBIGUOUS_DESTINATION: \"" + ref + "\" matches " + (_str (_count cid_hits|)) + " contacts of identity \"" + identity + "\": " + (row_listing cid_hits) + ". Address one as name@<CID>." when (_count cid_hits|) > 1.
-            if (_count cid_hits|) == 1 { return (cid_hits 0)?. }
+            return (cid_hits 0)?.
         }
         hits is name_contact_key_t[] = [].
         sc name_contacts -- (k -> r) ?? (k $local) == identity && (r $name) == ref { hits (_count hits|) -> k. }
@@ -627,10 +647,11 @@ library a2a_messaging loads libraries
     }
 
     // INTERIM peer-level resolution (until C4 gives the send paths an $identity),
-    // same form order as resolve_contact but across all identities: an explicit
-    // "remote@<CID>" naming a row, then a bare CID with a peer record (any case),
-    // then a display name whose rows all reference ONE peer (rows that differ only
-    // by local identity share the peer and its session, so they are not ambiguous).
+    // same syntax-decided forms as resolve_contact but across all identities: a
+    // valid "remote@<CID>" naming a row, else NO_SUCH_CONTACT; a valid bare CID with
+    // a peer record (any case), else NO_SUCH_CONTACT; otherwise a display name whose
+    // rows all reference ONE peer (rows that differ only by local identity share the
+    // peer and its session, so they are not ambiguous).
     fn resolve_peer (ref: str) -> global_id
     {
         addr = split_address ref.
@@ -638,13 +659,15 @@ library a2a_messaging loads libraries
         {
             apeer is global_id+ = NIL.
             sc name_contacts -- (k -> ) ?? apeer == NIL && (k $remote) == ((addr?) $remote) && (cid_text_eq (k $peer) ((addr?) $cid)) { apeer -> (k $peer). }
-            if apeer != NIL { return apeer?. }
+            abort "NO_SUCH_CONTACT: no contact " + ref + "." when apeer == NIL.
+            return apeer?.
         }
-        if (_strlen ref) == 64
+        if is_hex64 ref
         {
             cid_match is global_id+ = NIL.
             sc contacts -- (cid -> ) ?? cid_match == NIL && (cid_text_eq cid ref) { cid_match -> cid. }
-            if cid_match != NIL { return cid_match?. }
+            abort "NO_SUCH_CONTACT: no contact on " + ref + "." when cid_match == NIL.
+            return cid_match?.
         }
         hits is name_contact_key_t[] = [].
         peers is global_id[] = [].

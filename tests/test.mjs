@@ -1187,6 +1187,30 @@ async function main() {
     r = await mutate(A, '::a2a_messaging::rename_contact', { identity: 'planner', contact: B.cid.toLowerCase(), name: 'msg-p3' });
     ok(r.Reduce('renamed').Visualize() === 'msg-p2', 'CR: a bare CID matches in lower case');
     await mutate(A, '::a2a_messaging::rename_contact', { identity: 'planner', contact: 'msg-p3', name: 'msg-p2' });
+    // MISSING target: a valid address / bare CID with no such row fails NO_SUCH_CONTACT
+    // even when another row's display alias spells it — never reinterpreted as an alias.
+    await mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: 'reviewer', name: `ghost@${A.cid}` });
+    err = await fails(() => mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: `ghost@${A.cid}`, name: 'x' }));
+    ok(/NO_SUCH_CONTACT/.test(err), `CR: a missing explicit address is NO_SUCH_CONTACT, not the row aliased to it (${err.slice(0, 120)})`);
+    err = await fails(() => mutate(B, '::a2a_messaging::send_message', { contact: `ghost@${A.cid}`, text: 'must-not-route' }));
+    ok(/NO_SUCH_CONTACT/.test(err), 'CR: the interim send path does not reinterpret a missing address as an alias');
+    let lbx = lc(B, 'messenger');
+    ok(lbx.includes(`"name"->"ghost@${A.cid}"`) && /"name"->"planner"/.test(lbx) && st(B).rows === 2,
+      'CR: the failed address lookups changed no row (the alias row keeps its name)');
+    const fakeCid = 'ab'.repeat(32);
+    await mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: `reviewer@${A.cid}`, name: fakeCid });
+    err = await fails(() => mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: fakeCid, name: 'x' }));
+    ok(/NO_SUCH_CONTACT/.test(err), `CR: a valid bare CID with no row is NO_SUCH_CONTACT, not the row aliased to it (${err.slice(0, 120)})`);
+    err = await fails(() => mutate(B, '::a2a_messaging::send_message', { contact: fakeCid, text: 'must-not-route' }));
+    ok(/NO_SUCH_CONTACT/.test(err), 'CR: the interim send path does not reinterpret a missing CID as an alias');
+    lbx = lc(B, 'messenger');
+    ok(lbx.includes(`"name"->"${fakeCid}"`) && /"name"->"planner"/.test(lbx) && st(B).rows === 2,
+      'CR: the failed CID lookups changed no row');
+    // Not address/CID syntax (non-hex suffix): it is a display name and resolves as one.
+    const notAddr = `x@${'Z'.repeat(64)}`;
+    await mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: `reviewer@${A.cid}`, name: notAddr });
+    r = await mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: notAddr, name: 'reviewer' });
+    ok(r.Reduce('remote_name').Visualize() === 'reviewer', 'CR: a non-hex name@suffix is a display name and resolves as one');
 
     // per-row removal keeps the session for the remaining row
     CUR = 'C3 name-contacts';
