@@ -135,8 +135,10 @@ application actor loads libraries
     {
         now = (current_transaction_info::get_transaction_time())?.
         ancient = _time_from_seconds_and_nanoseconds_since_epoch 0 0.
-        q is a2a_messaging::delivered_entry_t[] = [($w -> expired, $d -> ancient)].
-        sc fresh -- ( -> w) { q (_count q|) -> ($w -> w, $d -> now). }
+        // Seeded as deliveries of the named operation self -> self (both mkNodes expose 'self').
+        nk = a2a_messaging::names_key "self" "self".
+        q is a2a_messaging::delivered_entry_t[] = [($w -> expired, $d -> ancient, $k -> nk)].
+        sc fresh -- ( -> w) { q (_count q|) -> ($w -> w, $d -> now, $k -> nk). }
         a2a_messaging::delivered_wire cid -> q.
         return transaction::success [ _return_data ($count -> (_count q|)), _save_state NIL ].
     }
@@ -148,7 +150,8 @@ application actor loads libraries
     {
         epb = ((((a2a_messaging::peer_ads cid)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
         inner = _write ($text -> text, $wire_id -> wid, $reply_to -> NIL,
-                        $pv -> a2a_versions::wire_version, $message_kind -> a2a_protocol::message_kind_text).
+                        $pv -> a2a_versions::wire_version, $message_kind -> a2a_protocol::message_kind_text,
+                        $from_name -> "self", $to_name -> "self").
         env = e2e::encrypt_to cid inner epb.
         return transaction::success [
             encrypted_channel::send_encrypted_tx cid ($name -> a2a_messaging::receive_e2e_message_tx,
@@ -158,7 +161,8 @@ application actor loads libraries
     trn qa_send_custom_file _:($cid -> cid: global_id, $filename -> filename: str, $wire_id -> wid: str)
     {
         epb = ((((a2a_messaging::peer_ads cid)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
-        inner = _write ($filename -> filename, $mime -> "application/octet-stream", $data -> (_write "x"), $wire_id -> wid, $reply_to -> NIL, $pv -> a2a_versions::wire_version).
+        inner = _write ($filename -> filename, $mime -> "application/octet-stream", $data -> (_write "x"), $wire_id -> wid, $reply_to -> NIL, $pv -> a2a_versions::wire_version,
+                        $from_name -> "self", $to_name -> "self").
         env = e2e::encrypt_to cid inner epb.
         return transaction::success [
             encrypted_channel::send_encrypted_tx cid ($name -> a2a_messaging::receive_e2e_file_tx,

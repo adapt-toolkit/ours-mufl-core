@@ -32,6 +32,7 @@ application actor loads libraries
     address_document_types,
     key_utils,
     key_storage,
+    e2e,
     continuation,
     encrypted_channel,
     a2a_versions,
@@ -46,7 +47,8 @@ application actor loads libraries
     hidden
     {
         // Minimal inbox (the app owns message storage; the core calls the hook).
-        metadef msg_t: ($sender -> global_id, $text -> str, $wire_id -> str, $reply_wire -> str, $message_kind -> a2a_protocol::message_kind_t).
+        metadef msg_t: ($sender -> global_id, $text -> str, $wire_id -> str, $reply_wire -> str, $message_kind -> a2a_protocol::message_kind_t,
+                        $identity -> str+, $from_name -> str+, $from_type -> str+, $sender_name -> str+).
         inbox is msg_t[] = [].
 
         // Minimal file store (the app owns file storage; the core calls the hook).
@@ -83,7 +85,9 @@ application actor loads libraries
                 if (arg $reply_to) != NIL { rw -> ((arg $reply_to) $wire_id) safe str. }
                 mk is a2a_protocol::message_kind_t = a2a_protocol::message_kind_text.
                 if (arg $message_kind) != NIL { mk -> (arg $message_kind) safe a2a_protocol::message_kind_t. }
-                inbox (_count inbox|) -> ($sender -> sid, $text -> txt, $wire_id -> wid, $reply_wire -> rw, $message_kind -> mk).
+                inbox (_count inbox|) -> ($sender -> sid, $text -> txt, $wire_id -> wid, $reply_wire -> rw, $message_kind -> mk,
+                                          $identity -> ((arg $identity) safe str), $from_name -> ((arg $from_name) safe str),
+                                          $from_type -> ((arg $from_type) safe str), $sender_name -> ((arg $sender_name) safe str)).
                 return [ _notify_agent ($event -> $message_received), _save_state NIL ].
             },
             $on_message_sent -> fn (_: any) -> transaction::action::type[] { return []. },
@@ -156,7 +160,7 @@ application actor loads libraries
     // ---- receive-side E2E dedup window QA ----
     trn qa_dedup_note _:($contact -> cid: global_id, $wire_id -> wid: str)
     {
-        a2a_messaging::delivered_note cid wid.
+        a2a_messaging::delivered_note cid wid "".
         return transaction::success [ _return_data ($noted -> TRUE), _save_state NIL ].
     }
     trn readonly qa_dedup_state _:($contact -> cid: global_id)
@@ -172,7 +176,7 @@ application actor loads libraries
         return ($count -> (_count ids|), $ids -> ids, $serialized_bytes -> bytes).
     }
     trn readonly qa_dedup_seen _:($contact -> cid: global_id, $wire_id -> wid: str)
-    { return ($seen -> (a2a_messaging::wire_seen cid wid)). }
+    { return ($seen -> (a2a_messaging::wire_seen cid wid "")). }
     trn qa_dedup_seed _:($contact -> cid: global_id, $wire_ids -> wids: str[], $expire_first -> expire_first: bool)
     {
         now = (current_transaction_info::get_transaction_time())?.
@@ -183,7 +187,7 @@ application actor loads libraries
         {
             d = now.
             if expire_first && i == 0 { d -> ancient. }
-            q (_count q|) -> ($w -> w, $d -> d).
+            q (_count q|) -> ($w -> w, $d -> d, $k -> "").
             i -> i + 1.
         }
         a2a_messaging::delivered_wire cid -> q.
@@ -196,7 +200,7 @@ application actor loads libraries
         old is str[] = [].
         sc wids -- ( -> w)
         {
-            current (_count current|) -> ($w -> w, $d -> now).
+            current (_count current|) -> ($w -> w, $d -> now, $k -> "").
             old (_count old|) -> w.
         }
         if legacy
@@ -224,7 +228,7 @@ application actor loads libraries
         now = (current_transaction_info::get_transaction_time())?.
         sc wids -- ( -> w)
         {
-            a2a_messaging::unacked_note cid "m" w (_write ($wire_id -> w)) now.
+            a2a_messaging::unacked_note cid "m" w (_write ($wire_id -> w)) now "".
         }
         q = a2a_messaging::unacked_e2e cid.
         n is int = 0.
@@ -716,17 +720,68 @@ application actor loads libraries
 
     // Consumer read-path emission (the get/mark-read moment): appends the core
     // read_receipt_actions for ids just transitioned unread->read.
-    trn qa_mark_read _:($contact -> cid: global_id, $wire_ids -> wids: str[])
+    trn qa_mark_read _:($contact -> cid: global_id, $wire_ids -> wids: str[], $identity -> identity: str, $remote -> remote: str)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
         actions is transaction::action::type[] = [].
-        sc a2a_messaging::read_receipt_actions cid wids -- ( -> a)
+        sc a2a_messaging::read_receipt_actions cid wids identity remote -- ( -> a)
         {
             actions (_count actions|) -> a.
         }
         actions (_count actions|) -> _return_data ($sent -> ((_count actions) > 0)).
         return transaction::success actions.
     }
+    // C4: send a message with CHOSEN names (or none) — over e2e (needs a pinned
+    // peer with an e2e bundle) or the legacy encrypted channel. Drives the inbound
+    // check cells (identity_not_found / not_a_contact / nameless).
+    trn qa_send_raw_msg _:($target -> tgt: global_id, $from_name -> fname: str, $to_name -> tname: str, $text -> text: str, $wire_id -> wid: str, $e2e -> via_e2e: bool, $named -> named: bool)
+    {
+        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
+        body is any = ($text -> text, $wire_id -> wid, $reply_to -> NIL, $pv -> a2a_versions::wire_version,
+                       $message_kind -> a2a_protocol::message_kind_text, $from_name -> fname, $to_name -> tname).
+        if named != TRUE { body -> ($text -> text, $wire_id -> wid, $reply_to -> NIL, $pv -> 10, $message_kind -> a2a_protocol::message_kind_text). }
+        if via_e2e
+        {
+            epb = ((((a2a_messaging::peer_ads tgt)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
+            eenv = e2e::encrypt_to tgt (_write body) epb.
+            return transaction::success [
+                encrypted_channel::send_encrypted_tx tgt (
+                    $name -> a2a_messaging::receive_e2e_message_tx,
+                    $targ -> ( $e2e_envelope -> (eenv $e2e_envelope), $emsignature -> (eenv $emsignature) ) ),
+                _return_data ($sent -> TRUE),
+                _save_state NIL
+            ].
+        }
+        return encrypted_channel::execute_transaction tgt (fn (_) -> transaction::results::type {
+            return transaction::success [
+                encrypted_channel::send_encrypted_tx tgt ($name -> "::actor::receive_message", $targ -> body),
+                _return_data ($sent -> TRUE)
+            ].
+        }).
+    }
+    // C4: a receipt with chosen names (correlation cells).
+    trn qa_send_named_receipt _:($target -> tgt: global_id, $kind -> kind: str, $wire_ids -> wids: str[], $from_name -> fname: str, $to_name -> tname: str, $code -> code: str)
+    {
+        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
+        return encrypted_channel::execute_transaction tgt (fn (_) -> transaction::results::type {
+            return transaction::success [
+                encrypted_channel::send_encrypted_tx tgt (
+                    $name -> "::a2a_messaging::receive_receipt",
+                    $targ -> ($kind -> kind, $wire_ids -> wids, $pv -> a2a_versions::wire_version,
+                              $from_name -> fname, $to_name -> tname, $code -> code)
+                ),
+                _return_data ($sent -> TRUE)
+            ].
+        }).
+    }
+    trn readonly qa_unacked_ids _:($contact -> cid: global_id)
+    {
+        ids is str[] = [].
+        q = a2a_messaging::unacked_e2e cid.
+        if q != NIL { sc q? -- ( -> e) { ids (_count ids|) -> (e $wire_id). } }
+        return ($ids -> ids).
+    }
+
     // Raw receipt injector (forward-compat / shape-tolerance cells).
     trn qa_send_raw_receipt _:($target -> tgt: global_id, $kind -> kind: any, $wire_ids -> wids: any)
     {

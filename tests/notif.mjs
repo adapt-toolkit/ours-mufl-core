@@ -107,7 +107,7 @@ async function main() {
 
   const ni1Before = nst(nsvc);
   const ni1Sent = await mutate(nbob, '::a2a_messaging::send_message',
-    { contact: alice.cid, text: 'core-notify-message' });
+    { identity: 'self', contact: alice.cid, text: 'core-notify-message' });
   const ni1Wire = ni1Sent.Reduce('wire_id').Visualize();
   await sleep(3000);
   const ni1After = nst(nsvc);
@@ -125,7 +125,7 @@ async function main() {
   await sleep(1500);
   const ni1MutedBefore = nst(nsvc);
   await mutate(nbob, '::a2a_messaging::send_message',
-    { contact: alice.cid, text: 'muted-but-delivered' });
+    { identity: 'self', contact: alice.cid, text: 'muted-but-delivered' });
   await sleep(3000);
   ok(/muted-but-delivered/.test(ro(alice, '::actor::list_incoming_messages', undefined).Visualize()),
     `address deletion does not affect message delivery`);
@@ -138,7 +138,7 @@ async function main() {
   await sleep(1500);
   const ni1LegacyBefore = nst(nsvc);
   const ni1LegacySent = await mutate(nbob, '::a2a_messaging::send_message',
-    { contact: alice.cid, text: 'legacy-handout-message' });
+    { identity: 'self', contact: alice.cid, text: 'legacy-handout-message' });
   const ni1LegacyWire = ni1LegacySent.Reduce('wire_id').Visualize();
   await sleep(3000);
   ok(nst(nsvc) !== ni1LegacyBefore && nst(nsvc).includes(ni1LegacyWire),

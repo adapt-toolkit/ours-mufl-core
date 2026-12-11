@@ -60,10 +60,10 @@ capabilities and E2E session for that peer, and it exists while at least one row
   `remove_contact {$identity, $contact}` act on the rows of one identity. `$contact` is a display
   name, `remote@<CID>`, or a bare CID with exactly one row in that identity; several matches fail
   with `AMBIGUOUS_DESTINATION`, none with `NO_SUCH_CONTACT`.
-- Removing a row that is not the peer's last keeps the peer record and session. Removing the last
-  row sends the removal notice and forgets the peer (including `e2e::forget_peer`).
-  `remove_identity` drops the identity's rows the same way. Until the notice carries names, it is
-  sent only on last-row removal, and the receiver drops every row for the sender.
+- Removing a row sends a removal notice naming both identities; the peer drops only the matching
+  row. A row that is not the peer's last keeps the peer record and session on both sides; removing
+  the last row forgets the peer (including `e2e::forget_peer`). `remove_identity` drops the
+  identity's rows the same way.
 
 ## Single-use guarantee
 

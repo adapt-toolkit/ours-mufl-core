@@ -18,15 +18,21 @@ sequenceDiagram
     participant P as Peer packet
     participant PH as Peer host
 
-    SH->>S: send_message ($contact, $text, $reply_to?)
-    Note over S: resolve_peer (interim) - mint fresh $wire_id
+    SH->>S: send_message ($identity, $contact, $text, $reply_to?)
+    Note over S: resolve_contact ($identity, $contact) - mint fresh $wire_id
     alt peer address document present
-        S->>P: receive_message ($text, $wire_id, $reply_to) - encrypted channel
+        S->>P: receive_message ($text, $wire_id, $reply_to, $from_name, $to_name) - encrypted
         Note over S: on_message_sent hook (app storage)
         S-->>SH: $sent_to, $wire_id
-        Note over P: check encrypted - sender from envelope $from -<br/>contact lookup gives $sender_name (NIL if unknown)
-        Note over P: on_message_received hook - the app decides<br/>storage or rejection of an unknown sender
-        P-->>PH: app-hook actions (store, notify)
+        Note over P: inbound check - $to_name exposed and row<br/>(to_name, sender, from_name) exists
+        alt check passes
+            Note over P: on_message_received hook ($identity, $from_name, $from_type)
+            P-->>PH: app-hook actions (store, notify)
+            P->>S: receive_receipt (delivered, both names)
+        else check fails
+            Note over P: commit (ratchet saved), no hook
+            P->>S: receive_receipt (rejected, $code, both names)
+        end
     else no peer address document
         Note over S: abort "Contact has no address document." - nothing sent
     end

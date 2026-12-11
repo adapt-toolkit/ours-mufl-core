@@ -246,7 +246,7 @@ library a2a_messaging loads libraries
     // A message queued during an E2E migration commit window (mig_deferred).
     // $message_kind is nullable only for import compatibility with pre-v10
     // exported queues; every newly queued entry writes it explicitly.
-    metadef deferred_msg_t: ($text -> str, $wire_id -> str, $reply_to -> a2a_protocol::reply_ref_t+, $date -> time, $message_kind -> a2a_protocol::message_kind_t+).
+    metadef deferred_msg_t: ($text -> str, $wire_id -> str, $reply_to -> a2a_protocol::reply_ref_t+, $date -> time, $message_kind -> a2a_protocol::message_kind_t+, $from_name -> str+, $to_name -> str+).
 
     // ---- core 0.9.0: per-connection E2E migration FSM (spec §5) -----------
     // ABSENCE = legacy (pre-migration, or the peer is not yet capable). Every
@@ -307,7 +307,9 @@ library a2a_messaging loads libraries
     // $kind: "m" (message, redriven as receive_e2e_message_tx) | "f" (file,
     // redriven as receive_e2e_file_tx) — files silently lost on restart are the
     // owner's primary case too, so BOTH app payload kinds retain (review fix).
-    metadef unacked_entry_t: ($kind -> str, $wire_id -> str, $inner -> bin, $date -> time).
+    // $k: names_key of the named operation (sending identity, receiving identity);
+    // only a receipt naming that same operation clears the entry.
+    metadef unacked_entry_t: ($kind -> str, $wire_id -> str, $inner -> bin, $date -> time, $k -> str+).
     unacked_e2e is (global_id ->> unacked_entry_t[]) = (,).
     // Responder-side re-key ledger, keyed STRICTLY by cid (review: never key the
     // budget by attacker-controlled fields like the claimed session id). $attempts
@@ -337,7 +339,9 @@ library a2a_messaging loads libraries
     // window. The newest 50 accepted IDs are the intentional protocol guarantee:
     // every send the peer can still retain for redrive remains deduplicated here.
     // IDs older than that count window are outside the redrivable/deduplicated promise.
-    metadef delivered_entry_t: ($w -> str, $d -> time).
+    // $k: names_key of the delivered operation; a duplicate is recognised only for
+    // the same named operation.
+    metadef delivered_entry_t: ($w -> str, $d -> time, $k -> str+).
     delivered_wire is (global_id ->> delivered_entry_t[]) = (,).
     // Peer address documents, captured when a contact is established. Self-
     // signed, code-independent, and seed-stable: import_core_state replays
@@ -832,6 +836,19 @@ library a2a_messaging loads libraries
     {
         return code == "no_session" || code == "session_mismatch" || code == "tampered".
     }
+    // Unambiguous key of a named operation (sending identity, receiving identity):
+    // decimal length prefixes, so no name content can make two pairs collide.
+    fn names_key (from_name: str, to_name: str) -> str
+    {
+        return (_str (_strlen from_name)) + ":" + from_name + ":" + (_str (_strlen to_name)) + ":" + to_name.
+    }
+    // A wire string field, or "" when absent or not a string.
+    fn opt_name (v: any) -> str
+    {
+        if v != NIL && (_typeof v) == "STRING" { return v safe str. }
+        return "".
+    }
+
     // Retain an outbound e2e app send until its delivered/read receipt (redrive source).
     // Bounded three ways, never an abort: entry count (redrive_window_cap, oldest first),
     // per-contact bytes (unacked_max_bytes — an entry alone above the budget is not
@@ -841,7 +858,7 @@ library a2a_messaging loads libraries
     // and will NOT auto-resend on a lost session; $evicted = wire_ids of OLDER sends
     // shed to admit this one (their at-least-once guarantee just ended) — never a
     // silent drop.
-    fn unacked_note (cid: global_id, kind: str, wire_id: str, inner: bin, date: time)
+    fn unacked_note (cid: global_id, kind: str, wire_id: str, inner: bin, date: time, key: str)
         -> ( $retained -> bool, $evicted -> str[] )
     {
         new_len = _binlen inner.
@@ -872,7 +889,7 @@ library a2a_messaging loads libraries
             i is int = 0.
             sc q0? -- ( -> ent) { if i >= drop { kept (_count kept|) -> ent. }  i -> i + 1. }
         }
-        kept (_count kept|) -> ($kind -> kind, $wire_id -> wire_id, $inner -> inner, $date -> date).
+        kept (_count kept|) -> ($kind -> kind, $wire_id -> wire_id, $inner -> inner, $date -> date, $k -> key).
         unacked_e2e cid -> kept.
         return ( $retained -> TRUE, $evicted -> evicted ).
     }
@@ -893,7 +910,7 @@ library a2a_messaging loads libraries
     }
     // Every authenticated ingress normalizes BEFORE membership: expired IDs are no
     // longer duplicates, and even a duplicate re-ack shrinks legacy oversized state.
-    fn wire_seen (cid: global_id, wire_id: str) -> bool
+    fn wire_seen (cid: global_id, wire_id: str, key: str) -> bool
     {
         q0 = delivered_wire cid.
         if q0 == NIL { return FALSE. }
@@ -901,7 +918,7 @@ library a2a_messaging loads libraries
         q = delivered_normalize q0? now redrive_window_cap.
         delivered_wire cid -> q.
         hit is bool = FALSE.
-        sc q -- ( -> e) { if (e $w) == wire_id { hit -> TRUE. } }
+        sc q -- ( -> e) { if (e $w) == wire_id && (e $k) != NIL && ((e $k)?) == key { hit -> TRUE. } }
         return hit.
     }
     fn wire_id_valid (wire_id: str) -> bool
@@ -910,7 +927,7 @@ library a2a_messaging loads libraries
     }
     // Accepted inbound ordering is deliberately prune-expired → enforce count →
     // append. Normal oldest eviction at 50 is the protocol boundary, not degradation.
-    fn delivered_note (cid: global_id, wire_id: str) -> nil
+    fn delivered_note (cid: global_id, wire_id: str, key: str) -> nil
     {
         if wire_id != ""
         {
@@ -918,13 +935,14 @@ library a2a_messaging loads libraries
             q0 = delivered_wire cid.
             q is delivered_entry_t[] = [].
             if q0 != NIL { q -> delivered_normalize q0? now (redrive_window_cap - 1). }
-            q (_count q|) -> ($w -> wire_id, $d -> now).
+            q (_count q|) -> ($w -> wire_id, $d -> now, $k -> key).
             delivered_wire cid -> q.
         }
         return NIL.
     }
-    // Drop the entries a delivered/read receipt covers. Returns TRUE when anything cleared.
-    fn unacked_clear (cid: global_id, ids: str[]) -> bool
+    // Drop the entries a receipt covers: same wire id AND same named operation.
+    // Returns TRUE when anything cleared.
+    fn unacked_clear (cid: global_id, ids: str[], key: str) -> bool
     {
         q0 = unacked_e2e cid.
         if q0 == NIL { return FALSE. }
@@ -933,7 +951,7 @@ library a2a_messaging loads libraries
         sc q0? -- ( -> ent)
         {
             hit is bool = FALSE.
-            sc ids -- ( -> w) { if w == (ent $wire_id) { hit -> TRUE. } }
+            sc ids -- ( -> w) { if w == (ent $wire_id) && (ent $k) != NIL && ((ent $k)?) == key { hit -> TRUE. } }
             if hit { dropped -> TRUE. } else { q (_count q|) -> ent. }
         }
         if dropped != TRUE { return FALSE. }
@@ -1190,7 +1208,7 @@ library a2a_messaging loads libraries
             if (m $message_kind) != NIL { kind -> (m $message_kind) safe a2a_protocol::message_kind_t. }
             out (_count out|) -> _notify_agent ( $event -> $migration_deferred_flush, $cid -> cid,
                 $wire_id -> (m $wire_id), $text -> (m $text), $reply_to -> (m $reply_to),
-                $message_kind -> kind, $route -> $e2e ).
+                $message_kind -> kind, $route -> $e2e, $identity -> (m $from_name), $to_name -> (m $to_name) ).
         }
         delete mig_deferred cid.
         return out.
@@ -1331,7 +1349,8 @@ library a2a_messaging loads libraries
     // Build the receipt send (fire-and-forget over the established encrypted
     // channel; receipts always FOLLOW message traffic, so the channel exists).
     // Returns [] when gated off or nothing to confirm — callers append blindly.
-    fn receipt_actions (peer: global_id, kind: str, wire_ids: str[]) -> transaction::action::type[]
+    // $from_name: my identity that received the message; $to_name: its sender.
+    fn receipt_actions (peer: global_id, kind: str, wire_ids: str[], from_name: str, to_name: str) -> transaction::action::type[]
     {
         if (_count wire_ids|) == 0 { return []. }
         if receipt_gate peer != TRUE { return []. }
@@ -1339,22 +1358,85 @@ library a2a_messaging loads libraries
             encrypted_channel::send_encrypted_tx peer (
                 $name -> receive_receipt_tx,
                 $targ -> (
-                    $kind     -> kind,
-                    $wire_ids -> wire_ids,
-                    $date     -> (current_transaction_info::get_transaction_time())?,
-                    $pv       -> a2a_versions::wire_version
+                    $kind      -> kind,
+                    $wire_ids  -> wire_ids,
+                    $date      -> (current_transaction_info::get_transaction_time())?,
+                    $pv        -> a2a_versions::wire_version,
+                    $from_name -> from_name,
+                    $to_name   -> to_name
                 )
             )
         ].
+    }
+
+    // Can this peer parse a receipt at all (the peer half of receipt_gate)?
+    fn receipt_peer_parses (peer: global_id) -> bool
+    {
+        caps = contact_caps peer.
+        if caps != NIL && caps_receipts_opinion (caps?)
+        {
+            return caps_contains (caps?) a2a_capabilities::cap_receipts_receive.
+        }
+        pv = contact_pv peer.
+        return pv != NIL && pv? >= 7.
+    }
+
+    // The REJECTED receipt (C4): protocol feedback for a message the inbound check
+    // refused. Not a read-privacy signal, so it ignores my own receipts-emit opinion
+    // and is sent whenever the peer can parse receipts. Names the rejected operation
+    // exactly: $from_name = the identity it was addressed to, $to_name = its claimed
+    // sender. No wire id, no receipt.
+    fn rejected_receipt_actions (peer: global_id, wire_id: str, code: str, from_name: str, to_name: str) -> transaction::action::type[]
+    {
+        if wire_id == "" { return []. }
+        if receipt_peer_parses peer != TRUE { return []. }
+        return [
+            encrypted_channel::send_encrypted_tx peer (
+                $name -> receive_receipt_tx,
+                $targ -> (
+                    $kind      -> "rejected",
+                    $wire_ids  -> [wire_id],
+                    $date      -> (current_transaction_info::get_transaction_time())?,
+                    $pv        -> a2a_versions::wire_version,
+                    $from_name -> from_name,
+                    $to_name   -> to_name,
+                    $code      -> code
+                )
+            )
+        ].
+    }
+
+    // THE inbound check (delta D-3.1 item 2), run on every app-data receive path
+    // BEFORE any hook: the addressed identity must be exposed, and the row
+    // (to_name, sender principal, from_name) must exist. "" = accept, else the
+    // rejection code. A payload without names (any pre-v11 sender) fails here.
+    fn inbound_check (sender: global_id, to_name: str, from_name: str) -> str
+    {
+        if to_name == "" || (exposed_identities to_name) == NIL { return "identity_not_found". }
+        key is name_contact_key_t = ($local -> to_name, $peer -> sender, $remote -> from_name).
+        if from_name == "" || (name_contacts key) == NIL { return "not_a_contact". }
+        return "".
+    }
+
+    // The committed rejection: rejected receipt + a notify for my host + _save_state
+    // (an e2e decode before this already advanced the ratchet; persisting it keeps the
+    // next valid message decryptable). Nothing reaches any app hook.
+    fn inbound_rejected_actions (sender: global_id, wire_id: str, code: str, to_name: str, from_name: str) -> transaction::action::type[]
+    {
+        acts is transaction::action::type[] = rejected_receipt_actions sender wire_id code to_name from_name.
+        acts (_count acts|) -> _notify_agent ($event -> $inbound_rejected, $cid -> sender, $code -> code,
+                                              $wire_id -> wire_id, $identity -> to_name, $from_name -> from_name).
+        acts (_count acts|) -> _save_state NIL.
+        return acts.
     }
 
     // READ receipts ride the consumer's get/mark-read path: mufl readonly trns
     // cannot emit sends, so the consumer's (mutating) unread->read MARK is the
     // read event — it appends these actions for the ids it JUST transitioned,
     // which makes emission exact-once for free (no transition, no receipt).
-    fn read_receipt_actions (sender_id: global_id, wire_ids: str[]) -> transaction::action::type[]
+    fn read_receipt_actions (sender_id: global_id, wire_ids: str[], identity: str, remote: str) -> transaction::action::type[]
     {
-        return receipt_actions sender_id "read" wire_ids.
+        return receipt_actions sender_id "read" wire_ids identity remote.
     }
 
     // Sender-side expectation, DERIVED from learned caps (no wire traffic):
@@ -1630,11 +1712,17 @@ library a2a_messaging loads libraries
     // replies to (its stamped wire id + an optional sentence index). Every
     // message gets a fresh stringified wire id — the stable, cross-side handle
     // a reply can reference (the receiver's msg_id is local to its own inbox).
-    trn send_message _:($contact -> contact_ref: str, $text -> text: str, $reply_to -> reply_to: a2a_protocol::reply_ref_t+, $message_kind -> requested_kind: a2a_protocol::message_kind_t+)
+    // $identity: my exposed identity that sends; $contact resolves among ITS rows
+    // (resolve_contact). Both names ride inside the encrypted body.
+    trn send_message _:($identity -> identity: str, $contact -> contact_ref: str, $text -> text: str, $reply_to -> reply_to: a2a_protocol::reply_ref_t+, $message_kind -> requested_kind: a2a_protocol::message_kind_t+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
-        target_id = resolve_peer contact_ref.
+        require_exposed identity.
+        row_key = resolve_contact identity contact_ref.
+        target_id = row_key $peer.
+        to_name = row_key $remote.
+        op_key = names_key identity to_name.
         message_kind is a2a_protocol::message_kind_t = a2a_protocol::message_kind_text.
         if requested_kind != NIL { message_kind -> requested_kind?. }
         // An advertised catalog is positive peer evidence for the v10 command
@@ -1658,7 +1746,7 @@ library a2a_messaging loads libraries
             mcur = mig_deferred target_id.
             if mcur != NIL { mq -> mcur?. }
             abort "Migration queue for this contact is full (" + (_str deferred_msgs_cap) + ") — commit window still open." when (_count mq|) >= deferred_msgs_cap.
-            mq (_count mq|) -> ($text -> text, $wire_id -> wire_id, $reply_to -> reply_to, $date -> sent_date, $message_kind -> message_kind).
+            mq (_count mq|) -> ($text -> text, $wire_id -> wire_id, $reply_to -> reply_to, $date -> sent_date, $message_kind -> message_kind, $from_name -> identity, $to_name -> to_name).
             mig_deferred target_id -> mq.
             return transaction::success [
                 _return_data ($sent_to -> target_id, $wire_id -> wire_id, $deferred -> TRUE, $migrating -> TRUE, $queued -> (_count mq|)),
@@ -1677,17 +1765,18 @@ library a2a_messaging loads libraries
             // A FRESH v2 contact (never pinned) falls through to the legacy box below (unchanged).
             epb = ((((peer_ads target_id)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
             einner = _write ( $text -> text, $wire_id -> wire_id, $reply_to -> reply_to,
-                              $pv -> a2a_versions::wire_version, $message_kind -> message_kind ).
+                              $pv -> a2a_versions::wire_version, $message_kind -> message_kind,
+                              $from_name -> identity, $to_name -> to_name ).
             eenv = e2e::encrypt_to target_id einner epb.
             // core 0.11 self-heal: retain until the delivered receipt — the redrive source
             // if the peer restarted and this send lands on a dead session (silent-drop fix).
-            m_res = unacked_note target_id "m" wire_id einner sent_date.
+            m_res = unacked_note target_id "m" wire_id einner sent_date op_key.
             eacts is transaction::action::type[] = [
                 encrypted_channel::send_encrypted_tx target_id (
                     $name -> receive_e2e_message_tx,
                     $targ -> ( $e2e_envelope -> (eenv $e2e_envelope), $emsignature -> (eenv $emsignature) ) ) ].
-            sc on_message_sent ($target_id -> target_id, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a) { eacts (_count eacts|) -> a. }
-            sc post_send_middleware ($target_id -> target_id, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a) { eacts (_count eacts|) -> a. }
+            sc on_message_sent ($target_id -> target_id, $identity -> identity, $to_name -> to_name, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a) { eacts (_count eacts|) -> a. }
+            sc post_send_middleware ($target_id -> target_id, $identity -> identity, $to_name -> to_name, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a) { eacts (_count eacts|) -> a. }
             // §4 observability: source $session_id from the ACTUAL envelope (NOT a re-read of
             // active_session_id — that would make the #1867 "session_id==pin" assertion CIRCULAR;
             // the real envelope id proves the app traversed the migrated session).
@@ -1702,14 +1791,15 @@ library a2a_messaging loads libraries
                 encrypted_channel::send_encrypted_tx target_id (
                     $name -> receive_message_tx,
                     $targ -> ($text -> text, $wire_id -> wire_id, $reply_to -> reply_to,
-                              $pv -> a2a_versions::wire_version, $message_kind -> message_kind)
+                              $pv -> a2a_versions::wire_version, $message_kind -> message_kind,
+                              $from_name -> identity, $to_name -> to_name)
                 )
             ].
-            sc on_message_sent ($target_id -> target_id, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a)
+            sc on_message_sent ($target_id -> target_id, $identity -> identity, $to_name -> to_name, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a)
             {
                 actions (_count actions|) -> a.
             }
-            sc post_send_middleware ($target_id -> target_id, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a)
+            sc post_send_middleware ($target_id -> target_id, $identity -> identity, $to_name -> to_name, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a)
             {
                 actions (_count actions|) -> a.
             }
@@ -1723,11 +1813,15 @@ library a2a_messaging loads libraries
     // text are always distinct messages. Mirrors send_message exactly: a wire_id from
     // the SAME _new_id namespace (so a reply_to can cross between messages and files),
     // an optional reply_to, and the app-side on_file_sent storage hook.
-    trn send_file _:($contact -> contact_ref: str, $filename -> filename: str, $mime -> mime: str+, $data -> data: bin, $reply_to -> reply_to: a2a_protocol::reply_ref_t+)
+    trn send_file _:($identity -> identity: str, $contact -> contact_ref: str, $filename -> filename: str, $mime -> mime: str+, $data -> data: bin, $reply_to -> reply_to: a2a_protocol::reply_ref_t+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
-        target_id = resolve_peer contact_ref.
+        require_exposed identity.
+        row_key = resolve_contact identity contact_ref.
+        target_id = row_key $peer.
+        to_name = row_key $remote.
+        op_key = names_key identity to_name.
         abort "Contact has no address document." when (peer_ads target_id) == NIL.
         sent_date = (current_transaction_info::get_transaction_time())?.
         wire_id = _str (_new_id "ours file").
@@ -1745,18 +1839,19 @@ library a2a_messaging loads libraries
         if froute == "e2e" && (e2e_pinned target_id || (contact_e2e_epoch target_id) != NIL)
         {   // CORE delivers the file over the MIGRATED session (Option B), boxed under a distinct name.
             fepb = ((((peer_ads target_id)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
-            finner = _write ( $filename -> filename, $mime -> mime_s, $data -> data, $wire_id -> wire_id, $reply_to -> reply_to, $pv -> a2a_versions::wire_version ).
+            finner = _write ( $filename -> filename, $mime -> mime_s, $data -> data, $wire_id -> wire_id, $reply_to -> reply_to, $pv -> a2a_versions::wire_version,
+                              $from_name -> identity, $to_name -> to_name ).
             fenv = e2e::encrypt_to target_id finner fepb.
             // core 0.11 self-heal: files retain for redrive exactly like messages (review
             // fix — a restarted receiver silently losing FILES is the owner's primary case).
             // finding J: an oversized file (> unacked_file_entry_max_bytes) is NOT retained —
             // that MUST be surfaced, not silently reported as a plain success.
-            f_res = unacked_note target_id "f" wire_id finner sent_date.
+            f_res = unacked_note target_id "f" wire_id finner sent_date op_key.
             feacts is transaction::action::type[] = [
                 encrypted_channel::send_encrypted_tx target_id (
                     $name -> receive_e2e_file_tx,
                     $targ -> ( $e2e_envelope -> (fenv $e2e_envelope), $emsignature -> (fenv $emsignature) ) ) ].
-            sc on_file_sent ($target_id -> target_id, $filename -> filename, $mime -> mime_s, $data -> data, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to) -- ( -> a) { feacts (_count feacts|) -> a. }
+            sc on_file_sent ($target_id -> target_id, $identity -> identity, $to_name -> to_name, $filename -> filename, $mime -> mime_s, $data -> data, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to) -- ( -> a) { feacts (_count feacts|) -> a. }
             feacts (_count feacts|) -> _notify_agent ( $event -> $e2e_app_send, $cid -> target_id, $session_id -> ((fenv $e2e_envelope) $session_id), $olm_type -> ((fenv $e2e_envelope) $olm_type), $wire_id -> wire_id, $retained -> (f_res $retained), $evicted -> (f_res $evicted) ).
             feacts (_count feacts|) -> _return_data ($sent_to -> target_id, $wire_id -> wire_id, $route -> $e2e, $retained -> (f_res $retained)).
             feacts (_count feacts|) -> _save_state NIL.
@@ -1767,10 +1862,11 @@ library a2a_messaging loads libraries
             actions is transaction::action::type[] = [
                 encrypted_channel::send_encrypted_tx target_id (
                     $name -> receive_file_tx,
-                    $targ -> ($filename -> filename, $mime -> mime_s, $data -> data, $wire_id -> wire_id, $reply_to -> reply_to, $pv -> a2a_versions::wire_version)
+                    $targ -> ($filename -> filename, $mime -> mime_s, $data -> data, $wire_id -> wire_id, $reply_to -> reply_to, $pv -> a2a_versions::wire_version,
+                              $from_name -> identity, $to_name -> to_name)
                 )
             ].
-            sc on_file_sent ($target_id -> target_id, $filename -> filename, $mime -> mime_s, $data -> data, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to) -- ( -> a)
+            sc on_file_sent ($target_id -> target_id, $identity -> identity, $to_name -> to_name, $filename -> filename, $mime -> mime_s, $data -> data, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to) -- ( -> a)
             {
                 actions (_count actions|) -> a.
             }
@@ -1909,7 +2005,7 @@ library a2a_messaging loads libraries
     //                           session is available. The caller reports $notified
     //                           FALSE and the local removal still proceeds — an
     //                           un-notified removal is honest, a downgraded one is not.
-    fn contact_removal_notice_actions (target_id: global_id, reason: str) -> transaction::action::type[]
+    fn contact_removal_notice_actions (target_id: global_id, reason: str, from_name: str, to_name: str) -> transaction::action::type[]
     {
         if (contact_removal_gate target_id) != TRUE { return []. }
         pad = peer_ads target_id.
@@ -1924,7 +2020,8 @@ library a2a_messaging loads libraries
         {
             epb = (((pad?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
             if epb == NIL { return []. }
-            rinner = _write ( $contact_removal -> TRUE, $reason -> reason, $pv -> a2a_versions::wire_version ).
+            rinner = _write ( $contact_removal -> TRUE, $reason -> reason, $pv -> a2a_versions::wire_version,
+                              $from_name -> from_name, $to_name -> to_name ).
             eenv = e2e::encrypt_to target_id rinner epb.
             return [ encrypted_channel::send_encrypted_tx target_id (
                          $name -> receive_e2e_message_tx,
@@ -1933,7 +2030,8 @@ library a2a_messaging loads libraries
         if route != "legacy" && route != "e2e" { return []. }
         return [ encrypted_channel::send_encrypted_tx target_id (
                      $name -> receive_contact_removal_tx,
-                     $targ -> ( $reason -> reason, $pv -> a2a_versions::wire_version ) ) ].
+                     $targ -> ( $reason -> reason, $pv -> a2a_versions::wire_version,
+                                $from_name -> from_name, $to_name -> to_name ) ) ].
     }
 
     // SHARED apply half, used by BOTH inbound removal routes (the legacy crm surface
@@ -1958,13 +2056,16 @@ library a2a_messaging loads libraries
     // queues and e2e::forget_peer) and the on_contact_removed hook. Otherwise the
     // peer record and the E2E session stay for the remaining rows (v3 §9.4) and
     // the label is moved off the dropped row's name.
-    // INTERIM (until C4 puts both names on the removal notice): the notice carries
-    // no names, so the receiver purges EVERY row for this principal — it is sent
-    // only on last-row removal, and a non-last removal is local-only ($notified FALSE).
+    // The notice names the row (C4), so it is sent for every row removal.
     fn drop_row_actions (key: name_contact_key_t, reason: str) -> ($actions -> transaction::action::type[], $notified -> bool, $peer_forgotten -> bool)
     {
         acts is transaction::action::type[] = [].
         peer = key $peer.
+        // The notice names the row, so the peer drops only that row; build it FIRST
+        // (it needs peer_ads, which a last-row purge deletes).
+        notice = contact_removal_notice_actions peer reason (key $local) (key $remote).
+        sc notice -- ( -> a) { acts (_count acts|) -> a. }
+        notified = (_count notice|) > 0.
         old = name_contacts key.
         if old != NIL { delete name_contacts key. }
         left is int = 0.
@@ -1981,13 +2082,49 @@ library a2a_messaging loads libraries
             {
                 contacts peer -> ($name -> relabel, $container_id -> peer).
             }
-            return ($actions -> acts, $notified -> FALSE, $peer_forgotten -> FALSE).
+            return ($actions -> acts, $notified -> notified, $peer_forgotten -> FALSE).
         }
-        notice = contact_removal_notice_actions peer reason.
-        sc notice -- ( -> a) { acts (_count acts|) -> a. }
         purge_contact_state peer.
         sc on_contact_removed ($container_id -> peer) -- ( -> a) { acts (_count acts|) -> a. }
-        return ($actions -> acts, $notified -> ((_count notice|) > 0), $peer_forgotten -> TRUE).
+        return ($actions -> acts, $notified -> notified, $peer_forgotten -> TRUE).
+    }
+
+    // Inbound NAMED removal (v11 notice): drop only the row (my identity, sender,
+    // their identity). A row that does not exist is a no-op. When it was the
+    // sender's last row here, the peer is forgotten locally (no notice back).
+    fn apply_named_removal_actions (sender_id: global_id, to_name: str, from_name: str, reason: str, route: str) -> transaction::action::type[]
+    {
+        key is name_contact_key_t = ($local -> to_name, $peer -> sender_id, $remote -> from_name).
+        row = name_contacts key.
+        if row == NIL { return []. }
+        delete name_contacts key.
+        acts is transaction::action::type[] = [].
+        left is int = 0.
+        relabel is str = "".
+        sc name_contacts -- (k -> r) ?? (k $peer) == sender_id
+        {
+            left -> left + 1.
+            if relabel == "" { relabel -> r $name. }
+        }
+        forgotten = left == 0.
+        if forgotten { sc apply_peer_removal_actions sender_id -- ( -> a) { acts (_count acts|) -> a. } }
+        else
+        {
+            lbl = contacts sender_id.
+            if lbl != NIL && (lbl? $name) == (row? $name) { contacts sender_id -> ($name -> relabel, $container_id -> sender_id). }
+        }
+        acts (_count acts|) -> _notify_agent (
+            $event -> $contact_removed_by_peer,
+            $name -> (row? $name),
+            $identity -> to_name,
+            $remote_name -> from_name,
+            $container_id -> sender_id,
+            $reason -> reason,
+            $route -> route,
+            $peer_forgotten -> forgotten
+        ).
+        acts (_count acts|) -> _save_state NIL.
+        return acts.
     }
 
     trn remove_contact _:($identity -> identity: str, $contact -> contact_ref: str)
@@ -2001,9 +2138,8 @@ library a2a_messaging loads libraries
         // HONEST RESULT SHAPE. $notified says only that a notice was QUEUED to the
         // transport, never that the peer applied it (fire-and-forget, no ack, no
         // redrive — the redrive machinery is keyed by the contact just deleted).
-        // $notified FALSE means nothing was sent: a non-last row (interim, see
-        // drop_row_actions), a peer that does not advertise core.contact.removal,
-        // or no address document. Callers MUST NOT render it as "the peer removed you".
+        // $notified FALSE means nothing was sent: a peer that does not advertise
+        // core.contact.removal, or no address document. Callers MUST NOT render it as "the peer removed you".
         // $key_material_retained: FALSE when the peer was forgotten (purge calls
         // e2e::forget_peer in this transaction); TRUE when other rows keep the session.
         actions (_count actions|) -> _return_data (
@@ -2151,6 +2287,13 @@ library a2a_messaging loads libraries
             // Not (or no longer) a contact: nothing to do. Success, no state write,
             // no notify — an unknown sender must not be able to make me emit events.
             return transaction::success [].
+        }
+        // v11 named notice: drop only the named row.
+        crm_from = opt_name (args $from_name).
+        crm_to = opt_name (args $to_name).
+        if crm_from != "" && crm_to != ""
+        {
+            return transaction::success (apply_named_removal_actions sender_id crm_to crm_from reason "legacy").
         }
         removed_name = existing? $name.
 
@@ -2649,18 +2792,20 @@ library a2a_messaging loads libraries
         if (contact_e2e_epoch sender_id) != NIL
         { return transaction::success [ _notify_agent ($event -> $downgrade_refused, $cid -> sender_id, $wire_id -> wire_id) ]. }
 
-        sender = contacts sender_id.
-        sender_name is str+ = NIL.
-        if sender != NIL
-        {
-            sender_name -> sender? $name.
-        }
-
         // Passive version learning: only a STAMPED $pv is evidence (an
         // unstamped message says just "pre-0.5", which must not overwrite the
-        // more precise dialect the invite legs shape-inferred).
+        // more precise dialect the invite legs shape-inferred). Learned BEFORE the
+        // inbound check, so a rejection toward an old-dialect peer stays silent.
         pv_seen = a2a_versions::peer_pv args.
         if pv_seen != 0 { learn_contact_version sender_id pv_seen []. }
+
+        // C4 inbound check, BEFORE any hook: names are read off the raw body.
+        in_from = opt_name (args $from_name).
+        in_to = opt_name (args $to_name).
+        rcode = inbound_check sender_id in_to in_from.
+        if rcode != "" { return transaction::success (inbound_rejected_actions sender_id wire_id rcode in_to in_from). }
+        in_key is name_contact_key_t = ($local -> in_to, $peer -> sender_id, $remote -> in_from).
+        in_row = (name_contacts in_key)?.
 
         // The app hook owns storage; it may abort (unknown sender rejected) — in
         // which case nothing is delivered.
@@ -2672,7 +2817,10 @@ library a2a_messaging loads libraries
         // pre-migration traffic.
         sc on_message_received (
             $sender_id   -> sender_id,
-            $sender_name -> sender_name,
+            $sender_name -> (in_row $name),
+            $identity    -> in_to,
+            $from_name   -> in_from,
+            $from_type   -> (in_row $type),
             $text        -> text,
             $date        -> msg_date,
             $wire_id     -> wire_id,
@@ -2688,7 +2836,7 @@ library a2a_messaging loads libraries
         // pre-wire_id senders have no handle (and no cap) — nothing emitted.
         if wire_id != ""
         {
-            sc receipt_actions sender_id "delivered" [wire_id] -- ( -> a)
+            sc receipt_actions sender_id "delivered" [wire_id] in_to in_from -- ( -> a)
             {
                 actions (_count actions|) -> a.
             }
@@ -2734,21 +2882,25 @@ library a2a_messaging loads libraries
         if (contact_e2e_epoch sender_id) != NIL
         { return transaction::success [ _notify_agent ($event -> $downgrade_refused, $cid -> sender_id, $wire_id -> wire_id) ]. }
 
-        sender = contacts sender_id.
-        sender_name is str+ = NIL.
-        if sender != NIL
-        {
-            sender_name -> sender? $name.
-        }
-
-        // Passive version learning (see handle_receive_message).
+        // Passive version learning (see handle_receive_message), before the check.
         pv_seen = a2a_versions::peer_pv args.
         if pv_seen != 0 { learn_contact_version sender_id pv_seen []. }
+
+        // C4 inbound check (see handle_receive_message).
+        in_from = opt_name (args $from_name).
+        in_to = opt_name (args $to_name).
+        rcode = inbound_check sender_id in_to in_from.
+        if rcode != "" { return transaction::success (inbound_rejected_actions sender_id wire_id rcode in_to in_from). }
+        in_key is name_contact_key_t = ($local -> in_to, $peer -> sender_id, $remote -> in_from).
+        in_row = (name_contacts in_key)?.
 
         actions is transaction::action::type[] = [].
         sc on_file_received (
             $sender_id   -> sender_id,
-            $sender_name -> sender_name,
+            $sender_name -> (in_row $name),
+            $identity    -> in_to,
+            $from_name   -> in_from,
+            $from_type   -> (in_row $type),
             $filename    -> filename,
             $mime        -> mime,
             $data        -> data,
@@ -2762,7 +2914,7 @@ library a2a_messaging loads libraries
         // core 0.7.0: DELIVERED receipt (files share the wire_id namespace).
         if wire_id != ""
         {
-            sc receipt_actions sender_id "delivered" [wire_id] -- ( -> a)
+            sc receipt_actions sender_id "delivered" [wire_id] in_to in_from -- ( -> a)
             {
                 actions (_count actions|) -> a.
             }
@@ -2875,7 +3027,7 @@ library a2a_messaging loads libraries
     // Delivery tail shared by both handlers: DELIVERED receipt (gated on a wire_id) + the §4
     // $e2e_app_recv notify (session_id from the ACTUAL inbound envelope, non-circular #1867 proof) +
     // _save_state (the e2e decode advanced the ratchet — persist unconditionally on the accept path).
-    fn mig_e2e_deliver_tail (sender_id: global_id, wire_id: str, env_sid: bin+) -> transaction::action::type[]
+    fn mig_e2e_deliver_tail (sender_id: global_id, wire_id: str, env_sid: bin+, in_to: str, in_from: str) -> transaction::action::type[]
     {
         acts is transaction::action::type[] = [].
         // core 0.11 self-heal: a successful decode from this cid means the pair converged —
@@ -2885,9 +3037,9 @@ library a2a_messaging loads libraries
         if (rekey_served sender_id) != NIL { delete rekey_served sender_id. }
         // Record the delivery for the at-least-once redrive dedup (no-op on ""). Rides the
         // same tx as the deposit, so guard and inbox commit or roll back together.
-        delivered_note sender_id wire_id.
+        delivered_note sender_id wire_id (names_key in_from in_to).
         if wire_id != ""
-        { sc receipt_actions sender_id "delivered" [wire_id] -- ( -> a) { acts (_count acts|) -> a. } }
+        { sc receipt_actions sender_id "delivered" [wire_id] in_to in_from -- ( -> a) { acts (_count acts|) -> a. } }
         acts (_count acts|) -> _notify_agent ($event -> $e2e_app_recv, $cid -> sender_id, $session_id -> env_sid, $ok -> TRUE, $wire_id -> wire_id).
         acts (_count acts|) -> _save_state NIL.
         return acts.
@@ -2998,6 +3150,12 @@ library a2a_messaging loads libraries
                 // Idempotent: already gone (or never a contact). Success, no writes.
                 return transaction::success [].
             }
+            e_from = opt_name (iv $from_name).
+            e_to = opt_name (iv $to_name).
+            if e_from != "" && e_to != ""
+            {
+                return transaction::success (apply_named_removal_actions sender_id e_to e_from rm_reason "e2e").
+            }
             rm_name = rex? $name.
             racts2 is transaction::action::type[] = apply_peer_removal_actions sender_id.
             racts2 (_count racts2|) -> _notify_agent (
@@ -3023,18 +3181,24 @@ library a2a_messaging loads libraries
 
         if (wire_id_valid wire_id) != TRUE
         { return transaction::success (mig_e2e_invalid_wire_actions sender_id env_sid do_ic pre_sid FALSE). }
+        // C4: the named operation (read off the decrypted inner body).
+        in_from = opt_name (iv $from_name).
+        in_to = opt_name (iv $to_name).
 
         // core 0.11 self-heal: at-least-once redrive dedup. An already-delivered wire_id
         // RE-ACKS (so the sender's unacked buffer clears even when the first receipt was
         // lost) but never re-deposits into the inbox. The decode above ADVANCED the
         // ratchet — persist it (the _save_state below), or a restart would desync again.
-        if wire_id != "" && (wire_seen sender_id wire_id)
+        // C4: only a duplicate of the SAME named operation is recognised (and re-acked
+        // with the recorded names); a duplicate wire id with other names is treated as
+        // a fresh message and goes through the inbound check.
+        if wire_id != "" && (wire_seen sender_id wire_id (names_key in_from in_to))
         {
             dacts is transaction::action::type[] = [].
             // Review #10: a duplicate can be the FIRST proof of the migrated session —
             // the implicit-confirm promotion must not be skipped or committed stalls.
             if do_ic { sc mig_e2e_promote_actions sender_id ((contact_migration sender_id)?) -- ( -> a) { dacts (_count dacts|) -> a. } }
-            sc receipt_actions sender_id "delivered" [wire_id] -- ( -> a) { dacts (_count dacts|) -> a. }
+            sc receipt_actions sender_id "delivered" [wire_id] in_to in_from -- ( -> a) { dacts (_count dacts|) -> a. }
             // Convergence must not be skipped on the duplicate path (finding I): the
             // decode above was a REAL successful decode — reset both re-key budgets
             // (a future genuine desync needs a fresh one), and if it was a pre-key
@@ -3055,15 +3219,26 @@ library a2a_messaging loads libraries
         // do_ic: promote BEFORE deliver, SAME tx (must-fix-C rollback — see mig_e2e_promote_actions).
         if do_ic { sc mig_e2e_promote_actions sender_id ((contact_migration sender_id)?) -- ( -> a) { actions (_count actions|) -> a. } }
 
-        sender = contacts sender_id.
-        sender_name is str+ = NIL.
-        if sender != NIL { sender_name -> sender? $name. }
+        // C4 inbound check BEFORE the hook. A rejection COMMITS: the decode above
+        // advanced the ratchet, so the state is saved and the next valid message
+        // still decrypts. No dedup note is written for a rejected message.
+        rcode = inbound_check sender_id in_to in_from.
+        if rcode != ""
+        {
+            sc inbound_rejected_actions sender_id wire_id rcode in_to in_from -- ( -> a) { actions (_count actions|) -> a. }
+            return transaction::success actions.
+        }
+        in_key is name_contact_key_t = ($local -> in_to, $peer -> sender_id, $remote -> in_from).
+        in_row = (name_contacts in_key)?.
         // Deliver plaintext through the app hook (the ONLY exit for the decrypted body). It may ABORT
         // (unknown sender / rejected) — then nothing is delivered, the do_ic promotion rolls back, and
         // no receipt/notify is emitted (the tx is atomic).
         sc on_message_received (
             $sender_id   -> sender_id,
-            $sender_name -> sender_name,
+            $sender_name -> (in_row $name),
+            $identity    -> in_to,
+            $from_name   -> in_from,
+            $from_type   -> (in_row $type),
             $text        -> text,
             $date        -> msg_date,
             $wire_id     -> wire_id,
@@ -3077,7 +3252,7 @@ library a2a_messaging loads libraries
         post_sid is bin+ = e2e::active_session_id sender_id.
         if pre_sid != NIL && post_sid != NIL && (pre_sid?) != (post_sid?)
         { sc redrive_unacked_actions sender_id -- ( -> a) { actions (_count actions|) -> a. } }
-        sc mig_e2e_deliver_tail sender_id wire_id env_sid -- ( -> a) { actions (_count actions|) -> a. }
+        sc mig_e2e_deliver_tail sender_id wire_id env_sid in_to in_from -- ( -> a) { actions (_count actions|) -> a. }
         // §5.4 trigger (the PRODUCTION-GAP fix): an already-e2e pair receives app data HERE (it never
         // plaintext-receives), so mirror the plaintext-handler liveness offer. Fires once — then
         // contact_migration!=NIL (+ the epoch pin) gate it. Reads STORED contact_caps/pv (no re-learn).
@@ -3150,18 +3325,20 @@ library a2a_messaging loads libraries
 
         if (wire_id_valid wire_id) != TRUE
         { return transaction::success (mig_e2e_invalid_wire_actions sender_id env_sid do_ic pre_sid TRUE). }
+        in_from = opt_name (iv $from_name).
+        in_to = opt_name (iv $to_name).
 
         // At-least-once redrive dedup for FILES (finding E) — mirrors the message
         // handler: a re-delivered wire_id RE-ACKS (the sender's buffer clears even
         // when the first receipt was lost) but never re-deposits the file. Includes
         // the same convergence as the message path (finding I): budget resets + the
         // session-replace redrive. Without this a file redrive deposited a duplicate.
-        if wire_id != "" && (wire_seen sender_id wire_id)
+        if wire_id != "" && (wire_seen sender_id wire_id (names_key in_from in_to))
         {
             fdacts is transaction::action::type[] = [].
             // Review #10: same implicit-confirm promotion as the message dup path.
             if do_ic { sc mig_e2e_promote_actions sender_id ((contact_migration sender_id)?) -- ( -> a) { fdacts (_count fdacts|) -> a. } }
-            sc receipt_actions sender_id "delivered" [wire_id] -- ( -> a) { fdacts (_count fdacts|) -> a. }
+            sc receipt_actions sender_id "delivered" [wire_id] in_to in_from -- ( -> a) { fdacts (_count fdacts|) -> a. }
             if (rekey_pending sender_id) != NIL { delete rekey_pending sender_id. }
             if (rekey_served sender_id) != NIL { delete rekey_served sender_id. }
             fdup_post_sid is bin+ = e2e::active_session_id sender_id.
@@ -3175,12 +3352,20 @@ library a2a_messaging loads libraries
         actions is transaction::action::type[] = [].
         if do_ic { sc mig_e2e_promote_actions sender_id ((contact_migration sender_id)?) -- ( -> a) { actions (_count actions|) -> a. } }
 
-        sender = contacts sender_id.
-        sender_name is str+ = NIL.
-        if sender != NIL { sender_name -> sender? $name. }
+        rcode = inbound_check sender_id in_to in_from.
+        if rcode != ""
+        {
+            sc inbound_rejected_actions sender_id wire_id rcode in_to in_from -- ( -> a) { actions (_count actions|) -> a. }
+            return transaction::success actions.
+        }
+        in_key is name_contact_key_t = ($local -> in_to, $peer -> sender_id, $remote -> in_from).
+        in_row = (name_contacts in_key)?.
         sc on_file_received (
             $sender_id   -> sender_id,
-            $sender_name -> sender_name,
+            $sender_name -> (in_row $name),
+            $identity    -> in_to,
+            $from_name   -> in_from,
+            $from_type   -> (in_row $type),
             $filename    -> filename,
             $mime        -> mime,
             $data        -> data,
@@ -3192,7 +3377,7 @@ library a2a_messaging loads libraries
         post_sid is bin+ = e2e::active_session_id sender_id.
         if pre_sid != NIL && post_sid != NIL && (pre_sid?) != (post_sid?)
         { sc redrive_unacked_actions sender_id -- ( -> a) { actions (_count actions|) -> a. } }
-        sc mig_e2e_deliver_tail sender_id wire_id env_sid -- ( -> a) { actions (_count actions|) -> a. }
+        sc mig_e2e_deliver_tail sender_id wire_id env_sid in_to in_from -- ( -> a) { actions (_count actions|) -> a. }
         // §5.4 trigger (the PRODUCTION-GAP fix, _file analogue of the message handler): an already-e2e
         // pair receiving a FILE over e2e must also auto-offer. Fires once; contact_migration!=NIL (+ epoch
         // pin) gate it; do_ic and the trigger stay mutually exclusive (see handle_receive_e2e_message).
@@ -3227,7 +3412,12 @@ library a2a_messaging loads libraries
         // Registry classification (rcp, M1 abort-free): bad shape => ignore.
         if a2a_versions::rcp_shape_ok args != TRUE { return transaction::success []. }
         kind = (args $kind) safe str.
-        if kind != "delivered" && kind != "read" { return transaction::success []. }
+        if kind != "delivered" && kind != "read" && kind != "rejected" { return transaction::success []. }
+        // C4 names: $from_name = the peer identity that received my message,
+        // $to_name = my identity that sent it. $code only on "rejected".
+        r_from = a2a_versions::opt_str (args $from_name) "".
+        r_to = a2a_versions::opt_str (args $to_name) "".
+        r_code = a2a_versions::opt_str (args $code) "".
 
         // Tolerant per-element wire_id extraction (mistyped entries skipped).
         ids is str[] = [].
@@ -3248,7 +3438,10 @@ library a2a_messaging loads libraries
             $sender_id -> sender_id,
             $kind      -> kind,
             $wire_ids  -> ids,
-            $date      -> rdate
+            $date      -> rdate,
+            $code      -> r_code,
+            $identity  -> r_to,
+            $from_name -> r_from
         ) -- ( -> a)
         {
             actions (_count actions|) -> a.
@@ -3256,7 +3449,9 @@ library a2a_messaging loads libraries
         // core 0.11 self-heal: a delivered/read receipt retires the redrive retention for
         // these wire_ids. Persist the shrink — otherwise a restart resurrects acked entries
         // and a later redrive would duplicate them.
-        if unacked_clear sender_id ids
+        // Only the named operation's retention clears (a rejected message will never
+        // be delivered, so its retention clears too — but only that operation's).
+        if unacked_clear sender_id ids (names_key r_to r_from)
         {
             actions (_count actions|) -> _save_state NIL.
         }

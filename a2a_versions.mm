@@ -667,6 +667,18 @@ library a2a_versions loads library a2a_protocol
         $pv           -> int,
         $message_kind -> a2a_protocol::message_kind_t
     ).
+    // v11 (C4): both ends are named — $from_name (sending identity) and $to_name
+    // (receiving identity), inside the encrypted body. The receiver's inbound check
+    // (a2a_messaging::inbound_check) decides delivery; the registry only types them.
+    metadef msg_payload_v11_t: (
+        $text         -> str,
+        $wire_id      -> str,
+        $reply_to     -> a2a_protocol::reply_ref_t+,
+        $pv           -> int,
+        $message_kind -> a2a_protocol::message_kind_t,
+        $from_name    -> str,
+        $to_name      -> str
+    ).
     metadef msg_payload_t: msg_payload_v10_t || msg_payload_v9_t.
     metadef msg_versions_t: [msg_payload_v9_t, msg_payload_v10_t].
     metadef rmsg_targ_t: rmsg_targ_v2_t.
@@ -688,6 +700,10 @@ library a2a_versions loads library a2a_protocol
         if is_str (raw $text) != TRUE
             || ((raw $wire_id) != NIL && is_str (raw $wire_id) != TRUE)
             || ((raw $pv) != NIL && is_int (raw $pv) != TRUE)
+        {
+            return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "msg" v msg_max_version).
+        }
+        if v >= 11 && (is_str (raw $from_name) != TRUE || is_str (raw $to_name) != TRUE)
         {
             return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "msg" v msg_max_version).
         }
@@ -735,6 +751,18 @@ library a2a_versions loads library a2a_protocol
         $date     -> time+,
         $pv       -> int+
     ).
+    // v11 (C4): the receipt names its sender ($from_name = the identity that received
+    // the message) and target ($to_name = the original sender identity); $kind adds
+    // "rejected" with a $code ("identity_not_found" | "not_a_contact").
+    metadef rcp_targ_v11_t: (
+        $kind      -> str,
+        $wire_ids  -> any,
+        $date      -> time+,
+        $pv        -> int+,
+        $from_name -> str,
+        $to_name   -> str,
+        $code      -> str+
+    ).
     metadef rcp_targ_t: rcp_targ_v1_t.
     fn rcp_version_of (raw: any) -> int
     {
@@ -748,7 +776,10 @@ library a2a_versions loads library a2a_protocol
     fn rcp_shape_ok (raw: any) -> bool
     {
         ids = raw $wire_ids.
-        return is_str (raw $kind) && ids != NIL && (_typeof ids) == "IMMUTABLE_DICTIONARY".
+        return is_str (raw $kind) && ids != NIL && (_typeof ids) == "IMMUTABLE_DICTIONARY"
+            && ((raw $from_name) == NIL || is_str (raw $from_name))
+            && ((raw $to_name) == NIL || is_str (raw $to_name))
+            && ((raw $code) == NIL || is_str (raw $code)).
     }
 
     // receive_contact_removal $targ (core 0.13, class-B new surface — single
@@ -763,6 +794,16 @@ library a2a_versions loads library a2a_protocol
     metadef crm_targ_v1_t: (
         $reason -> str+,     // free-text/enum hint, e.g. "user" | "room_close"; NEVER load-bearing
         $pv     -> int+      // wire dialect stamp; nullable so a future unstamped sender degrades
+    ).
+    // v11 (C4): the notice names the removed row — $from_name (the remover's
+    // identity) and $to_name (the receiver's identity). Still no cid field: the
+    // removed peer is the authenticated envelope sender, and the names only select
+    // which of the sender's rows goes.
+    metadef crm_targ_v11_t: (
+        $reason    -> str+,
+        $pv        -> int+,
+        $from_name -> str+,
+        $to_name   -> str+
     ).
     metadef crm_targ_t: crm_targ_v1_t.
     // Introduction dialect 9 — this surface cannot predate 0.10 (cf. rcp -> 7,
@@ -781,7 +822,9 @@ library a2a_versions loads library a2a_protocol
     fn crm_shape_ok (raw: any) -> bool
     {
         r = raw $reason.
-        return (r == NIL || is_str r) && ((raw $pv) == NIL || is_int (raw $pv)).
+        return (r == NIL || is_str r) && ((raw $pv) == NIL || is_int (raw $pv))
+            && ((raw $from_name) == NIL || is_str (raw $from_name))
+            && ((raw $to_name) == NIL || is_str (raw $to_name)).
     }
 
     // receive_file $targ (v5 adds only the $pv stamp — same shape).
@@ -792,6 +835,17 @@ library a2a_versions loads library a2a_protocol
         $wire_id  -> str+,
         $reply_to -> any,
         $pv       -> int+
+    ).
+    // v11 (C4): names, as for msg.
+    metadef rfil_targ_v11_t: (
+        $filename  -> str,
+        $data      -> bin,
+        $mime      -> str+,
+        $wire_id   -> str+,
+        $reply_to  -> any,
+        $pv        -> int+,
+        $from_name -> str,
+        $to_name   -> str
     ).
     metadef rfil_targ_t: rfil_targ_v2_t.
     fn rfil_version_of (raw: any) -> int

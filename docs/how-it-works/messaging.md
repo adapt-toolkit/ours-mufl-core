@@ -23,6 +23,22 @@ Sequence diagram: [Send & receive messages](../workflows/messaging.md).
 Both abort with `Contact has no address document.` if the contact has no registered address
 document (see below).
 
+## Names on the wire and the inbound check
+
+Every app payload names both ends inside the encrypted body: `$from_name` (the sending
+identity) and `$to_name` (the receiving identity). `send_message` and `send_file` take
+`$identity` and resolve `$contact` among that identity's contact rows.
+
+Before any app hook runs, the receiver checks that `$to_name` is an exposed identity and that the
+row `(to_name, sender principal, from_name)` exists. On failure the transaction still commits (an
+e2e decode has already advanced the ratchet, so the state is saved and the next valid message
+decrypts) and the sender gets a `rejected` receipt with `$code` `identity_not_found` or
+`not_a_contact`. A payload without names is rejected the same way.
+
+Receipts (`delivered`, `read`, `rejected`) carry both names. Redrive retention and the receive
+dedup window are kept per peer but keyed by the named operation, so a receipt clears, and a
+duplicate is recognised, only for the same (sender identity, receiver identity) pair.
+
 ## Inbound
 
 | Transaction name | Source constant | Payload |

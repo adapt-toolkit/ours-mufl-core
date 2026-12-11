@@ -261,7 +261,8 @@ application actor loads libraries
             encrypted_channel::send_encrypted_tx target_id (
                 $name -> "::a2a_messaging::receive_message",
                 $targ -> ($text -> text, $wire_id -> wid, $pv -> a2a_versions::wire_version,
-                          $message_kind -> a2a_protocol::message_kind_text) ),
+                          $message_kind -> a2a_protocol::message_kind_text,
+                          $from_name -> "self", $to_name -> "self") ),
             _return_data ($sent_to -> target_id, $wire_id -> wid) ].
     }
 
@@ -414,9 +415,10 @@ application actor loads libraries
         reply is a2a_protocol::reply_ref_t+ = ($wire_id -> "typed-origin", $sentence -> 3).
         inner = _write ($text -> "{\"result\":\"typed-redrive\"}", $wire_id -> "typed-redrive-w",
             $reply_to -> reply, $pv -> a2a_versions::wire_version,
-            $message_kind -> a2a_protocol::message_kind_command_result).
+            $message_kind -> a2a_protocol::message_kind_command_result,
+            $from_name -> "self", $to_name -> "self").
         delete a2a_messaging::unacked_e2e cid.
-        a2a_messaging::unacked_note cid "m" "typed-redrive-w" inner now.
+        a2a_messaging::unacked_note cid "m" "typed-redrive-w" inner now (a2a_messaging::names_key "self" "self").
         acts is transaction::action::type[] = a2a_messaging::redrive_unacked_actions cid.
         acts (_count acts|) -> _return_data ($actions -> (_count acts|)).
         return transaction::success acts.

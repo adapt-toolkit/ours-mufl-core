@@ -310,7 +310,7 @@ async function main() {
   // handle_receive_e2e_message → on_message_received), over the MIGRATED (epoch-pinned) session. ═══
   await mutate(hiN, '::actor::qa_recv_reset', {});
   const bMsg = 'increment-B: app text delivered over the migrated e2e session, REAL handlers';
-  const bSend = await mutate(loN, '::a2a_messaging::send_message', { contact: hiN.name, text: bMsg });
+  const bSend = await mutate(loN, '::a2a_messaging::send_message', { identity: 'self', contact: hiN.name, text: bMsg });
   ok(bSend.Reduce('route').Visualize() === 'e2e', 'app-e2e(B) send: send_message routed "e2e" (cored over the migrated session as receive_e2e_message_tx, not boxed legacy)');
   await sleep(4000);   // the e2e box relays over the broker
   ok(ro(hiN, '::actor::qa_recv_last', {}).Reduce('text').Visualize() === bMsg, 'app-e2e(B) recv: handle_receive_e2e_message decrypted + DELIVERED the plaintext to on_message_received');
@@ -319,7 +319,7 @@ async function main() {
   // File analogue: send_file → receive_e2e_file → on_file_received.
   await mutate(hiN, '::actor::qa_recv_reset', {});
   const bFile = Buffer.from('increment-B file bytes riding the migrated e2e session');
-  const bfSend = await mutate(loN, '::a2a_messaging::send_file', { contact: hiN.name, filename: 'b.bin', mime: 'application/octet-stream', data: binv(loN, bFile) });
+  const bfSend = await mutate(loN, '::a2a_messaging::send_file', { identity: 'self', contact: hiN.name, filename: 'b.bin', mime: 'application/octet-stream', data: binv(loN, bFile) });
   ok(bfSend.Reduce('route').Visualize() === 'e2e', 'app-e2e(B) send_file: routed "e2e" (cored over the migrated session as receive_e2e_file_tx)');
   await sleep(4000);
   { const fr = ro(hiN, '::actor::qa_recv_last', {});
@@ -434,7 +434,7 @@ async function main() {
   ok(ro(E3, '::actor::qa_e2e_route', { cid: E4.cid }).Reduce('route').Visualize() === 'e2e', 'seen-not-epoch: app-data route == "e2e" for a seen (no-epoch) contact');
   await mutate(E4, '::actor::qa_recv_reset', {});
   const sMsg = 'seen-not-epoch: app over an already-E2E session, no migration in play';
-  const sSend = await mutate(E3, '::a2a_messaging::send_message', { contact: 'E4', text: sMsg });
+  const sSend = await mutate(E3, '::a2a_messaging::send_message', { identity: 'self', contact: 'E4', text: sMsg });
   ok(sSend.Reduce('route').Visualize() === 'e2e', 'seen-not-epoch: send_message boxed as receive_e2e_message_tx (send-side consistency)');
   await sleep(4000);
   ok(ro(E4, '::actor::qa_recv_last', {}).Reduce('text').Visualize() === sMsg, 'seen-not-epoch: receive ACCEPTS + decrypts + delivers (accept-gate = e2e_pinned/seen, closes the latent drop)');
@@ -456,7 +456,7 @@ async function main() {
   await mutate(E5, '::actor::qa_learn_peer', { cid: E6.cid, pv: 9, caps: ['core.e2e'] });
   ok(ro(E5, '::actor::qa_e2e_route', { cid: E6.cid }).Reduce('route').Visualize() === 'e2e', 'accept-reject: sender routes e2e (it has seen the peer)');
   await mutate(E6, '::actor::qa_recv_reset', {});
-  const rSend = await mutate(E5, '::a2a_messaging::send_message', { contact: 'E6', text: 'must be rejected — receiver has not seen this peer' });
+  const rSend = await mutate(E5, '::a2a_messaging::send_message', { identity: 'self', contact: 'E6', text: 'must be rejected — receiver has not seen this peer' });
   ok(rSend.Reduce('route').Visualize() === 'e2e', 'accept-reject: sender boxed the app as receive_e2e_message_tx');
   await sleep(4000);
   ok(ro(E6, '::actor::qa_recv_last', {}).Reduce('text').Visualize() === '', 'accept-reject: receiver DROPS the e2e box (not e2e_pinned, not committed → reject BEFORE decode, no delivery/session mutation)');
@@ -782,11 +782,11 @@ async function main() {
 
     // Establish + advance the live session BOTH ways.
     await mutate(RB, '::actor::qa_recv_reset', {});
-    await mutate(RA, '::a2a_messaging::send_message', { contact: 'RLB', text: 'reload-a1' });
+    await mutate(RA, '::a2a_messaging::send_message', { identity: 'self', contact: 'RLB', text: 'reload-a1' });
     await sleep(3000);
     ok(ro(RB, '::actor::qa_recv_last', {}).Reduce('text').Visualize() === 'reload-a1', 'reload: pre-reload A→B delivered (live e2e session established)');
     await mutate(RA, '::actor::qa_recv_reset', {});
-    await mutate(RB, '::a2a_messaging::send_message', { contact: 'RLA', text: 'reload-b1' });
+    await mutate(RB, '::a2a_messaging::send_message', { identity: 'self', contact: 'RLA', text: 'reload-b1' });
     await sleep(3000);
     ok(ro(RA, '::actor::qa_recv_last', {}).Reduce('text').Visualize() === 'reload-b1', 'reload: pre-reload B→A delivered (ratchet advanced both ways)');
 
@@ -815,7 +815,7 @@ async function main() {
 
     // THE GAP: B — still on the pre-reload session — sends BEFORE A2 sends anything.
     await mutate(RA2, '::actor::qa_recv_reset', {});
-    await mutate(RB, '::a2a_messaging::send_message', { contact: 'RLA', text: 'reload-in-gap' });
+    await mutate(RB, '::a2a_messaging::send_message', { identity: 'self', contact: 'RLA', text: 'reload-in-gap' });
     await sleep(4000);
     ok(ro(RA2, '::actor::qa_recv_last', {}).Reduce('text').Visualize() === 'reload-in-gap',
        'reload: the reloaded packet DECRYPTS B\'s in-gap message on the restored session (page-reload message-loss FIXED)');
@@ -844,8 +844,8 @@ async function main() {
 
     // Live e2e sessions to BOTH peers (send establishes + advances the ratchet).
     await mutate(XB, '::actor::qa_recv_reset', {});
-    await mutate(XA, '::a2a_messaging::send_message', { contact: 'RMB', text: 'rmv-to-b' });
-    await mutate(XA, '::a2a_messaging::send_message', { contact: 'RMC', text: 'rmv-to-c' });
+    await mutate(XA, '::a2a_messaging::send_message', { identity: 'self', contact: 'RMB', text: 'rmv-to-b' });
+    await mutate(XA, '::a2a_messaging::send_message', { identity: 'self', contact: 'RMC', text: 'rmv-to-c' });
     await sleep(4000);
     ok(ro(XB, '::actor::qa_recv_last', {}).Reduce('text').Visualize() === 'rmv-to-b', 'rmv: pre-removal A→B delivered over e2e (live session established)');
     const sidB = hex(getBin(ro(XA, '::actor::qa_e2e_active', { cid: XB.cid }), 'sid'));
@@ -884,7 +884,7 @@ async function main() {
     await mutate(XA2, '::actor::qa_learn_peer', { cid: XB.cid, pv: 9, caps: ['core.e2e'] });
     await mutate(XB, '::actor::qa_learn_peer', { cid: XA2.cid, pv: 9, caps: ['core.e2e'] });
     await mutate(XB, '::actor::qa_recv_reset', {});
-    await mutate(XA2, '::a2a_messaging::send_message', { contact: 'RMB', text: 'rmv-fresh' });
+    await mutate(XA2, '::a2a_messaging::send_message', { identity: 'self', contact: 'RMB', text: 'rmv-fresh' });
     await sleep(4000);
     ok(ro(XB, '::actor::qa_recv_last', {}).Reduce('text').Visualize() === 'rmv-fresh', 'rmv: post-re-add A→B delivered over e2e');
     const sidB2 = hex(getBin(ro(XA2, '::actor::qa_e2e_active', { cid: XB.cid }), 'sid'));

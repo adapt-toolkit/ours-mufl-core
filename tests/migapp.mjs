@@ -113,7 +113,7 @@ async function main() {
     await mutate(I, '::actor::qa_recv_reset', {});
     await mutate(R, '::actor::qa_recv_reset', {});
     await mutate(I, '::actor::qa_set_contact_command_catalog', { cid: R.cid, catalog: '{"commands":["queued"]}' });
-    const queued = await mutate(I, '::a2a_messaging::send_message', {
+    const queued = await mutate(I, '::a2a_messaging::send_message', { identity: 'self',
       contact: R.name, text: '{"command":"queued"}', message_kind: 'command',
       reply_to: { wire_id: 'queued-origin', sentence: 2 }
     });
@@ -121,7 +121,7 @@ async function main() {
       'typed migration queue: command is deferred during the committed window');
     const flushNotifyStart = I.notifies.length;
     const appPt = 'responder app on the new session BEFORE the explicit confirm';
-    const s = await mutate(R, '::a2a_messaging::send_message', { contact: I.name, text: appPt });
+    const s = await mutate(R, '::a2a_messaging::send_message', { identity: 'self', contact: I.name, text: appPt });
     ok(s.Reduce('route').Visualize() === 'e2e', 'responder boxed its app as receive_e2e_message_tx (routes e2e)');
     await sleep(4000);
     ok(ro(I, '::actor::qa_recv_last', {}).Reduce('text').Visualize() === appPt, 'implicit-confirm: app DELIVERED to the app hook');
@@ -156,7 +156,7 @@ async function main() {
   { const { I, R } = await synthCommitted('rb');
     await mutate(I, '::actor::qa_recv_reset', {});
     await mutate(I, '::actor::qa_recv_set_abort', { abort: true });
-    await mutate(R, '::a2a_messaging::send_message', { contact: I.name, text: 'should roll back — app hook will abort' });
+    await mutate(R, '::a2a_messaging::send_message', { identity: 'self', contact: I.name, text: 'should roll back — app hook will abort' });
     await sleep(4000);
     ok(ro(I, '::actor::qa_recv_last', {}).Reduce('text').Visualize() === '', 'rollback: nothing delivered (app hook aborted)');
     ok(ro(I, '::actor::qa_mig_state', { cid: R.cid }).Reduce('phase').Visualize() === 'committed', '★ rollback: FSM stays COMMITTED (promotion rolled back with the tx)');
@@ -171,7 +171,7 @@ async function main() {
     ok(liveSid.length > 0 && hex(liveSid) !== hex(sid), 'setup: initiator has a LIVE session distinct from the staged rotation');
     await mutate(I, '::actor::qa_recv_reset', {});
     const appPt = 'already-e2e committed: app on the rotation';
-    await mutate(R, '::a2a_messaging::send_message', { contact: I.name, text: appPt });
+    await mutate(R, '::a2a_messaging::send_message', { identity: 'self', contact: I.name, text: appPt });
     await sleep(4000);
     ok(ro(I, '::actor::qa_recv_last', {}).Reduce('text').Visualize() === appPt, 'already-e2e: app DELIVERED (decoded on the staged rotation)');
     ok(ro(I, '::actor::qa_mig_state', { cid: R.cid }).Reduce('phase').Visualize() === 'committed', '★ already-e2e: NO promote (stays committed — explicit confirm promotes, not the app)');
@@ -182,7 +182,7 @@ async function main() {
   console.log('=== migapp: interleave {app→confirm} — app promotes, confirm no-op → EXACTLY ONE promotion ===');
   { const { I, R, sid } = await synthCommitted('iac');
     await mutate(I, '::actor::qa_recv_reset', {});
-    await mutate(R, '::a2a_messaging::send_message', { contact: I.name, text: 'app first' });
+    await mutate(R, '::a2a_messaging::send_message', { identity: 'self', contact: I.name, text: 'app first' });
     await sleep(4000);
     ok(ro(I, '::actor::qa_mig_state', { cid: R.cid }).Reduce('phase').Visualize() === 'active', 'interleave A: app promoted to active (1st promotion)');
     const act1 = hex(getBin(ro(I, '::actor::qa_e2e_active', { cid: R.cid }), 'sid'));
@@ -199,7 +199,7 @@ async function main() {
     await sleep(4000);
     ok(ro(I, '::actor::qa_mig_state', { cid: R.cid }).Reduce('phase').Visualize() === 'active', 'interleave B: confirm promoted to active (the ONLY promotion)');
     ok(hex(getBin(ro(I, '::actor::qa_e2e_active', { cid: R.cid }), 'sid')) === hex(sid), 'interleave B: active == the migrated session');
-    await mutate(R, '::a2a_messaging::send_message', { contact: I.name, text: 'app after confirm' });
+    await mutate(R, '::a2a_messaging::send_message', { identity: 'self', contact: I.name, text: 'app after confirm' });
     await sleep(4000);
     ok(ro(I, '::actor::qa_recv_last', {}).Reduce('text').Visualize() === 'app after confirm', 'interleave B: app DELIVERED on the migrated session');
     ok(hex(getBin(ro(I, '::actor::qa_e2e_active', { cid: R.cid }), 'sid')) === hex(sid), '★ interleave B: session unchanged by the app → EXACTLY ONE promotion (the confirm)');
@@ -310,7 +310,7 @@ async function main() {
     await mutate(I, '::actor::qa_strip_peer_ads', {});
     ok(ro(I, '::actor::qa_e2e_route', { cid: R.cid }).Reduce('route').Visualize() === 'downgrade_refused', 'route-level view: pin present but peer bundle GONE → downgrade_refused (never box a migrated peer)');
     let err = '';
-    try { await mutate(I, '::a2a_messaging::send_message', { contact: R.name, text: 'sent while pinned + no AD' }); } catch (e) { err = String(e?.message ?? e); }
+    try { await mutate(I, '::a2a_messaging::send_message', { identity: 'self', contact: R.name, text: 'sent while pinned + no AD' }); } catch (e) { err = String(e?.message ?? e); }
     ok(/Contact has no address document\./.test(err), '★ no-AD: the send aborts plainly BEFORE the migration route (contact restore was removed; nothing is queued, boxed or downgraded)'); }
 
   // ── §5.8 peer re-keys between ack and commit → supersede-or-complete (NO downgrade either way).
@@ -373,7 +373,7 @@ async function main() {
     const dg = await mutate(I, '::actor::qa_downgrade_peer_ad', { cid: R.cid });
     ok(T(dg.Reduce('ok').Visualize()), 'setup: peer AD downgraded to v1 IN PLACE (present in peer_ads, but no e2e_bundle)');
     ok(ro(I, '::actor::qa_e2e_route', { cid: R.cid }).Reduce('route').Visualize() === 'downgrade_refused', '★ v1-no-bundle: pinned + peer_ads PRESENT-but-v1 → route downgrade_refused (fail closed — pin governs, no v2 bundle to ride)');
-    const s = await mutate(I, '::a2a_messaging::send_message', { contact: R.name, text: 'to a v1-downgraded pinned peer' });
+    const s = await mutate(I, '::a2a_messaging::send_message', { identity: 'self', contact: R.name, text: 'to a v1-downgraded pinned peer' });
     ok(T(s.Reduce('downgrade_refused').Visualize()) && s.Reduce('code').Visualize() === 'e2e_downgrade_refused', '★ v1-no-bundle: send → typed downgrade_refused ($code e2e_downgrade_refused) — the anti-downgrade barrier holds (never boxed to plaintext)');
     ok(!T(s.Reduce('deferred').Visualize()), '★ v1-no-bundle: NOT deferred to restore — peer_ads is PRESENT (v1), so it does not restore-loop on an AD that is actually there (the degraded/restore branch is peer_ads==NIL only)'); }
 
@@ -400,7 +400,7 @@ async function main() {
     ok(!T(ro(RCV, '::actor::qa_mig_state', { cid: SND.cid }).Reduce('present').Visualize()), 'D-msg setup: no migration on the receiver before inbound e2e (the gap — the e2e receive handler never triggered)');
     await mutate(RCV, '::actor::qa_recv_reset', {});
     const appPt = 'inbound e2e app message on an already-e2e pair';
-    const s = await mutate(SND, '::a2a_messaging::send_message', { contact: RCV.name, text: appPt });
+    const s = await mutate(SND, '::a2a_messaging::send_message', { identity: 'self', contact: RCV.name, text: appPt });
     ok(s.Reduce('route').Visualize() === 'e2e', 'D-msg: sender routes the app e2e (receive_e2e_message_tx) — the already-e2e path that had no trigger');
     await sleep(10000);   // delivery + offer → ack → commit → confirm
     ok(ro(RCV, '::actor::qa_recv_last', {}).Reduce('text').Visualize() === appPt, 'D-msg: the inbound e2e app message was DELIVERED to the app hook (over the existing born-DR session)');
@@ -413,7 +413,7 @@ async function main() {
     ok(!T(rSt.Reduce('present').Visualize()), '★ D-msg(B2): a born-DR pair does NOT migrate on inbound e2e — no contact_migration on the receiver (migration reserved for legacy)');
     ok(!T(sSt.Reduce('present').Visualize()), '★ D-msg(B2): the born-DR peer likewise did not migrate');
     // A second inbound e2e message likewise starts no migration (stays pure born-DR).
-    await mutate(SND, '::a2a_messaging::send_message', { contact: RCV.name, text: 'second message stays born-DR' });
+    await mutate(SND, '::a2a_messaging::send_message', { identity: 'self', contact: RCV.name, text: 'second message stays born-DR' });
     await sleep(4000);
     ok(!T(ro(RCV, '::actor::qa_mig_state', { cid: SND.cid }).Reduce('present').Visualize()), '★ D-msg(B2): a second inbound e2e message still does NOT migrate (stays pure born-DR)'); }
 
@@ -429,7 +429,7 @@ async function main() {
     await mutate(SND, '::actor::qa_learn_peer', { cid: RCV.cid, pv: 9, caps: ['core.e2e'] });
     ok(!T(ro(RCV, '::actor::qa_mig_state', { cid: SND.cid }).Reduce('present').Visualize()), 'D-file setup: no migration on the receiver before inbound e2e file');
     await mutate(RCV, '::actor::qa_recv_reset', {});
-    const s = await mutate(SND, '::a2a_messaging::send_file', { contact: RCV.name, filename: 'photo.bin', mime: 'application/octet-stream', data: binv(SND, Buffer.from('e2e-file-payload')) });
+    const s = await mutate(SND, '::a2a_messaging::send_file', { identity: 'self', contact: RCV.name, filename: 'photo.bin', mime: 'application/octet-stream', data: binv(SND, Buffer.from('e2e-file-payload')) });
     ok(s.Reduce('route').Visualize() === 'e2e', 'D-file: sender routes the file e2e (receive_e2e_file_tx)');
     await sleep(5000);
     ok(ro(RCV, '::actor::qa_recv_last', {}).Reduce('filename').Visualize() === 'photo.bin', 'D-file: the inbound e2e file was DELIVERED to on_file_received (over the existing born-DR session)');
