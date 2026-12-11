@@ -654,8 +654,10 @@ application actor loads libraries
 
     // Import a minimal blob holding one contact row for `local` on `peer` (a peer
     // record is included). `expose` controls whether `local` is in the imported
-    // exposure — drives the import-boundary row checks.
-    trn qa_import_row _:($local -> local: str, $peer -> peer: global_id, $expose -> expose: bool)
+    // exposure; `remote`/`type` set the row's remote name and actor type; `dup`
+    // adds a second row of the same identity with the same display name — drives
+    // the import-boundary row checks.
+    trn qa_import_row _:($local -> local: str, $peer -> peer: global_id, $expose -> expose: bool, $remote -> remote: str, $type -> rtype: str, $dup -> dup: bool)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
         now = (current_transaction_info::get_transaction_time())?.
@@ -663,8 +665,14 @@ application actor loads libraries
         exposure "keeper" -> "agent".
         if expose { exposure local -> "agent". }
         rows is (a2a_messaging::name_contact_key_t ->> a2a_messaging::name_contact_t) = (,).
-        rk is a2a_messaging::name_contact_key_t = ($local -> local, $peer -> peer, $remote -> "far").
-        rows rk -> ($name -> "Far", $type -> "agent", $origin -> ($via -> "invite_one_time", $invite_id -> NIL, $at -> now)).
+        rk is a2a_messaging::name_contact_key_t = ($local -> local, $peer -> peer, $remote -> remote).
+        rows rk -> ($name -> "Far", $type -> rtype, $origin -> ($via -> "invite_one_time", $invite_id -> NIL, $at -> now)).
+        // $dup: a second row of the same identity (another remote) reusing the display name.
+        if dup
+        {
+            rk2 is a2a_messaging::name_contact_key_t = ($local -> local, $peer -> peer, $remote -> remote + "-2").
+            rows rk2 -> ($name -> "Far", $type -> rtype, $origin -> ($via -> "invite_one_time", $invite_id -> NIL, $at -> now)).
+        }
         peers is (global_id ->> a2a_protocol::contact_t) = (,).
         peers peer -> ($name -> "Far", $container_id -> peer).
         a2a_messaging::import_core_state (

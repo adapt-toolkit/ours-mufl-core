@@ -1174,6 +1174,19 @@ async function main() {
     ok(/NO_SUCH_CONTACT/.test(err), 'CR: another identity\'s display name does not resolve');
     err = await fails(() => mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: 'reviewer', name: 'planner' }));
     ok(/already held/.test(err), 'CR: rename refuses a display name another row of the same identity holds');
+    // An explicit address is resolved on its own, before display aliases: a row whose
+    // DISPLAY NAME spells another row's address cannot shadow (or make ambiguous) it.
+    await mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: 'reviewer', name: `planner@${A.cid}` });
+    r = await mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: `planner@${A.cid}`, name: 'pl-x' });
+    ok(r.Reduce('renamed').Visualize() === 'planner' && r.Reduce('remote_name').Visualize() === 'planner',
+      'CR: name@<CID> selects that address exactly even when another row\'s display name spells it');
+    r = await mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: `planner@${A.cid.toLowerCase()}`, name: 'planner' });
+    ok(r.Reduce('renamed').Visualize() === 'pl-x', 'CR: the CID part of name@<CID> matches in lower case');
+    r = await mutate(B, '::a2a_messaging::rename_contact', { identity: 'messenger', contact: `reviewer@${A.cid}`, name: 'reviewer' });
+    ok(r.Reduce('remote_name').Visualize() === 'reviewer' && r.Reduce('renamed').Visualize() === `planner@${A.cid}`, 'CR: the alias row is restored through its own address');
+    r = await mutate(A, '::a2a_messaging::rename_contact', { identity: 'planner', contact: B.cid.toLowerCase(), name: 'msg-p3' });
+    ok(r.Reduce('renamed').Visualize() === 'msg-p2', 'CR: a bare CID matches in lower case');
+    await mutate(A, '::a2a_messaging::rename_contact', { identity: 'planner', contact: 'msg-p3', name: 'msg-p2' });
 
     // per-row removal keeps the session for the remaining row
     CUR = 'C3 name-contacts';
@@ -1222,11 +1235,19 @@ async function main() {
     await mutate(A2, '::actor::import_state', A2.pw.packet.ParseValue(new Uint8Array(savedA)));
     ok(st(A2).rows === 1 && st(A2).c === 1 && /"name"->"messenger"/.test(lc(A2, 'planner')) && new RegExp(B.cid).test(lc(A2, 'planner')),
       'EI: export/import round-trips the contact rows');
-    err = await fails(() => mutate(A2, '::actor::qa_import_row', { local: 'ghost', peer: B.cid, expose: false }));
+    const row = (o) => ({ local: 'ghost', peer: B.cid, expose: true, remote: 'far', type: 'agent', dup: false, ...o });
+    err = await fails(() => mutate(A2, '::actor::qa_import_row', row({ expose: false })));
     ok(/Imported contact row belongs to an identity that is not exposed/.test(err), `EI: a row whose identity is not exposed is refused (${err.slice(0, 140)})`);
     ok(st(A2).rows === 1, 'EI: the refused import changed nothing');
-    await mutate(A2, '::actor::qa_import_row', { local: 'ghost', peer: B.cid, expose: true });
-    ok(st(A2).rows === 1 && /"name"->"Far"/.test(lc(A2, 'ghost')), 'EI: a consistent row imports');
+    err = await fails(() => mutate(A2, '::actor::qa_import_row', row({ remote: '' })));
+    ok(/empty identity, remote name, actor type or display name/.test(err), 'EI: a row with an empty remote name is refused');
+    err = await fails(() => mutate(A2, '::actor::qa_import_row', row({ type: '' })));
+    ok(/empty identity, remote name, actor type or display name/.test(err), 'EI: a row with an empty actor type is refused');
+    err = await fails(() => mutate(A2, '::actor::qa_import_row', row({ dup: true })));
+    ok(/share the display name "Far" within identity "ghost"/.test(err), `EI: two rows of one identity sharing a display name are refused (${err.slice(0, 120)})`);
+    ok(st(A2).rows === 1, 'EI: the refused imports changed nothing');
+    await mutate(A2, '::actor::qa_import_row', row({ type: 'printer' }));
+    ok(st(A2).rows === 1 && /"name"->"Far"/.test(lc(A2, 'ghost')) && /"type"->"printer"/.test(lc(A2, 'ghost')), 'EI: a consistent row imports, with a custom type verbatim');
 
     const ri2 = await mutate(A, '::a2a_messaging::remove_identity', { name: 'planner' });
     ok(+ri2.Reduce('peers_forgotten').Visualize() === 1 && st(A).c === 0 && st(A).rows === 0, 'CO: removing the last identity on a peer forgets the peer');

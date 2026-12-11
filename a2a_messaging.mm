@@ -575,37 +575,80 @@ library a2a_messaging loads libraries
         return ($name -> (alloc $name), $actions -> collision_actions key want (alloc $name) ((alloc $taken_by)?)).
     }
 
-    // Resolve a contact reference among the rows of ONE local identity. `ref` is
-    // a display name (unique per identity), an exact "remote@<peer cid>", or a
-    // bare peer cid, which must match exactly one row of that identity. No
-    // silent choice: several matches abort with AMBIGUOUS_DESTINATION listing
-    // the candidate addresses; none aborts with NO_SUCH_CONTACT.
+    // Container ids compare case-insensitively (a 64-hex CID may be typed in any case).
+    fn cid_text_eq (cid: global_id, text: str) -> bool
+    {
+        return (_str_to_lower (_str cid)) == (_str_to_lower text).
+    }
+
+    // Split an explicit address "name@<64-hex CID>" (parsed on the LAST '@': the CID
+    // part holds no '@', so it is exactly the last 64 characters after a final '@').
+    // NIL when `ref` does not have that syntax.
+    fn split_address (ref: str) -> ($remote -> str, $cid -> str)+
+    {
+        n = _strlen ref.
+        if n < 66 { return NIL. }
+        if (_str_left (_str_right ref 65) 1) != "@" { return NIL. }
+        return ($remote -> (_str_left ref (n - 65)), $cid -> (_str_right ref 64)).
+    }
+
+    // Resolve a contact reference among the rows of ONE local identity, in this
+    // order (v3 §7.1), each form handled on its own so an alias cannot shadow it:
+    //   1. explicit "remote@<CID>" — selects that address exactly (CID any case);
+    //   2. a bare 64-hex CID — must match exactly one row of that identity;
+    //   3. a display name (unique per identity).
+    // Several matches in one form abort AMBIGUOUS_DESTINATION listing the
+    // candidate addresses; no match in any form aborts NO_SUCH_CONTACT.
     fn resolve_contact (identity: str, ref: str) -> name_contact_key_t
     {
-        hits is name_contact_key_t[] = [].
-        sc name_contacts -- (k -> r) ?? (k $local) == identity
+        addr = split_address ref.
+        if addr != NIL
         {
-            if (r $name) == ref || (row_address k) == ref || (_str (k $peer)) == ref { hits (_count hits|) -> k. }
+            exact is name_contact_key_t+ = NIL.
+            sc name_contacts -- (k -> ) ?? exact == NIL && (k $local) == identity && (k $remote) == ((addr?) $remote) && (cid_text_eq (k $peer) ((addr?) $cid))
+            {
+                exact -> k.
+            }
+            if exact != NIL { return exact?. }
         }
+        if (_strlen ref) == 64
+        {
+            cid_hits is name_contact_key_t[] = [].
+            sc name_contacts -- (k -> ) ?? (k $local) == identity && (cid_text_eq (k $peer) ref) { cid_hits (_count cid_hits|) -> k. }
+            abort "AMBIGUOUS_DESTINATION: \"" + ref + "\" matches " + (_str (_count cid_hits|)) + " contacts of identity \"" + identity + "\": " + (row_listing cid_hits) + ". Address one as name@<CID>." when (_count cid_hits|) > 1.
+            if (_count cid_hits|) == 1 { return (cid_hits 0)?. }
+        }
+        hits is name_contact_key_t[] = [].
+        sc name_contacts -- (k -> r) ?? (k $local) == identity && (r $name) == ref { hits (_count hits|) -> k. }
         n = _count hits|.
         abort "NO_SUCH_CONTACT: identity \"" + identity + "\" has no contact \"" + ref + "\"." when n == 0.
         abort "AMBIGUOUS_DESTINATION: \"" + ref + "\" matches " + (_str n) + " contacts of identity \"" + identity + "\": " + (row_listing hits) + ". Address one as name@<CID>." when n > 1.
         return (hits 0)?.
     }
 
-    // INTERIM peer-level resolution (until C4 gives the send paths an $identity):
-    // a bare cid with a peer record, else a display name or "remote@<cid>" whose
-    // matching rows (across all identities) all reference ONE peer. Rows that
-    // differ only by local identity share the peer and its session, so they do
-    // not make a send ambiguous; rows on different peers do.
+    // INTERIM peer-level resolution (until C4 gives the send paths an $identity),
+    // same form order as resolve_contact but across all identities: an explicit
+    // "remote@<CID>" naming a row, then a bare CID with a peer record (any case),
+    // then a display name whose rows all reference ONE peer (rows that differ only
+    // by local identity share the peer and its session, so they are not ambiguous).
     fn resolve_peer (ref: str) -> global_id
     {
-        cid_match is global_id+ = NIL.
-        sc contacts -- (cid -> ) ?? cid_match == NIL && (_str cid) == ref { cid_match -> cid. }
-        if cid_match != NIL { return cid_match?. }
+        addr = split_address ref.
+        if addr != NIL
+        {
+            apeer is global_id+ = NIL.
+            sc name_contacts -- (k -> ) ?? apeer == NIL && (k $remote) == ((addr?) $remote) && (cid_text_eq (k $peer) ((addr?) $cid)) { apeer -> (k $peer). }
+            if apeer != NIL { return apeer?. }
+        }
+        if (_strlen ref) == 64
+        {
+            cid_match is global_id+ = NIL.
+            sc contacts -- (cid -> ) ?? cid_match == NIL && (cid_text_eq cid ref) { cid_match -> cid. }
+            if cid_match != NIL { return cid_match?. }
+        }
         hits is name_contact_key_t[] = [].
         peers is global_id[] = [].
-        sc name_contacts -- (k -> r) ?? (r $name) == ref || (row_address k) == ref
+        sc name_contacts -- (k -> r) ?? (r $name) == ref
         {
             hits (_count hits|) -> k.
             seen is bool = FALSE.
@@ -4409,9 +4452,13 @@ library a2a_messaging loads libraries
             rows_in = (data $name_contacts) safe (name_contact_key_t ->> name_contact_t).
             sc rows_in -- (k -> r)
             {
-                abort "Imported contact row has an empty identity or display name." when (k $local) == "" || (r $name) == "".
+                abort "Imported contact row has an empty identity, remote name, actor type or display name." when (k $local) == "" || (k $remote) == "" || (r $type) == "" || (r $name) == "".
                 abort "Imported contact row belongs to an identity that is not exposed." when (exposed_identities (k $local)) == NIL.
                 abort "Imported contact row references a peer with no peer record." when (contacts (k $peer)) == NIL.
+                // Display names are unique per local identity (the registration invariant).
+                same_name is int = 0.
+                sc rows_in -- (k2 -> r2) ?? (k2 $local) == (k $local) && (r2 $name) == (r $name) { same_name -> same_name + 1. }
+                abort "Imported contact rows share the display name \"" + (r $name) + "\" within identity \"" + (k $local) + "\"." when same_name > 1.
             }
             name_contacts -> rows_in.
         }
