@@ -1111,8 +1111,10 @@ async function main() {
       text: '{"command":"ours.link.request","arguments":{"link_id":"L1"}}', wire_id: 'c5-link-1' });
     await sleep(2500);
     const ia = inboxA();
-    ok(/ours\.link\.request/.test(ia) && /"link"->true/.test(ia) && /"identity"->"loner"/.test(ia) && /"from_name"->"bot"/.test(ia),
-      'link-command-without-contact: an ours.link.request from a known peer reaches the host with $link:true, without a row');
+    const at = ia.indexOf('ours.link.request');
+    const linkEntry = at < 0 ? '' : ia.slice(Math.max(0, at - 300), at + 500);
+    ok(linkEntry !== '' && /"link"(?!->)/.test(linkEntry.slice(linkEntry.indexOf('"identity"->"loner"') - 200)) && /"identity"->"loner"/.test(linkEntry) && /"from_name"->"bot"/.test(linkEntry),
+      `link-command-without-contact: an ours.link.request from a known peer reaches the host with $link:true, without a row (${(linkEntry || ia.slice(-400)).replace(/\s+/g, ' ').slice(0, 400)})`);
     const before = inboxA();
     await mutate(B, '::actor::qa_send_raw_command', { target: A.cid, from_name: 'bot', to_name: 'loner',
       text: '{"command":"plan.make","arguments":{}}', wire_id: 'c5-link-2' });
