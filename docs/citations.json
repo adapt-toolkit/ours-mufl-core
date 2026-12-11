@@ -96,11 +96,11 @@
     },
     {
       "file": "a2a_messaging.mm",
-      "symbol": "receive_message_tx"
+      "symbol": "receive_e2e_message_tx"
     },
     {
       "file": "a2a_messaging.mm",
-      "symbol": "receive_file_tx"
+      "symbol": "receive_e2e_file_tx"
     },
     {
       "file": "README.md",
@@ -152,7 +152,7 @@
     },
     {
       "file": "a2a_messaging.mm",
-      "symbol": "::a2a_messaging::receive_file"
+      "symbol": "::a2a_messaging::receive_e2e_file"
     },
     {
       "file": "a2a_messaging.mm",
@@ -208,15 +208,15 @@
     },
     {
       "file": "a2a_messaging.mm",
-      "symbol": "receive_message_tx"
+      "symbol": "receive_e2e_message_tx"
     },
     {
       "file": "a2a_messaging.mm",
-      "symbol": "handle_receive_message"
+      "symbol": "handle_receive_e2e_message"
     },
     {
       "file": "a2a_messaging.mm",
-      "symbol": "handle_receive_file"
+      "symbol": "handle_receive_e2e_file"
     },
     {
       "file": "a2a_messaging.mm",
@@ -264,11 +264,11 @@
     },
     {
       "file": "a2a_messaging.mm",
-      "symbol": "::actor::receive_message"
+      "symbol": "::a2a_messaging::receive_e2e_message"
     },
     {
       "file": "a2a_messaging.mm",
-      "symbol": "handle_receive_message"
+      "symbol": "handle_receive_e2e_message"
     }
   ],
   "guide/04-connect-and-message.md": [
@@ -286,7 +286,7 @@
     },
     {
       "file": "tests/test_actor.mu",
-      "symbol": "receive_message"
+      "symbol": "list_incoming_messages"
     }
   ],
   "guide/05-test-your-app.md": [

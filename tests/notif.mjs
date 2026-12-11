@@ -874,6 +874,8 @@ async function main() {
   // Incoming named removal notice: fresh pair with removal caps. P (recipient,
   // registered with nsvc) holds two rows on Q; Q removes its work row, the
   // notice drops P's matching row, and P's hook revokes only that row's slot.
+  // C5b: the notice rides e2e (the only route), and P's stored handouts from Q
+  // are per row — the removed row's handout goes, the other row's stays.
   const P = mk('np'); const Q = mk('nq');
   await mkPacket(P, 'seed-n28-p'); await mkPacket(Q, 'seed-n28-q'); await sleep(1000);
   await mutate(P, '::actor::qa_init_caps', { advertise: ['core.contact.removal'] });
@@ -896,11 +898,21 @@ async function main() {
   const ptid = (sn) => { try { return ro(nsvc, '::actor::qa_scoped_token_id', { recipient: P.cid, sender: Q.cid, sender_name: sn }).Reduce('token_id').Visualize(); } catch { return ''; } };
   const pSelf1 = ptid('self');
   ok(pSelf1 !== '' && ptid('work') !== '', `notice setup: P holds tokens for both of Q's rows`);
+  // Q hands P one notify address per row (stored at P keyed by the row).
+  for (const qid of ['self', 'work']) {
+    await mutate(Q, '::actor::qa_send_notify_address', { target: P.cid, address: binv(Q, hWork2), legacy: false, from_name: qid, to_name: 'self' });
+  }
+  await sleep(2500);
+  const pStore = () => ro(P, '::actor::qa_notify_addr_store', undefined).Visualize().replace(/\s+/g, '');
+  const pHas = (remote) => new RegExp(`"local"->"self","peer"->"${Q.cid}","remote"->"${remote}"`, 'i').test(pStore());
+  ok(pHas('self') && pHas('work'), `notice setup: P stores Q's handout for both rows (${pStore().slice(0, 160)})`);
   const qrm = await mutate(Q, '::a2a_messaging::remove_contact', { identity: 'work', contact: P.cid });
   ok(isT(qrm.Reduce('notified').Visualize()), `Q's row removal sends a named notice`);
   await sleep(4000);
   ok(!/"name"->"Q-work"/.test(ro(P, '::a2a_messaging::list_contacts', { identity: 'self' }).Visualize()), `the incoming notice drops P's work row`);
   ok(ptid('work') === '' && ptid('self') === pSelf1, `the incoming notice revokes only the removed row's slot at the service`);
+  ok(!pHas('work') && pHas('self'), `the incoming e2e notice drops only the removed row's stored handout (${pStore().slice(0, 160)})`);
+  ok(/"name"->"Q-self"/.test(ro(P, '::a2a_messaging::list_contacts', { identity: 'self' }).Visualize()), `P's other row on the same principal survives`);
 
   // ---------- V5 CAP-1 gate (deny only on positive evidence) ----------
   // Moved here from test.mjs: this exercises the a2a_notifications CLIENT

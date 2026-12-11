@@ -640,35 +640,21 @@ async function main() {
     ok(pvOf(I, R.cid) === '12', `inviter learned contact_pv=12 (real current-build leg-1)`);
   }
 
-  // ---------- V7 upgrade-later + monotonic learning (owner scenario) ----------
-  // A contact was v2 at invite time (V1 proves a real v2 leg-1 learns
-  // contact_pv=2; the emulated legacy responder has no reverse channel, so that
-  // v2-era state is ARRANGED here on the channel-connected T1 pair). Then the
-  // peer "upgrades": its first v5-STAMPED ordinary message must re-learn
-  // contact_pv 2→5 through handle_receive_message (ongoing learning, not
-  // invite-time-only). Finally a stale/replayed v2-SHAPE (unstamped) legacy
-  // message must NOT downgrade the learned pv nor clobber learned v5 caps.
-  CUR = 'V7 upgrade+monotonic';
-  console.log('\n=== V7 upgrade-later re-learn + monotonic (no downgrade by legacy traffic) ===');
+  // ---------- V7 passive version learning on ordinary e2e traffic ----------
+  // An arranged stale learned dialect is re-learned from the next ordinary
+  // (e2e, stamped) message — ongoing learning, not invite-time-only. Old and
+  // unstamped bodies never touch learned state (VB covers that refusal).
+  CUR = 'V7 passive-learning';
+  console.log('\n=== V7 passive version learning on ordinary e2e traffic ===');
   {
     await mutate(I, '::actor::qa_set_contact_pv', { cid: R.cid, pv: 2 });
     await mutate(I, '::actor::qa_set_contact_caps', { cid: R.cid, caps: [] });  // v2-era: nothing advertised
-    ok(pvOf(I, R.cid) === '2', `arranged: contact recorded as v2-era (the state a real v2 leg-1 yields, per V1)`);
-    // The upgrade: the peer's next ORDINARY message is v5-stamped.
+    ok(pvOf(I, R.cid) === '2', `arranged: a stale learned dialect`);
     await mutate(R, '::a2a_messaging::send_message', { identity: 'self', contact: I.cid, text: 'post-upgrade-hello' });
     await sleep(2500);
     ok(/post-upgrade-hello/.test(ro(I, '::actor::list_incoming_messages', undefined).Visualize()),
       `post-upgrade stamped message delivered`);
-    ok(pvOf(I, R.cid) === '12', `UPGRADE: first stamped ordinary message re-learned contact_pv 2→12 (ongoing learning)`);
-    // Learned v5 caps (as the next bundle exchange would set), then stale legacy traffic.
-    await mutate(I, '::actor::qa_set_contact_caps', { cid: R.cid, caps: ['core.notifications'] });
-    await mutate(R, '::actor::qa_send_legacy_message', { target: I.cid, text: 'stale-legacy-msg' });
-    await sleep(2500);
-    ok(!/stale-legacy-msg/.test(ro(I, '::actor::list_incoming_messages', undefined).Visualize()),
-      `legacy (pre-wire_id, unstamped, nameless) message is refused by the C4 inbound check`);
-    ok(pvOf(I, R.cid) === '12', `MONOTONIC: unstamped v2-shape message did NOT downgrade the learned pv`);
-    ok(/core\.notifications/.test(String(capsOf(I, R.cid))),
-      `MONOTONIC: learned v5 caps NOT clobbered by legacy traffic`);
+    ok(pvOf(I, R.cid) === '12', `the first stamped ordinary e2e message re-learned contact_pv 2→12`);
   }
 
   // ================= RC-series: receipts (core 0.7.0, Rev 2 spec) ==========
@@ -1274,19 +1260,19 @@ async function main() {
 
     CUR = 'C4 reject-then-accept';
     const ev0 = A.events.length;
-    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'messenger', to_name: 'alice', text: 'to-alice', wire_id: 'c4-w-alice', e2e: true, named: true });
+    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'messenger', to_name: 'alice', text: 'to-alice', wire_id: 'c4-w-alice', named: true });
     await sleep(3000);
     ok(!/to-alice/.test(inboxOf(A)), 'RA: a message to an unexposed identity is not delivered');
     ok(A.events.slice(ev0).includes('inbound_rejected'), 'RA: the receiver surfaces the rejection to its host');
     let rb2 = receiptsOf(B);
     ok(/"kind"->"rejected"/.test(rb2) && /"code"->"identity_not_found"/.test(rb2) && /c4-w-alice/.test(rb2) && /"from_name"->"alice"/.test(rb2),
       `RA: the sender gets rejected/identity_not_found naming the operation (${rb2.replace(/\s+/g, ' ').slice(-300)})`);
-    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'stranger', to_name: 'planner', text: 'from-stranger', wire_id: 'c4-w-stranger', e2e: true, named: true });
+    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'stranger', to_name: 'planner', text: 'from-stranger', wire_id: 'c4-w-stranger', named: true });
     await sleep(3000);
     ok(!/from-stranger/.test(inboxOf(A)), 'RA: a message from a name with no row is not delivered');
     rb2 = receiptsOf(B);
     ok(/"code"->"not_a_contact"/.test(rb2) && /c4-w-stranger/.test(rb2), 'RA: the sender gets rejected/not_a_contact');
-    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: '', to_name: '', text: 'nameless', wire_id: 'c4-w-nameless', e2e: true, named: false });
+    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: '', to_name: '', text: 'nameless', wire_id: 'c4-w-nameless', named: false });
     await sleep(3000);
     ok(!/nameless/.test(inboxOf(A)), 'RA: a nameless (pre-v11) message is rejected, not delivered');
     await mutate(B, '::a2a_messaging::send_message', { identity: 'messenger', contact: 'planner', text: 'c4-after-rejects' });
@@ -1320,15 +1306,15 @@ async function main() {
     }
     const cnt = (v, re) => (v.match(re) || []).length;
     const dupRcpt = (to) => cnt(receiptsOf(B).replace(/\s+/g, ''), new RegExp(`"from_name"->"${to}"[^)]*c4-w-dup|c4-w-dup[^)]*"from_name"->"${to}"`, 'g'));
-    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'messenger', to_name: 'planner', text: 'dup-to-planner', wire_id: 'c4-w-dup', e2e: true, named: true });
+    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'messenger', to_name: 'planner', text: 'dup-to-planner', wire_id: 'c4-w-dup', named: true });
     await sleep(2500);
-    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'messenger', to_name: 'reviewer', text: 'dup-to-reviewer', wire_id: 'c4-w-dup', e2e: true, named: true });
+    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'messenger', to_name: 'reviewer', text: 'dup-to-reviewer', wire_id: 'c4-w-dup', named: true });
     await sleep(2500);
     ok(/dup-to-planner/.test(inboxOf(A)) && /dup-to-reviewer/.test(inboxOf(A)),
       'DN: the same wire id to two different rows delivers both operations');
     const rp1 = dupRcpt('planner'); const rr1 = dupRcpt('reviewer');
     ok(rp1 >= 1 && rr1 >= 1, `DN: each operation is acked with its own names (planner=${rp1}, reviewer=${rr1})`);
-    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'messenger', to_name: 'planner', text: 'dup-to-planner', wire_id: 'c4-w-dup', e2e: true, named: true });
+    await mutate(B, '::actor::qa_send_raw_msg', { target: A.cid, from_name: 'messenger', to_name: 'planner', text: 'dup-to-planner', wire_id: 'c4-w-dup', named: true });
     await sleep(2500);
     ok(cnt(inboxOf(A), /dup-to-planner/g) === 1 && cnt(inboxOf(A), /dup-to-reviewer/g) === 1,
       'DN: an exact duplicate is not delivered again');
@@ -1436,18 +1422,28 @@ async function main() {
       ok(st(A).rows === rows0 - 1 && st(A).c === 1, `VB removal v12: the current named notice drops exactly the named row (rows ${rows0}->${st(A).rows})`);
     }
 
-    // legacy-box pair (no core.e2e -> unpinned -> legacy route): same inbound check
-    CUR = 'C4 legacy-path';
+    // ---------- FC first-contact-e2e (C5b) ----------
+    // A fresh invite pair that advertises NO capabilities: the very first message
+    // and the very first file ride e2e (there is no box path), the receiver
+    // replies on the established session, and the inbound check still applies.
+    CUR = 'C4 first-contact-e2e';
     const L1 = mk('C4L1'); const L2 = mk('C4L2');
     await pair(L1, L2, 'c4-L1-03', 'c4-L2-04', false);
-    const lsm = await mutate(L2, '::a2a_messaging::send_message', { identity: 'messenger', contact: 'planner', text: 'c4-legacy-ok' });
-    ok(lsm.Reduce('route').Visualize() !== 'e2e', 'LP: the unpinned pair uses the legacy box');
+    const lsm = await mutate(L2, '::a2a_messaging::send_message', { identity: 'messenger', contact: 'planner', text: 'c4-first-e2e' });
+    ok(lsm.Reduce('route').Visualize() === 'e2e', `FC: the first message of a fresh caps-less pair rides e2e (${lsm.Reduce('route').Visualize()})`);
     await sleep(2500);
-    ok(/c4-legacy-ok/.test(inboxOf(L1)) && /"identity"->"planner"/.test(inboxOf(L1)), 'LP: a named legacy message is delivered with names');
-    await mutate(L2, '::actor::qa_send_raw_msg', { target: L1.cid, from_name: 'messenger', to_name: 'alice', text: 'legacy-to-alice', wire_id: 'c4-lw-alice', e2e: false, named: true });
+    ok(/c4-first-e2e/.test(inboxOf(L1)) && /"identity"->"planner"/.test(inboxOf(L1)), 'FC: the first message is delivered with names');
+    const lsf = await mutate(L2, '::a2a_messaging::send_file', { identity: 'messenger', contact: 'planner', filename: 'fc-first.txt', data: binv(L2, Buffer.from('fc')) });
+    ok(lsf.Reduce('route').Visualize() === 'e2e', 'FC: the first file rides e2e');
     await sleep(2500);
-    ok(!/legacy-to-alice/.test(inboxOf(L1)) && /c4-lw-alice/.test(receiptsOf(L2)) && /"code"->"identity_not_found"/.test(receiptsOf(L2)),
-      'LP: the legacy path applies the same inbound check and rejected receipt');
+    ok(/fc-first\.txt/.test(ro(L1, '::actor::list_incoming_files', undefined).Visualize()), 'FC: the first file is delivered');
+    const lrp = await mutate(L1, '::a2a_messaging::send_message', { identity: 'planner', contact: 'messenger', text: 'c4-first-reply' });
+    await sleep(2500);
+    ok(lrp.Reduce('route').Visualize() === 'e2e' && /c4-first-reply/.test(inboxOf(L2)), 'FC: the receiver replies over e2e');
+    await mutate(L2, '::actor::qa_send_raw_msg', { target: L1.cid, from_name: 'messenger', to_name: 'alice', text: 'fc-to-alice', wire_id: 'c4-fc-alice', named: true });
+    await sleep(2500);
+    ok(!/fc-to-alice/.test(inboxOf(L1)) && /c4-fc-alice/.test(receiptsOf(L2)) && /"code"->"identity_not_found"/.test(receiptsOf(L2)),
+      'FC: the inbound check and rejected receipt apply on the first-contact e2e path');
 
     // send paths take $identity
     CUR = 'C4 name-routing';
@@ -1473,7 +1469,7 @@ async function main() {
     };
     for (const name of ['::a2a_messaging::list_contact_roots', '::a2a_messaging::get_monitoring_status',
                         '::a2a_messaging::get_app_config', '::a2a_messaging::list_degraded_contacts',
-                        '::a2a_messaging::list_deferred_queues']) {
+                        '::a2a_messaging::list_deferred_queues', '::a2a_messaging::list_e2e_pins']) {
       const err = await gone(name, undefined, true);
       ok(unroutable(err, name), `RM: readonly ${name} no longer exists (${err})`);
     }
@@ -1487,12 +1483,27 @@ async function main() {
       ['::a2a_messaging::host_clear_child_monitoring', {}],
       ['::a2a_messaging::restore_degraded_contacts', {}],
       ['::a2a_messaging::flush_deferred', { contact: X.cid }],
+      // C5b: the legacy receive surfaces and the migration FSM.
+      ['::actor::receive_message', { text: 'x' }],
+      ['::a2a_messaging::receive_message', { text: 'x' }],
+      ['::a2a_messaging::receive_file', { filename: 'x' }],
+      ['::a2a_messaging::receive_contact_removal', { reason: 'x' }],
+      ['::a2a_messaging::e2e_migrate_offer', {}],
+      ['::a2a_messaging::e2e_migrate_ack', {}],
+      ['::a2a_messaging::e2e_migrate_commit', {}],
+      ['::a2a_messaging::e2e_migrate_confirm', {}],
+      ['::a2a_messaging::flush_mig_deferred', { contact: X.cid }],
+      ['::a2a_messaging::advertise_migrate', {}],
+      ['::a2a_messaging::readvertise_on_upgrade', {}],
+      ['::a2a_messaging::sweep_e2e_migrations', {}],
     ]) {
       const err = await gone(name, args, false);
       ok(unroutable(err, name), `RM: ${name} no longer exists (${err})`);
     }
     ok(!/delegation_cert|root_profile|contact_roots|monitoring_proxy|app_config/.test(ro(X, '::actor::export_state', undefined).Visualize()),
       'RM: exported core state carries no hierarchy/monitoring/config fields');
+    ok(!/contact_migration|contact_e2e_epoch|contact_e2e_seen|contact_born_dr|mig_deferred/.test(ro(X, '::actor::export_state', undefined).Visualize()),
+      'RM: exported core state carries no migration fields');
   }
 
   console.log('\n================ SCORECARD ================');

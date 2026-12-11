@@ -68,6 +68,6 @@ See [Capabilities & control](../how-it-works/capabilities-and-control.md).
 
 **wrapper**
 The host-side shim that connects the MUFL packet to the node runtime: wires the
-`protocol_container`, routes inbound messages to `::actor::receive_message`, and marshals
+`protocol_container`, routes inbound transactions to the library handlers, and marshals
 notify-actions to host primitives.
 See [Wire the host](../guide/03-wire-the-host.md).

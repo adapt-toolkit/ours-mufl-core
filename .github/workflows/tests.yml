@@ -46,12 +46,18 @@ jobs:
           mkdir -p "$S/build.linux.release"
           ln -s "$M/prebuilds/linux-x64/mufl-compile" "$S/build.linux.release/mufl-compile"
           for d in mufl_stdlib meta transactions; do ln -s "$M/$d" "$S/$d"; done
-      - name: Run the migration suite (incl. the v0-blob A3 gate)
+      - name: Run the e2e recovery suite (decode seam, re-key rotation, reload, key wipe, v0-blob refusal)
         run: |
           export ADAPT_TOOLKIT=/tmp/tk-shim
           export OURS_SDK_NODE_MODULES=/tmp/toolchain/node_modules
           export DEV_BROKER=/tmp/toolchain/node_modules/@adapt-toolkit/broker/dist/cli.js
           bash tests/run_mig.sh
+      - name: Run the e2e receive recovery suite (bounded wire ids, duplicates)
+        run: |
+          export ADAPT_TOOLKIT=/tmp/tk-shim
+          export OURS_SDK_NODE_MODULES=/tmp/toolchain/node_modules
+          export DEV_BROKER=/tmp/toolchain/node_modules/@adapt-toolkit/broker/dist/cli.js
+          bash tests/run_migapp.sh
       - name: Run the core loopback suite
         run: |
           export ADAPT_TOOLKIT=/tmp/tk-shim

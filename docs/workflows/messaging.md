@@ -1,12 +1,12 @@
 # Send & receive messages
 
 The message path is the protocol's chokepoint: every text and file between contacts flows
-through `send_message` / `handle_receive_message` (and their file twins). Message **storage is app-side**: the core validates,
+through `send_message` / `handle_receive_e2e_message` (and their file twins). Message **storage is app-side**: the core validates,
 resolves the sender, and hands the record to the app-injected hooks (`on_message_sent`,
 `on_message_received`, …) wired at `a2a_messaging::init`.
 
 Traced from [`a2a_messaging.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_messaging.mm)
-(`send_message`, `handle_receive_message`, `send_file`, `handle_receive_file`).
+(`send_message`, `handle_receive_e2e_message`, `send_file`, `handle_receive_e2e_file`).
 
 ## Text message
 
@@ -20,11 +20,11 @@ sequenceDiagram
 
     SH->>S: send_message ($identity, $contact, $text, $reply_to?)
     Note over S: resolve_contact ($identity, $contact) - mint fresh $wire_id
-    alt peer address document present
-        S->>P: receive_message ($text, $wire_id, $reply_to, $from_name, $to_name) - encrypted
+    alt peer address document with e2e bundle
+        S->>P: receive_e2e_message (e2e envelope: $text, $wire_id, $reply_to, $from_name, $to_name)
         Note over S: on_message_sent hook (app storage)
         S-->>SH: $sent_to, $wire_id
-        Note over P: inbound check - $to_name exposed and row<br/>(to_name, sender, from_name) exists
+        Note over P: known contact - authenticated decode - wire-12 body<br/>inbound check - $to_name exposed and row<br/>(to_name, sender, from_name) exists
         alt check passes
             Note over P: on_message_received hook ($identity, $from_name, $from_type)
             P-->>PH: app-hook actions (store, notify)
@@ -35,19 +35,21 @@ sequenceDiagram
         end
     else no peer address document
         Note over S: abort "Contact has no address document." - nothing sent
+    else address document without e2e bundle
+        Note over S: typed refusal $code no_e2e_bundle - nothing sent
     end
 ```
 
-The inbound name is `::actor::receive_message` (`receive_message_tx`) — kept for compatibility
-with pre-migration clients; consumers keep a one-line `::actor::` shim that delegates to this
-library.
+The inbound name is `::a2a_messaging::receive_e2e_message` (`receive_e2e_message_tx`). The first
+message of a fresh pair establishes the session (a pre-key message); there is no plaintext box
+path and no `::actor::` shim.
 
 ## File transfer
 
 `send_file` mirrors `send_message` exactly — same `wire_id` namespace (a reply can point across
 messages and files), same hook pattern (`on_file_sent` / `on_file_received`), and the inbound
-rides `::a2a_messaging::receive_file` (`receive_file_tx`, a library-routed name — no legacy
-shim). One deliberate difference:
+rides `::a2a_messaging::receive_e2e_file` (`receive_e2e_file_tx`) over the same e2e session.
+One deliberate difference:
 
 - **Binary payload**: `send_file` carries `$filename`, optional `$mime` and `$data`. Like
   `send_message`, it aborts with `Contact has no address document.` when the peer has no

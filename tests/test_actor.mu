@@ -115,9 +115,6 @@ application actor loads libraries
     }
 
     // ---- minimal host surface used by the driver ----
-    // The core's send_message delivers to the legacy ::actor::receive_message name;
-    // this shim routes it into the core receive handler (→ on_message_received hook).
-    trn receive_message args: any { return a2a_messaging::handle_receive_message args. }
     trn readonly list_incoming_messages _ { return ($inbox -> inbox). }
     trn readonly list_incoming_files _ { return ($files -> files). }
 
@@ -509,70 +506,6 @@ application actor loads libraries
                 $contact -> (a2a_messaging::get_contact_command_catalog cid)).
     }
 
-    // Emit the EXACT pre-0.5 legacy receive_message $targ — only $text, no
-    // $wire_id / $reply_to / $pv — over the established encrypted channel
-    // (byte-shape of the deployed 0.2-line sender). Drives the V7 monotonicity
-    // assertion: unstamped legacy traffic must never downgrade learned state.
-    trn qa_send_legacy_message _:($target -> tgt: global_id, $text -> text: str)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        return encrypted_channel::execute_transaction tgt (fn (_) -> transaction::results::type {
-            return transaction::success [
-                encrypted_channel::send_encrypted_tx tgt (
-                    $name -> "::actor::receive_message",
-                    $targ -> ($text -> text)
-                ),
-                _return_data ($sent -> TRUE)
-            ].
-        }).
-    }
-
-    // ---- core 0.13 bilateral-removal QA (security regressions) ----
-    // ARRANGE an epoch pin for `cid`, standing in for a completed migration. Same
-    // pattern the V7 series already uses to arrange v2-era state (qa_set_contact_pv /
-    // qa_set_contact_caps): driving the full migration FSM between two born-DR nodes
-    // is not reachable in a fixture (mig_should_trigger refuses born-DR contacts by
-    // design), and what the barrier under test keys off is precisely the presence of
-    // contact_e2e_epoch. The BYTES are arbitrary — nothing in the barrier reads them.
-    trn qa_set_e2e_epoch _:($cid -> cid: global_id, $epoch -> ep: bin, $session_id -> sid: bin)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        a2a_messaging::contact_e2e_epoch cid -> ($epoch -> ep, $session_id -> sid).
-        a2a_messaging::contact_e2e_seen cid -> TRUE.
-        return transaction::success [ _return_data ($set -> TRUE), _save_state NIL ].
-    }
-
-    // THE DOWNGRADE ATTACK: push a contact-removal notice over the LEGACY encrypted
-    // channel. Against a peer that is epoch-pinned to me this must be refused —
-    // purging nothing and clearing no pin.
-    trn qa_send_legacy_crm _:($target -> tgt: global_id, $reason -> reason: str)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        return encrypted_channel::execute_transaction tgt (fn (_) -> transaction::results::type {
-            return transaction::success [
-                encrypted_channel::send_encrypted_tx tgt (
-                    $name -> "::a2a_messaging::receive_contact_removal",
-                    $targ -> ($reason -> reason, $pv -> 9)
-                ),
-                _return_data ($sent -> TRUE)
-            ].
-        }).
-    }
-
-    // FORGERY: the same notice as a BARE, UNENCRYPTED send. check_encrypted_or_abort
-    // must reject it before any state is touched.
-    trn qa_send_bare_crm _:($target -> tgt: global_id, $reason -> reason: str)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        return transaction::success [
-            transaction::action::send tgt (
-                $name -> "::a2a_messaging::receive_contact_removal",
-                $targ -> ($reason -> reason, $pv -> 9)
-            ),
-            _return_data ($sent -> TRUE)
-        ].
-    }
-
     // Typed test-only mint seam: compilation and transaction argument validation
     // prove that invite mode is the same closed enum all the way into the shared
     // construction helper (rather than an integer/string flag at this boundary).
@@ -764,33 +697,23 @@ application actor loads libraries
         actions (_count actions|) -> _return_data ($sent -> ((_count actions) > 0)).
         return transaction::success actions.
     }
-    // C4: send a message with CHOSEN names (or none) — over e2e (needs a pinned
-    // peer with an e2e bundle) or the legacy encrypted channel. Drives the inbound
+    // C4: send a message with CHOSEN names (or none) over e2e. Drives the inbound
     // check cells (identity_not_found / not_a_contact / nameless).
-    trn qa_send_raw_msg _:($target -> tgt: global_id, $from_name -> fname: str, $to_name -> tname: str, $text -> text: str, $wire_id -> wid: str, $e2e -> via_e2e: bool, $named -> named: bool)
+    trn qa_send_raw_msg _:($target -> tgt: global_id, $from_name -> fname: str, $to_name -> tname: str, $text -> text: str, $wire_id -> wid: str, $named -> named: bool)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
         body is any = ($text -> text, $wire_id -> wid, $reply_to -> NIL, $pv -> a2a_versions::wire_version,
                        $message_kind -> a2a_protocol::message_kind_text, $from_name -> fname, $to_name -> tname).
         if named != TRUE { body -> ($text -> text, $wire_id -> wid, $reply_to -> NIL, $pv -> 10, $message_kind -> a2a_protocol::message_kind_text). }
-        if via_e2e
-        {
-            epb = ((((a2a_messaging::peer_ads tgt)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
-            eenv = e2e::encrypt_to tgt (_write body) epb.
-            return transaction::success [
-                encrypted_channel::send_encrypted_tx tgt (
-                    $name -> a2a_messaging::receive_e2e_message_tx,
-                    $targ -> ( $e2e_envelope -> (eenv $e2e_envelope), $emsignature -> (eenv $emsignature) ) ),
-                _return_data ($sent -> TRUE),
-                _save_state NIL
-            ].
-        }
-        return encrypted_channel::execute_transaction tgt (fn (_) -> transaction::results::type {
-            return transaction::success [
-                encrypted_channel::send_encrypted_tx tgt ($name -> "::actor::receive_message", $targ -> body),
-                _return_data ($sent -> TRUE)
-            ].
-        }).
+        epb = ((((a2a_messaging::peer_ads tgt)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
+        eenv = e2e::encrypt_to tgt (_write body) epb.
+        return transaction::success [
+            encrypted_channel::send_encrypted_tx tgt (
+                $name -> a2a_messaging::receive_e2e_message_tx,
+                $targ -> ( $e2e_envelope -> (eenv $e2e_envelope), $emsignature -> (eenv $emsignature) ) ),
+            _return_data ($sent -> TRUE),
+            _save_state NIL
+        ].
     }
     // C4 review #190: an authenticated e2e removal notice with chosen names
     // (a notice naming a row the receiver does not hold).
@@ -915,27 +838,6 @@ application actor loads libraries
             ].
         }).
     }
-
-    // Emulate an OLD-dialect sender: a stamped message with an arbitrary $pv
-    // (+ wire_id so the receiver's delivered-emission path is actually
-    // evaluated, not short-circuited). Drives the RC10 old-peer-silence cell:
-    // the receiver LEARNS the stamped pv from this very message (learning
-    // precedes the gate — the self-heal mechanism), so presetting maps isn't
-    // enough; the message itself must carry the old dialect.
-    trn qa_send_stamped_message _:($target -> tgt: global_id, $text -> text: str, $pv -> pv: int, $wire_id -> wid: str)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        return encrypted_channel::execute_transaction tgt (fn (_) -> transaction::results::type {
-            return transaction::success [
-                encrypted_channel::send_encrypted_tx tgt (
-                    $name -> "::actor::receive_message",
-                    $targ -> ($text -> text, $wire_id -> wid, $pv -> pv)
-                ),
-                _return_data ($sent -> TRUE)
-            ].
-        }).
-    }
-
 
     // ---- leg-3 isolation helpers ----
     // A fake invite carrying a chosen inviter cid; the named cid never minted it, so

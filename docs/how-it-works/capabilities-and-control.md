@@ -38,7 +38,7 @@ in `a2a_capabilities.mm` advertise wire features and carry no control verbs:
 |---|---|---|
 | `cap_notifications` | `"core.notifications"` | Notification service surface. |
 | `cap_receipts_emit` / `cap_receipts_receive` | `"core.receipts.emit"` / `"core.receipts.receive"` | Delivery and read receipts. |
-| `cap_e2e`, `cap_e2e_migrate`, `cap_e2e_rekey` | `"core.e2e"`, `"core.e2e.migrate"`, `"core.e2e.rekey"` | End-to-end session support. |
+| `cap_e2e`, `cap_e2e_rekey` | `"core.e2e"`, `"core.e2e.rekey"` | End-to-end session support and re-key self-heal. |
 | `cap_contact_removal` | `"core.contact.removal"` | Bilateral contact removal notice. |
 
 Use `has_capability` to test a peer's or your own manifest for an id.

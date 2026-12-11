@@ -2323,6 +2323,8 @@ library a2a_messaging loads libraries
         if (nr_msg $ok) != TRUE
         { return transaction::success (e2e_invalid_message_actions sender_id env_sid pre_sid (nr_msg $err)?). }
         narrowed_message = (nr_msg $payload)?.
+        // Passive version learning (stamped, >= the floor by the narrow above).
+        learn_contact_version sender_id (narrowed_message $pv) [].
         text = (narrowed_message $text) safe str.
         message_kind = narrowed_message $message_kind.
         wire_id is str = "".
@@ -2454,6 +2456,8 @@ library a2a_messaging loads libraries
         if (nr_fil $ok) != TRUE
         { return transaction::success (e2e_invalid_message_actions sender_id env_sid pre_sid (nr_fil $err)?). }
         fil = (nr_fil $payload)?.
+        // Passive version learning (stamped, >= the floor by the narrow above).
+        learn_contact_version sender_id (fil $pv) [].
         filename = fil $filename.
         data = fil $data.
         mime is str = "".

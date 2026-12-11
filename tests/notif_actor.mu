@@ -137,9 +137,6 @@ application actor loads libraries
     }
 
     // ---- minimal host surface used by the driver ----
-    // The core's send_message delivers to the legacy ::actor::receive_message name;
-    // this shim routes it into the core receive handler (→ on_message_received hook).
-    trn receive_message args: any { return a2a_messaging::handle_receive_message args. }
     trn readonly list_incoming_messages _ { return ($inbox -> inbox). }
     trn readonly list_incoming_files _ { return ($files -> files). }
 

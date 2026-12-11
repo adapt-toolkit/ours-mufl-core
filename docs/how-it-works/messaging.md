@@ -43,8 +43,12 @@ duplicate is recognised, only for the same (sender identity, receiver identity) 
 
 | Transaction name | Source constant | Payload |
 |-----------------|-----------------|---------|
-| `::actor::receive_message` | `receive_message_tx` | `$text`, `$wire_id`, optional `$reply_to`, sender id from envelope |
-| `::a2a_messaging::receive_file` | `receive_file_tx` | `$filename`, `$mime`, `$data`, `$wire_id`, optional `$reply_to` |
+| `::a2a_messaging::receive_e2e_message` | `receive_e2e_message_tx` | e2e envelope + signature; decrypts to `$text`, `$wire_id`, optional `$reply_to`, `$message_kind`, `$from_name`, `$to_name`, `$pv` (also carries the removal notice and the re-key ping) |
+| `::a2a_messaging::receive_e2e_file` | `receive_e2e_file_tx` | e2e envelope + signature; decrypts to `$filename`, `$mime`, `$data`, `$wire_id`, optional `$reply_to`, `$from_name`, `$to_name`, `$pv` |
+
+Application data rides only the e2e session, from the first message of a fresh pair. A peer
+whose address document carries no e2e bundle gets a typed refusal (`$refused`, `$code`
+`no_e2e_bundle`), never a plaintext box.
 
 The core fires the app-injected `on_message_received` / `on_file_received` storage hooks.
 Message storage is the consumer's responsibility; the core handles wire, validation, and contact
@@ -61,7 +65,7 @@ address document through `process_address_document` — no re-handshake is neede
 ## Contacts without an address document
 
 There is no contact-restore handshake and no deferred message queue. If a contact has no address
-document in `peer_ads` (for example, after a migration that dropped it), `send_message` and
+document in `peer_ads`, `send_message` and
 `send_file` abort with `Contact has no address document.` and send nothing. Re-establish the
 contact with a fresh invite.
 
