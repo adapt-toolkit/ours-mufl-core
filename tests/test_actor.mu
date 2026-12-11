@@ -773,7 +773,19 @@ application actor loads libraries
     // mode: "real" (sender-pin) | "foreign" (cid-bind leg-3) | "forged" (PoP leg-3)
     //     | "match" / "mismatch" (current shape naming the fake invite's identity
     //       "Fake"/"agent" exactly, or a different identity name).
-    trn qa_send_complete _:($target -> tgt: global_id, $invite_id -> iid: global_id, $resp_eph_pub -> rpk: publickey_encrypt, $mode -> mode: str, $foreign_ad -> fad: bin)
+    // A fake invite naming an arbitrary identity/type (empty values included), to
+    // drive the redeemer's received-blob validation.
+    trn qa_mint_custom_invite _:($inviter_cid -> icid: global_id, $l -> l: str, $t -> t: str)
+    {
+        scheme = _crypto_default_scheme_id().
+        kp = _crypto_construct_encryption_keypair scheme.
+        iid = _new_id "fake invite".
+        inv is a2a_protocol::invite_eph_t = ($d -> iid, $c -> icid, $l -> l, $t -> t, $k -> (kp $public_key), $v -> scheme).
+        return transaction::success [ _return_data ($blob -> (_write inv), $invite_id -> iid) ].
+    }
+    // $attempt: the redeemer's per-redemption attempt id (echoed exactly as a real
+    // inviter does), NIL to omit it.
+    trn qa_send_complete _:($target -> tgt: global_id, $invite_id -> iid: global_id, $attempt -> aid: global_id+, $resp_eph_pub -> rpk: publickey_encrypt, $mode -> mode: str, $foreign_ad -> fad: bin)
     {
         scheme = _crypto_default_scheme_id().
         kpi = _crypto_construct_encryption_keypair scheme.
@@ -789,7 +801,7 @@ application actor loads libraries
         }
         data = _crypto_encrypt_message (kpi $secret_key) rpk payload.
         return transaction::success [
-            transaction::action::send tgt ($name -> "::a2a_messaging::complete_invite", $targ -> ($invite_id -> iid, $epk -> (kpi $public_key), $v -> scheme, $data -> data)),
+            transaction::action::send tgt ($name -> "::a2a_messaging::complete_invite", $targ -> ($invite_id -> iid, $attempt -> aid, $epk -> (kpi $public_key), $v -> scheme, $data -> data)),
             _return_data ($sent -> TRUE)
         ].
     }

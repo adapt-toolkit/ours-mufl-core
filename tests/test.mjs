@@ -25,6 +25,9 @@ const st = (id) => { const s = ro(id, '::actor::qa_state', undefined); return {
 const lc = (id) => ro(id, '::a2a_messaging::list_contacts', undefined).Visualize();
 const adBlob = (id) => Buffer.from(ro(id, '::actor::qa_export_ad', undefined).Reduce('ad').GetBinary());
 const setName = (id, n) => mutate(id, '::a2a_messaging::set_my_name', { name: n });
+// The redeemer's per-redemption attempt id from an add_contact result (undefined
+// when the build under test does not return one).
+const attemptOf = (r) => { try { const v = r.Reduce('attempt'); return /^[0-9A-F]{64}$/i.test(v.Visualize()) ? v.Visualize() : undefined; } catch { return undefined; } };
 
 async function main() {
   const h = await createHarness({ brokerUrl: BROKER_URL, unitDir: UNIT_DIR, logTag: 't' });
@@ -444,31 +447,31 @@ async function main() {
     const ac = await mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, fblob), name: 'leg3' });
     await sleep(2500); // I's leg-2 aborts (unknown invite) → no real leg-3 → R's pend stays live
     const rpk = ac.Reduce('resp_eph_pub');
-    return { fid, rpk };
+    return { fid, rpk, att: attemptOf(ac) };
   }
   // T8a unexpected-inviter: a DIFFERENT sender (F) → R aborts on the inviter-cid pin
   {
-    const { fid, rpk } = await liveRedemption();
+    const { fid, rpk, att } = await liveRedemption();
     const rejx = R.rejects.length; const sR = st(R);
-    await mutate(F, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, resp_eph_pub: rpk, mode: 'real', foreign_ad: binv(F, adBlob(F)) });
+    await mutate(F, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: att, resp_eph_pub: rpk, mode: 'real', foreign_ad: binv(F, adBlob(F)) });
     await sleep(3000);
     ok(R.rejects.slice(rejx).some((x) => /unexpected inviter/i.test(x)), `leg-3 sender-pin: completion from a non-inviter aborts`);
     ok(st(R).c === sR.c, `leg-3 unexpected-inviter registered nothing`);
   }
   // T8b cid-bind leg-3: real inviter (I) sends a FOREIGN AD → R aborts cid-bind
   {
-    const { fid, rpk } = await liveRedemption();
+    const { fid, rpk, att } = await liveRedemption();
     const rejx = R.rejects.length; const sR = st(R);
-    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, resp_eph_pub: rpk, mode: 'foreign', foreign_ad: binv(I, adBlob(F)) });
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: att, resp_eph_pub: rpk, mode: 'foreign', foreign_ad: binv(I, adBlob(F)) });
     await sleep(3000);
     ok(R.rejects.slice(rejx).some((x) => /does not belong to the sender/.test(x)), `leg-3 cid-bind: inviter AD (cid≠sender) aborts`);
     ok(st(R).c === sR.c, `leg-3 cid-bind registered nothing`);
   }
   // T8c PoP leg-3: real inviter (I) sends a FORGED AD (cid ok) → R aborts in process_address_document
   {
-    const { fid, rpk } = await liveRedemption();
+    const { fid, rpk, att } = await liveRedemption();
     const rejx = R.rejects.length; const sR = st(R);
-    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, resp_eph_pub: rpk, mode: 'forged', foreign_ad: binv(I, adBlob(F)) });
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: att, resp_eph_pub: rpk, mode: 'forged', foreign_ad: binv(I, adBlob(F)) });
     await sleep(3000);
     ok(R.rejects.slice(rejx).some((x) => /authoriz|signature|process|key/i.test(x)), `leg-3 PoP: forged inviter AD aborts in process_address_document`);
     ok(st(R).c === sR.c, `leg-3 PoP registered nothing`);
@@ -1101,16 +1104,84 @@ async function main() {
     const ac3 = await mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, fblob), name: 'leg3name' });
     await sleep(2500);
     const rejx = R.rejects.length; const sR = st(R);
-    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, resp_eph_pub: ac3.Reduce('resp_eph_pub'), mode: 'mismatch', foreign_ad: binv(I, adBlob(F)) });
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: attemptOf(ac3), resp_eph_pub: ac3.Reduce('resp_eph_pub'), mode: 'mismatch', foreign_ad: binv(I, adBlob(F)) });
     await sleep(3000);
     ok(R.rejects.slice(rejx).some((x) => /Completion identity does not match the invite/.test(x)), 'NI: leg 3 naming another identity than the blob aborts');
     ok(st(R).c === sR.c && st(R).pr === sR.pr, 'NI: the mismatching leg 3 registered and consumed nothing');
     const added0 = R.contactEvents.length;
-    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, resp_eph_pub: ac3.Reduce('resp_eph_pub'), mode: 'match', foreign_ad: binv(I, adBlob(F)) });
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: attemptOf(ac3), resp_eph_pub: ac3.Reduce('resp_eph_pub'), mode: 'match', foreign_ad: binv(I, adBlob(F)) });
     await sleep(3000);
     const ev3 = R.contactEvents.slice(added0).find((e) => e.event === 'contact_added');
     ok(ev3 && ev3.remoteName === 'Fake' && ev3.remoteType === 'agent' && ev3.identity === 'self',
       `NI: the matching leg 3 completes (${JSON.stringify(ev3)})`);
+  }
+
+  // ---------- CP concurrent redemptions of one public invite by two identities ----------
+  // Two identities of ONE principal redeem the SAME public blob before either leg 3
+  // arrives. Each attempt must keep its own identity, ephemeral key and completion
+  // on the redeemer, and the inviter must register both, each for its own identity.
+  CUR = 'CP concurrent public redemptions';
+  console.log('\n=== CP concurrent public redemptions by two local identities ===');
+  {
+    const P = mk('P'); const Q = mk('Q');
+    await mkPacket(P, 'cp-publisher-01'); await mkPacket(Q, 'cp-redeemer-02');
+    await sleep(800);
+    await mutate(P, '::a2a_messaging::expose_identity', { name: 'publisher', type: 'application' });
+    await mutate(Q, '::a2a_messaging::expose_identity', { name: 'alpha', type: 'agent' });
+    await mutate(Q, '::a2a_messaging::expose_identity', { name: 'beta', type: 'human' });
+    const pub = await mutate(P, '::a2a_messaging::generate_invite', { identity: 'publisher', mode: 'public' });
+    const pubBlob = Buffer.from(pub.Reduce('invite').GetBinary());
+    const qRej0 = Q.rejects.length;
+    const ra = await mutate(Q, '::a2a_messaging::add_contact', { identity: 'alpha', invite: binv(Q, pubBlob) });
+    const rb = await mutate(Q, '::a2a_messaging::add_contact', { identity: 'beta', invite: binv(Q, pubBlob) });
+    ok(attemptOf(ra) && attemptOf(rb) && attemptOf(ra) !== attemptOf(rb), 'CP: each redemption gets its own attempt id');
+    ok(st(Q).pr === 2, `CP: both attempts are pending at once before leg 3 (pr=${st(Q).pr})`);
+    await sleep(7000);
+    const added = Q.contactEvents.filter((e) => e.event === 'contact_added');
+    const accepted = P.contactEvents.filter((e) => e.event === 'contact_accepted');
+    const has = (evs, local, remote, type) => evs.some((e) => e.identity === local && e.remoteName === remote && e.remoteType === type);
+    ok(has(added, 'alpha', 'publisher', 'application') && has(added, 'beta', 'publisher', 'application'),
+      `CP: the redeemer completes BOTH attempts, each for its own identity (${JSON.stringify(added)})`);
+    ok(has(accepted, 'publisher', 'alpha', 'agent') && has(accepted, 'publisher', 'beta', 'human'),
+      `CP: the inviter registers both redeeming identities with their own types (${JSON.stringify(accepted)})`);
+    ok(st(Q).pr === 0, `CP: no redemption is left pending (pr=${st(Q).pr})`);
+    ok(!Q.rejects.slice(qRej0).some((x) => /Decryption failed|crypto box|Unsolicited|does not match/i.test(x)),
+      `CP: no completion was rejected (${Q.rejects.slice(qRej0).join(' | ')})`);
+    ok(new RegExp(P.cid).test(lc(Q)) && new RegExp(Q.cid).test(lc(P)), 'CP: both principals hold each other as a peer');
+  }
+
+  // ---------- CP-2 removing one identity keeps the other identity's attempt ----------
+  {
+    await mutate(R, '::a2a_messaging::expose_identity', { name: 'gamma', type: 'agent' });
+    await mutate(R, '::a2a_messaging::expose_identity', { name: 'delta', type: 'agent' });
+    // A fake invite pinned to I: I never minted it, so its leg 2 aborts and only the
+    // crafted completions below can complete the attempts.
+    const fk = await mutate(I, '::actor::qa_mint_fake_invite', { inviter_cid: I.cid });
+    const fblob = Buffer.from(fk.Reduce('blob').GetBinary());
+    const fid = fk.Reduce('invite_id').Visualize();
+    const g = await mutate(R, '::a2a_messaging::add_contact', { identity: 'gamma', invite: binv(R, fblob) });
+    const d = await mutate(R, '::a2a_messaging::add_contact', { identity: 'delta', invite: binv(R, fblob) });
+    await sleep(2500);
+    const rm = await mutate(R, '::a2a_messaging::remove_identity', { name: 'gamma' });
+    ok(+rm.Reduce('redemptions_dropped').Visualize() === 1, 'CP: remove_identity drops exactly the removed identity\'s attempt');
+    const rejx = R.rejects.length; const added0 = R.contactEvents.length;
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: attemptOf(d), resp_eph_pub: d.Reduce('resp_eph_pub'), mode: 'match', foreign_ad: binv(I, adBlob(F)) });
+    await sleep(3000);
+    ok(R.contactEvents.slice(added0).some((e) => e.event === 'contact_added' && e.identity === 'delta' && e.remoteName === 'Fake'),
+      'CP: the other identity\'s attempt still completes after remove_identity');
+    await mutate(I, '::actor::qa_send_complete', { target: R.cid, invite_id: fid, attempt: attemptOf(g), resp_eph_pub: g.Reduce('resp_eph_pub'), mode: 'match', foreign_ad: binv(I, adBlob(F)) });
+    await sleep(3000);
+    ok(R.rejects.slice(rejx).some((x) => /Unsolicited completion/.test(x)), 'CP: the removed identity\'s attempt is gone (its completion is unsolicited)');
+  }
+
+  // ---------- NE non-empty identity description at received boundaries ----------
+  {
+    const fails = async (fn) => { try { await fn(); return ''; } catch (e) { return String(e?.message ?? e).split('\n')[0]; } };
+    for (const [l, t] of [['', 'agent'], ['someone', '']]) {
+      const ci = await mutate(I, '::actor::qa_mint_custom_invite', { inviter_cid: I.cid, l, t });
+      const err = await fails(() => mutate(R, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(R, Buffer.from(ci.Reduce('blob').GetBinary())) }));
+      ok(/INVALID_INVITE/.test(err), `NE: an invite with name "${l}" and type "${t}" is refused (${err})`);
+    }
   }
 
   // ---------- RM removed hierarchy / monitoring / introduction surfaces ----------

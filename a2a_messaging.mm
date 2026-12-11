@@ -241,7 +241,11 @@ library a2a_messaging loads libraries
     // only — the responder cannot verify the inviter's claim, and nothing gates on it.
     // $local: my exposed identity that redeems. $inviter_name/$inviter_type: the
     // blob's $l/$t, which leg 3 must repeat exactly.
-    metadef pending_redemption_t: ($local -> str, $inviter_cid -> global_id, $inviter_name -> str, $inviter_type -> str, $custom_name -> str, $mode -> a2a_protocol::invite_mode_t+).
+    // KEYED BY A PER-REDEMPTION ATTEMPT ID (fresh _new_id in add_contact), not by
+    // the invite id: several local identities may redeem the SAME reusable public
+    // invite concurrently, and each attempt must keep its own identity, eph key and
+    // completion. Leg 1 carries $attempt; the inviter echoes it in leg 3's envelope.
+    metadef pending_redemption_t: ($invite_id -> global_id, $local -> str, $inviter_cid -> global_id, $inviter_name -> str, $inviter_type -> str, $custom_name -> str, $mode -> a2a_protocol::invite_mode_t+).
     pending_redemptions is (global_id ->> pending_redemption_t) = (,).
     // contact-restore (spec 2026-07-01): a DEGRADED contact is derivable state —
     // cid present in `contacts`, absent from `peer_ads` (e.g. a breaking-change
@@ -394,7 +398,8 @@ library a2a_messaging loads libraries
         // because the responder has not registered the inviter yet, and the stdlib
         // never exposes a raw long-term encryption privkey to box against instead).
         // Same INV-4 treatment as pending_invite_keys: hidden AND never exported;
-        // consumed with pending_redemptions[id] on the leg-3 completion.
+        // consumed with pending_redemptions[attempt] on the leg-3 completion. Keyed
+        // by the per-redemption ATTEMPT id, like pending_redemptions.
         pending_redemption_keys is (global_id ->> secretkey_encrypt) = (,).
 
         // contact-restore ephemeral PRIVATE keys — same INV-4 treatment as the
@@ -1368,8 +1373,10 @@ library a2a_messaging loads libraries
             delete pending_invites iid.
             if (pending_invite_keys iid) != NIL { delete pending_invite_keys iid. }
         }
+        // Only THIS identity's attempts: another identity redeeming the same
+        // public invite keeps its own attempt untouched.
         dead_redemptions is global_id[] = [].
-        sc pending_redemptions -- (iid -> rec) ?? (rec $local) == name { dead_redemptions (_count dead_redemptions|) -> iid. }
+        sc pending_redemptions -- (aid -> rec) ?? (rec $local) == name { dead_redemptions (_count dead_redemptions|) -> aid. }
         sc dead_redemptions -- ( -> iid)
         {
             delete pending_redemptions iid.
@@ -1521,6 +1528,9 @@ library a2a_messaging loads libraries
         invite_id = inv $d.
         inviter_name = inv $l.
         inviter_type = inv $t.
+        // Core contract at a RECEIVED boundary too: an identity is a non-empty
+        // name and a non-empty actor type (custom strings kept verbatim).
+        abort "INVALID_INVITE: the invite names no identity or no actor type." when inviter_name == "" || inviter_type == "".
         eph_pub_inviter = inv $k.
         scheme = inv $v.
 
@@ -1549,8 +1559,9 @@ library a2a_messaging loads libraries
         contact_name = (custom_name == NIL ?? "" ; custom_name?).
         // Advisory mode from the blob (NIL on a pre-0.13 invite ⇒ one-time).
         redeemed_mode = a2a_protocol::normalize_invite_mode (inv $m).
-        pending_redemptions invite_id -> ($local -> identity, $inviter_cid -> inviter_cid, $inviter_name -> inviter_name, $inviter_type -> inviter_type, $custom_name -> contact_name, $mode -> redeemed_mode).
-        pending_redemption_keys invite_id -> (kpr $secret_key).
+        attempt = _new_id "ours redemption".
+        pending_redemptions attempt -> ($invite_id -> invite_id, $local -> identity, $inviter_cid -> inviter_cid, $inviter_name -> inviter_name, $inviter_type -> inviter_type, $custom_name -> contact_name, $mode -> redeemed_mode).
+        pending_redemption_keys attempt -> (kpr $secret_key).
 
         // BARE send (NOT send_encrypted_tx): the inviter is not registered, so the
         // box is the protection. Established pattern, cf. encrypted_channel.mm:73.
@@ -1559,6 +1570,7 @@ library a2a_messaging loads libraries
                 $name -> submit_invite_response_tx,
                 $targ -> (
                     $invite_id -> invite_id,
+                    $attempt -> attempt,
                     $epk -> (kpr $public_key),
                     $v -> scheme,
                     $data -> data,
@@ -1568,6 +1580,7 @@ library a2a_messaging loads libraries
             _return_data (
                 $pending -> contact_name,
                 $invite_id -> invite_id,
+                $attempt -> attempt,
                 $container_id -> inviter_cid,
                 $identity -> identity,
                 $inviter_name -> inviter_name,
@@ -2394,6 +2407,9 @@ library a2a_messaging loads libraries
                 $name -> complete_invite_tx,
                 $targ -> (
                     $invite_id -> invite_id,
+                    // Echo the redeemer's attempt id so it can tell concurrent
+                    // redemptions of one public invite apart (no inviter state).
+                    $attempt -> (args $attempt),
                     $epk -> (kpi $public_key),
                     $v -> (rec? $scheme),
                     $data -> leg3_data,
@@ -2421,7 +2437,8 @@ library a2a_messaging loads libraries
     // confidentiality/integrity, and authenticity comes from the inviter-cid pin +
     // cid-bind + PoP. Gate discipline (INV-5): pend lookup -> inviter-cid pin ->
     // decrypt -> cid-bind -> PoP -> chain, all before the contact is registered.
-    // Clears BOTH responder stores (pending_redemptions + pending_redemption_keys).
+    // Clears BOTH responder stores (pending_redemptions + pending_redemption_keys)
+    // for exactly the echoed attempt.
     fn handle_complete_invite (args: any) -> transaction::results::type
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::external,).
@@ -2429,10 +2446,13 @@ library a2a_messaging loads libraries
         invite_id = (args $invite_id) safe global_id.
 
         // --- gates (no state mutation until all pass) ---
-        pend = pending_redemptions invite_id.
+        abort "Unsolicited completion." when (args $attempt) == NIL.
+        attempt = (args $attempt) safe global_id.
+        pend = pending_redemptions attempt.
         abort "Unsolicited completion." when pend == NIL.
+        abort "Completion does not match the redemption." when (pend?) $invite_id != invite_id.
         abort "Completion from unexpected inviter." when sender_id != (pend?) $inviter_cid.
-        eph_priv_r = pending_redemption_keys invite_id.
+        eph_priv_r = pending_redemption_keys attempt.
         abort "Redemption ephemeral key missing (already completed or not persisted)." when eph_priv_r == NIL.
 
         epk_i = (args $epk) safe publickey_encrypt.
@@ -2494,8 +2514,8 @@ library a2a_messaging loads libraries
                 $at -> (current_transaction_info::get_transaction_time())?
             ).
         }
-        delete pending_redemptions invite_id.
-        delete pending_redemption_keys invite_id.
+        delete pending_redemptions attempt.
+        delete pending_redemption_keys attempt.
 
         actions is transaction::action::type[] = [].
         sc (reg $actions) -- ( -> a) { actions (_count actions|) -> a. }
@@ -4627,6 +4647,10 @@ library a2a_messaging loads libraries
         if (data $exposed_identities) != NIL
         {
             exposed_identities -> (data $exposed_identities) safe (str ->> str).
+            sc exposed_identities -- (xn -> xt)
+            {
+                abort "Imported exposure has an empty identity name or actor type." when xn == "" || xt == "".
+            }
         }
         restored_public_invites is (global_id ->> pending_invite_t) = (,).
         restored_public_invite_keys is (global_id ->> secretkey_encrypt) = (,).

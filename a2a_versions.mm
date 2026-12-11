@@ -231,7 +231,9 @@ library a2a_versions loads library a2a_protocol
         if (raw $ad) == NIL || is_str (raw $invite_id) != TRUE { return FALSE. }
         if reg >= 3 && is_str (raw $name) != TRUE { return FALSE. }
         if reg >= 5 && is_int (raw $pv) != TRUE { return FALSE. }
-        if reg >= 10 && is_str (raw $type) != TRUE { return FALSE. }
+        // Current shape: the redeeming identity is a NON-EMPTY name and a NON-EMPTY
+        // actor type (any custom string is kept verbatim).
+        if reg >= 10 && (is_str (raw $type) != TRUE || ((raw $type) safe str) == "" || ((raw $name) safe str) == "") { return FALSE. }
         if reg >= 10 && (raw $command_catalog) != NIL && is_str (raw $command_catalog) != TRUE { return FALSE. }
         return TRUE.
     }
@@ -361,6 +363,7 @@ library a2a_versions loads library a2a_protocol
         if (raw $ad) == NIL || is_str (raw $invite_id) != TRUE { return FALSE. }
         if reg >= 5 && is_int (raw $pv) != TRUE { return FALSE. }
         if reg >= 10 && (is_str (raw $name) != TRUE || is_str (raw $type) != TRUE) { return FALSE. }
+        if reg >= 10 && (((raw $name) safe str) == "" || ((raw $type) safe str) == "") { return FALSE. }
         if reg >= 10 && (raw $command_catalog) != NIL && is_str (raw $command_catalog) != TRUE { return FALSE. }
         return TRUE.
     }
