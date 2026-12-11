@@ -34,25 +34,14 @@ library a2a_capabilities loads libraries
     // core 0.8.0 — end-to-end encryption (Olm double-ratchet signed-message
     // envelope). PROTOCOL-surface id with NO control verbs (cf. core.notifications):
     // "I speak the e2e_signed_message envelope and publish an AD v2 $e2e_bundle."
-    // Gates E2E traffic + drives monotonic anti-downgrade (a2a_messaging::e2e_route);
-    // never authz (REG-6). Crypto + session state live in the adapt `e2e` library.
+    // Informational at wire 12 (every contact is e2e); never authz (REG-6).
+    // Crypto + session state live in the adapt `e2e` library.
     cap_e2e = "core.e2e".
-
-    // core 0.9.0 — the per-connection E2E migration FSM (offer/ack/commit/confirm
-    // + exactly-once bilateral key rotation, a2a_messaging §5). PROTOCOL-surface
-    // id with NO control verbs, $advertise-carried: "I run the migration FSM."
-    // Gates offer emission (fail-closed + pv self-heal, spec §5.4); never authz
-    // (REG-6). SINGLE id, deliberately: migration has NO peer opt-out semantics —
-    // a peer that doesn't want it simply never advertises/answers and legacy
-    // continues untouched (so the receipts-style id PAIR is not needed here).
-    cap_e2e_migrate = "core.e2e.migrate".
 
     // core 0.11 — e2e session self-heal (a2a_messaging e2e_rekey_request + unacked
     // redrive). PROTOCOL-surface id with NO control verbs, $advertise-carried:
     // "on a decode failure you may send me e2e_rekey_request and I serve a gated
-    // re-key". Gates the REQUESTER's send (a peer that never advertises it gets
-    // the readvertise_ad fallback instead — a pre-0.11 daemon must never receive
-    // an unknown control tx); never authz (REG-6).
+    // re-key". Gates the REQUESTER's send; never authz (REG-6).
     cap_e2e_rekey = "core.e2e.rekey".
 
     // core 0.13 — bilateral contact removal (a2a_messaging receive_contact_removal).
@@ -63,7 +52,7 @@ library a2a_capabilities loads libraries
     // transaction. Never authz (REG-6) — the RECEIVE side is unconditional and
     // authorizes strictly off the channel-authenticated envelope $from, so a peer
     // that declines to advertise this still gets removed when IT removes ME.
-    // SINGLE id, like cap_e2e_migrate: removal has no opt-out semantics (a peer
+    // SINGLE id: removal has no opt-out semantics (a peer
     // that does not want it simply never advertises, and the initiator's local
     // removal proceeds regardless — it is only the NOTICE that is withheld).
     cap_contact_removal = "core.contact.removal".
@@ -224,17 +213,6 @@ library a2a_capabilities loads libraries
     fn self_cap_ids (_) -> str[]
     {
         return self_caps.
-    }
-
-    // Append a PROTOCOL-surface ($advertise-class) capability id to the live self_caps at RUNTIME —
-    // e.g. enable migration mid-session (cap_e2e_migrate) WITHOUT a restart, so the existing e2e
-    // session is preserved (a restart re-keys the Olm ratchet). Idempotent (no duplicate). The next
-    // outbound message's self_cap_ids piggyback carries it, so the peer re-learns and its
-    // mig_should_trigger fires. Intended for $advertise-class ids (traffic-shaping, no control verb) —
-    // NOT $supported ids (those require a wired handler, still enforced at init).
-    fn add_self_cap (cap: str) -> nil
-    {
-        if (self_advertises cap) != TRUE { self_caps (_count self_caps|) -> cap. }
     }
 
     // Thin, callback-routed wire transactions. a2a_capabilities intentionally
