@@ -24,7 +24,9 @@ application actor loads libraries
         fn _return_data (payload: any) = (transaction::action::return_data ($kind -> $data, $payload -> payload)).
     }
 
-    // ---- golden-wire corpus probes (COMPATIBILITY.md release gate) ----
+    // ---- wire corpus probes ----
+    // PREBREAK fixtures copy the exact field sets of the main@484a18a producers
+    // (cited per fixture); SYNTHETIC fixtures are labelled as such.
     // One fixture per REGISTERED version per registry, built as the EXACT wire
     // shape that version's sender emits (fixtures-as-code: the payloads carry
     // real global_ids + a real AD, which JSON fixtures cannot encode), replayed
@@ -45,10 +47,16 @@ application actor loads libraries
         sir_etype = ($ad -> my_ad, $invite_id -> iid, $name -> "Twelve", $type -> "", $pv -> 12, $caps -> []).
         sir_ename = ($ad -> my_ad, $invite_id -> iid, $name -> "", $type -> "agent", $pv -> 12, $caps -> []).
         sir_unstamped = ($ad -> my_ad, $invite_id -> iid, $name -> "Twelve", $type -> "agent", $caps -> []).
-        // GOLDEN v11 (core 0.14, the last pre-principal dialect): exactly what a v11
-        // sender emitted on this surface — refused, never narrowed.
-        sir_v11 = ($ad -> my_ad, $invite_id -> iid, $name -> "Dee", $type -> "agent", $pv -> 11, $caps -> ["core.notifications"], $command_catalog -> catalog).
-        // An old v5 shape with hierarchy slots.
+        // PREBREAK v11 — EXACT field set of the main@484a18a producer
+        // (a2a_messaging.mm add_contact leg-1 payload, lines 1863-1873:
+        // $ad,$cert,$root_profile,$cp_binding,$invite_id,$name,$pv=11,$caps,
+        // $command_catalog; hierarchy slots NIL for a root agent as in main's
+        // own corpus, tests/corpus_actor.mu line 54). No $type. Refused.
+        sir_v11 = ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> iid, $name -> "Dee", $pv -> 11, $caps -> ["core.notifications"], $command_catalog -> catalog).
+        // SYNTHETIC: a principal-shaped body stamped 11 (not an old producer's
+        // output) — proves the floor alone refuses, independent of shape.
+        sir_syn11 = ($ad -> my_ad, $invite_id -> iid, $name -> "Dee", $type -> "agent", $pv -> 11, $caps -> [], $command_catalog -> catalog).
+        // main@484a18a corpus v5 fixture (tests/corpus_actor.mu line 49).
         sir_v5 = ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> iid, $name -> "Carol", $pv -> 5, $caps -> []).
         sir_bad = ($nope -> 1).
         sir_fut = ($ad -> my_ad, $invite_id -> iid, $name -> "Fut", $type -> "agent", $pv -> 13, $caps -> [], $future_field -> "F").
@@ -62,6 +70,7 @@ application actor loads libraries
         ren = a2a_versions::try_narrow_sir (sir_ename as any).
         runs = a2a_versions::try_narrow_sir (sir_unstamped as any).
         r11 = a2a_versions::try_narrow_sir (sir_v11 as any).
+        rs11 = a2a_versions::try_narrow_sir (sir_syn11 as any).
         r5 = a2a_versions::try_narrow_sir (sir_v5 as any).
         rb = a2a_versions::try_narrow_sir (sir_bad as any).
         rf = a2a_versions::try_narrow_sir (sir_fut as any).
@@ -74,13 +83,19 @@ application actor loads libraries
         cnn = a2a_versions::try_narrow_cin ($ad -> my_ad, $invite_id -> iid, $type -> "application", $pv -> 12, $caps -> []).
         cen = a2a_versions::try_narrow_cin ($ad -> my_ad, $invite_id -> iid, $name -> "", $type -> "application", $pv -> 12, $caps -> []).
         cet = a2a_versions::try_narrow_cin ($ad -> my_ad, $invite_id -> iid, $name -> "Inviter", $type -> "", $pv -> 12, $caps -> []).
-        c11 = a2a_versions::try_narrow_cin ($ad -> my_ad, $invite_id -> iid, $name -> "Inviter", $type -> "application", $pv -> 11, $caps -> [], $command_catalog -> catalog).
+        // PREBREAK v11 — EXACT field set of the main@484a18a leg-3 producer
+        // (a2a_messaging.mm complete leg-3 payload, lines 3281-3290; no names).
+        c11 = a2a_versions::try_narrow_cin ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> iid, $pv -> 11, $caps -> [], $command_catalog -> catalog).
         c5 = a2a_versions::try_narrow_cin ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> iid, $pv -> 5, $caps -> []).
 
         // application message body.
         m12 = a2a_versions::try_narrow_msg ($text -> "{}", $wire_id -> "w12", $reply_to -> NIL, $pv -> 12, $message_kind -> "command", $from_name -> "planner", $to_name -> "messenger").
-        // GOLDEN v11 (C4-era) and v10 bodies: refused with the version error.
-        m11 = a2a_versions::try_narrow_msg ($text -> "hi", $wire_id -> "w11", $reply_to -> NIL, $pv -> 11, $message_kind -> "text", $from_name -> "planner", $to_name -> "messenger").
+        // PREBREAK v11 — EXACT field set of the main@484a18a e2e message producer
+        // (a2a_messaging.mm send_message einner, lines 2000-2001: no names).
+        m11 = a2a_versions::try_narrow_msg ($text -> "hi", $wire_id -> "w11", $reply_to -> NIL, $pv -> 11, $message_kind -> "text").
+        // SYNTHETIC: a named body stamped 11 — the floor alone refuses it.
+        m_syn11 = a2a_versions::try_narrow_msg ($text -> "hi", $wire_id -> "w11", $reply_to -> NIL, $pv -> 11, $message_kind -> "text", $from_name -> "planner", $to_name -> "messenger").
+        // main@484a18a corpus v10 fixture (tests/corpus_actor.mu, m10).
         m10 = a2a_versions::try_narrow_msg ($text -> "{}", $wire_id -> "w10", $reply_to -> NIL, $pv -> 10, $message_kind -> "command").
         m_noname = a2a_versions::try_narrow_msg ($text -> "x", $wire_id -> "w", $reply_to -> NIL, $pv -> 12, $message_kind -> "text").
         m_nokind = a2a_versions::try_narrow_msg ($text -> "x", $wire_id -> "w", $reply_to -> NIL, $pv -> 12, $from_name -> "a", $to_name -> "b").
@@ -100,6 +115,7 @@ application actor loads libraries
                 $ename -> ($ok -> (ren $ok), $code -> (((ren $err)?) $code)),
                 $unstamped -> ($ok -> (runs $ok), $code -> (((runs $err)?) $code), $peer_v -> (((runs $err)?) $peer_version)),
                 $v11 -> ($ok -> (r11 $ok), $code -> (((r11 $err)?) $code), $msg -> (((r11 $err)?) $message), $peer_v -> (((r11 $err)?) $peer_version), $min -> (((r11 $err)?) $min_supported)),
+                $syn11 -> ($ok -> (rs11 $ok), $code -> (((rs11 $err)?) $code)),
                 $v5 -> ($ok -> (r5 $ok), $code -> (((r5 $err)?) $code)),
                 $bad -> ($ok -> (rb $ok), $code -> (((rb $err)?) $code), $msg -> (((rb $err)?) $message)),
                 $fut -> ($ok -> (rf $ok), $name -> (((rf $payload)?) $name), $stripped_future -> ((((rf $payload)?) as any) $future_field == NIL)),
@@ -118,6 +134,7 @@ application actor loads libraries
             $msg -> (
                 $v12 -> ($ok -> (m12 $ok), $kind -> (((m12 $payload)?) $message_kind), $from -> (((m12 $payload)?) $from_name), $to -> (((m12 $payload)?) $to_name)),
                 $v11 -> ($ok -> (m11 $ok), $code -> (((m11 $err)?) $code), $peer_v -> (((m11 $err)?) $peer_version)),
+                $syn11 -> ($ok -> (m_syn11 $ok), $code -> (((m_syn11 $err)?) $code)),
                 $v10 -> ($ok -> (m10 $ok), $code -> (((m10 $err)?) $code)),
                 $noname -> ($ok -> (m_noname $ok), $code -> (((m_noname $err)?) $code)),
                 $nokind -> ($ok -> (m_nokind $ok), $code -> (((m_nokind $err)?) $code)),

@@ -563,12 +563,31 @@ async function main() {
   const capsOf = (id, cid) => ro(id, '::actor::qa_contact_pv_of', { cid }).Reduce('caps').Visualize();
   const nameOfContact = (id, cid) => ro(id, '::actor::qa_contact_name', { cid }).Reduce('name').Visualize();
 
+  // ---------- V0 a pre-break INVITE blob is refused by add_contact ----------
+  // qa_make_prebreak_invite builds the exact main@484a18a invite record
+  // ($d,$c,$n,$k,$v,$iv=1,$m; no $l/$t). The redeemer refuses it before any
+  // state write with a clear message; nothing is sent to the inviter.
+  CUR = 'V0 prebreak-invite-blob';
+  console.log('\n=== V0 pre-break invite blob refused by add_contact ===');
+  {
+    const pre = Buffer.from(ro(VI, '::actor::qa_make_prebreak_invite', undefined).GetBinary());
+    const beforeR = st(VLU); const beforeI = st(VI); const errB = VI.errEvents.length;
+    let err = '';
+    try { await mutate(VLU, '::a2a_messaging::add_contact', { identity: 'self', invite: binv(VLU, pre) }); } catch (e) { err = String(e?.message ?? e).split('\n')[0]; }
+    ok(/INVITE_UNSUPPORTED/.test(err) && /predates principal identities/.test(err), `V0: add_contact refuses the pre-break invite with a clear message (${err})`);
+    await sleep(1500);
+    const afterR = st(VLU);
+    ok(afterR.pr === beforeR.pr && afterR.c === beforeR.c && afterR.rows === beforeR.rows && afterR.p === beforeR.p,
+      `V0: redeemer state unchanged (no pending redemption, contact, row or address document)`);
+    ok(st(VI).c === beforeI.c && VI.errEvents.length === errB, `V0: nothing reached the inviter`);
+  }
+
   // ---------- V1-V4 old dialects at leg 1: refused as data, nothing consumed ----------
   // Wire 12 is the only dialect (min_wire_version 12). Every older leg-1 shape —
-  // the GOLDEN v11 bundle of core 0.14, v5, v3, v2 and a $pv=1 body — reaches the
+  // the PREBREAK v11 body (main@484a18a producer field set), v5, v3, v2 and a $pv=1 body — reaches the
   // inviter, surfaces one $protocol_error peer_version_unsupported to its client,
   // and consumes nothing (no contact, no row, the invite stays redeemable).
-  const oldShapes = [['V1 golden-v11-leg1', VL, 'v11', 'OldDee', '11'], ['V2 v5-leg1', VL5, 'v5', 'OldCarol', '5'],
+  const oldShapes = [['V1 prebreak-v11-leg1', VL, 'v11', 'OldDee', '11'], ['V2 v5-leg1', VL5, 'v5', 'OldCarol', '5'],
     ['V3 v3-leg1', VL3, 'v3', 'OldBob', '0'], ['V3b v2-leg1', VL, 'v2', '', '0'], ['V4 too-old-leg1 (Additions A/B)', VLU, 'too_old', '', '1']];
   m = await mutate(VI, '::a2a_messaging::generate_invite', { identity: 'self' });
   const blobOld = Buffer.from(m.Reduce('invite').GetBinary());
@@ -1359,6 +1378,63 @@ async function main() {
     await mutate(B, '::a2a_messaging::send_message', { identity: 'messenger', contact: `reviewer@${A.cid}`, text: 'c4-after-restart-b' });
     await sleep(3000);
     ok(/c4-after-restart-b/.test(inboxOf(A)), 'NR0: after the restart, the receiver sends on the restored session');
+
+    // ---------- VB wire-12 boundary on authenticated inbound surfaces (C5a, Critic #229 R1) ----------
+    // Old (exact main@484a18a producer field set, $pv 11, no names), unstamped
+    // and nameless bodies on the e2e file, e2e removal and receipt surfaces have
+    // NO effect: no file deposit and no delivered receipt, no row removal, no
+    // receipt hook and no version learning. The e2e refusals still save the
+    // advanced ratchet. Each surface's current shape is the positive control.
+    CUR = 'VB wire12-boundary';
+    console.log('\n=== VB wire-12 boundary: file / removal / receipt ===');
+    const pvRaw = (id, cid) => ro(id, '::actor::qa_contact_pv_of', { cid }).Reduce('pv').Visualize();
+    for (const v of ['v11', 'unstamped', 'nameless']) {
+      const wid = `c5a-f-${v}`; const errB = A.errEvents.length;
+      A.captureSaves = true; A.saves = 0;
+      await mutate(B, '::actor::qa_send_variant', { target: A.cid, surface: 'file', variant: v, from_name: 'messenger', to_name: 'planner', wire_id: wid });
+      await sleep(2500);
+      const errs = A.errEvents.slice(errB);
+      ok(!filesOf(A).includes(wid) && !receiptsOf(B).includes(wid), `VB file ${v}: not deposited, no delivered receipt`);
+      ok(errs.length === 1 && errs[0].surface === 'fil' && errs[0].code === (v === 'nameless' ? 'payload_shape_unrecognized' : 'peer_version_unsupported'),
+        `VB file ${v}: one typed protocol error on surface fil (got ${errs.length} ${errs[0]?.surface} ${errs[0]?.code})`);
+      ok(A.saves >= 1, `VB file ${v}: the refusal saves the advanced ratchet (saves=${A.saves})`);
+      A.captureSaves = false;
+    }
+    await mutate(B, '::actor::qa_send_variant', { target: A.cid, surface: 'file', variant: 'v12', from_name: 'messenger', to_name: 'planner', wire_id: 'c5a-f-v12' });
+    await sleep(2500);
+    ok(filesOf(A).includes('c5a-f-v12') && receiptsOf(B).includes('c5a-f-v12'), 'VB file v12: the current shape delivers and is acked');
+
+    for (const v of ['v11', 'unstamped', 'nameless']) {
+      const rows0 = st(A).rows; const c0 = st(A).c; const errB = A.errEvents.length;
+      A.captureSaves = true; A.saves = 0;
+      await mutate(B, '::actor::qa_send_variant', { target: A.cid, surface: 'removal', variant: v, from_name: 'messenger', to_name: 'reviewer', wire_id: '' });
+      await sleep(2500);
+      ok(st(A).rows === rows0 && st(A).c === c0, `VB removal ${v}: no row removed (rows ${rows0}->${st(A).rows})`);
+      ok(A.errEvents.length === errB + 1 && A.errEvents[errB].surface === 'rmv', `VB removal ${v}: one typed protocol error on surface rmv`);
+      ok(A.saves >= 1, `VB removal ${v}: the refusal saves the advanced ratchet (saves=${A.saves})`);
+      A.captureSaves = false;
+    }
+
+    const pvA0 = pvRaw(A, B.cid);
+    for (const v of ['v11', 'unstamped', 'nameless']) {
+      const wid = `c5a-r-${v}`;
+      await mutate(B, '::actor::qa_send_variant', { target: A.cid, surface: 'receipt', variant: v, from_name: 'messenger', to_name: 'planner', wire_id: wid });
+      await sleep(2000);
+      ok(!receiptsOf(A).includes(wid), `VB receipt ${v}: ignored (no receipt hook)`);
+      ok(pvRaw(A, B.cid) === pvA0, `VB receipt ${v}: no version learning (pv stays ${pvA0}, got ${pvRaw(A, B.cid)})`);
+    }
+    await mutate(B, '::actor::qa_send_variant', { target: A.cid, surface: 'receipt', variant: 'v12', from_name: 'messenger', to_name: 'planner', wire_id: 'c5a-r-v12' });
+    await sleep(2000);
+    ok(receiptsOf(A).includes('c5a-r-v12'), 'VB receipt v12: the current shape reaches the receipt hook');
+
+    // Positive removal control LAST (it removes the reviewer row): the current
+    // named notice drops exactly that row.
+    {
+      const rows0 = st(A).rows;
+      await mutate(B, '::actor::qa_send_variant', { target: A.cid, surface: 'removal', variant: 'v12', from_name: 'messenger', to_name: 'reviewer', wire_id: '' });
+      await sleep(2500);
+      ok(st(A).rows === rows0 - 1 && st(A).c === 1, `VB removal v12: the current named notice drops exactly the named row (rows ${rows0}->${st(A).rows})`);
+    }
 
     // legacy-box pair (no core.e2e -> unpinned -> legacy route): same inbound check
     CUR = 'C4 legacy-path';

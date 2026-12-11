@@ -286,87 +286,74 @@ library a2a_versions loads library a2a_protocol
     ).
     // Abort-free classification (M1): the handler IGNORES (success, no-op) any
     // payload failing this — receipts are best-effort UX, never load-bearing.
+    // v12 boundary: the $pv stamp is required and must be >= min_wire_version,
+    // and both names are required; an unstamped or older receipt is ignored
+    // before any version learning, hook or retention change.
     // $wire_ids must be a real list (lists ride IMMUTABLE_DICTIONARY at
     // runtime): iterating a scalar would char-walk strings / abort on ints.
     fn rcp_shape_ok (raw: any) -> bool
     {
         ids = raw $wire_ids.
-        return is_str (raw $kind) && ids != NIL && (_typeof ids) == "IMMUTABLE_DICTIONARY"
-            && ((raw $from_name) == NIL || is_str (raw $from_name))
-            && ((raw $to_name) == NIL || is_str (raw $to_name))
+        return peer_pv raw >= min_wire_version
+            && is_str (raw $kind) && ids != NIL && (_typeof ids) == "IMMUTABLE_DICTIONARY"
+            && is_str (raw $from_name) && is_str (raw $to_name)
             && ((raw $code) == NIL || is_str (raw $code)).
     }
 
-    // receive_contact_removal $targ (core 0.13, class-B new surface — single
-    // version). The bilateral half of remove_contact: "I removed you; drop me too."
-    //
-    // DELIBERATELY CARRIES NO TARGET ID. The receiver removes the CHANNEL-
-    // AUTHENTICATED envelope $from and nothing else, so this surface cannot be
-    // aimed: a contact can only ever remove ITSELF from my book, never a third
-    // party. That property is why the payload is (almost) empty — anything
-    // cid-shaped here would be an authorization decision made from attacker-
-    // supplied data. $reason is metadata only (diagnostics/UX), never a gate.
-    metadef crm_targ_v1_t: (
-        $reason -> str+,     // free-text/enum hint, e.g. "user" | "room_close"; NEVER load-bearing
-        $pv     -> int+      // wire dialect stamp; nullable so a future unstamped sender degrades
-    ).
-    // v11 (C4): the notice names the removed row — $from_name (the remover's
-    // identity) and $to_name (the receiver's identity). Still no cid field: the
-    // removed peer is the authenticated envelope sender, and the names only select
-    // which of the sender's rows goes.
-    metadef crm_targ_v11_t: (
+    // Contact-removal notice (the e2e $contact_removal inner body; the legacy
+    // receive_contact_removal $targ until C5b removes that route). v12: both
+    // names are required and select the one removed row — $from_name (the
+    // remover's identity) and $to_name (the receiver's identity). There is no
+    // nameless "remove every row" form. DELIBERATELY NO TARGET ID: the removed
+    // peer is the authenticated envelope sender, so a contact can only ever
+    // remove its own rows. $reason is metadata only, never a gate.
+    metadef rmv_payload_t: (
         $reason    -> str+,
-        $pv        -> int+,
-        $from_name -> str+,
-        $to_name   -> str+
-    ).
-    metadef crm_targ_t: crm_targ_v1_t.
-    // Introduction dialect 9 — this surface cannot predate 0.10 (cf. rcp -> 7,
-    // e2e -> 8): an unstamped body is treated as the introducing dialect rather
-    // than a pre-0.5 peer, because no pre-0.13 sender emits this transaction at all.
-    fn crm_version_of (raw: any) -> int
-    {
-        pv = peer_pv raw.
-        return (pv != 0 ?? pv ; 9).
-    }
-    // Abort-free classification (M1). Every field of crm_targ_v1_t is NULLABLE,
-    // so the exact cast has nothing that can abort on absence — an empty $targ is
-    // a VALID removal notice (the sender identity is the whole payload). This
-    // stays a fn (not `return TRUE` inlined at the call site) so a future added
-    // non-nullable field gets its shape check in the one place REG-4 expects it.
-    fn crm_shape_ok (raw: any) -> bool
-    {
-        r = raw $reason.
-        return (r == NIL || is_str r) && ((raw $pv) == NIL || is_int (raw $pv))
-            && ((raw $from_name) == NIL || is_str (raw $from_name))
-            && ((raw $to_name) == NIL || is_str (raw $to_name)).
-    }
-
-    // receive_file $targ (v5 adds only the $pv stamp — same shape).
-    metadef rfil_targ_v2_t: (
-        $filename -> str,
-        $data     -> bin,
-        $mime     -> str+,
-        $wire_id  -> str+,
-        $reply_to -> any,
-        $pv       -> int+
-    ).
-    // v11 (C4): names, as for msg.
-    metadef rfil_targ_v11_t: (
-        $filename  -> str,
-        $data      -> bin,
-        $mime      -> str+,
-        $wire_id   -> str+,
-        $reply_to  -> any,
-        $pv        -> int+,
+        $pv        -> int,
         $from_name -> str,
         $to_name   -> str
     ).
-    metadef rfil_targ_t: rfil_targ_v2_t.
-    fn rfil_version_of (raw: any) -> int
+    rmv_max_version = 12.
+    metadef rmv_narrowed_t: ($ok -> bool, $payload -> rmv_payload_t+, $err -> version_error_t+).
+    fn try_narrow_rmv (raw: any) -> rmv_narrowed_t
     {
-        pv = peer_pv raw.
-        return (pv != 0 ?? pv ; 2).
+        v = peer_pv raw.
+        if v < min_wire_version
+        { return ($ok -> FALSE, $payload -> NIL, $err -> too_old_error "rmv" v rmv_max_version). }
+        r = raw $reason.
+        if (r != NIL && is_str r != TRUE) || is_str (raw $from_name) != TRUE || is_str (raw $to_name) != TRUE
+        { return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "rmv" v rmv_max_version). }
+        return ($ok -> TRUE, $payload -> (raw safe rmv_payload_t), $err -> NIL).
+    }
+
+    // File body (the decrypted e2e file inner body; the legacy receive_file
+    // $targ until C5b removes that path). v12: stamped, both ends named.
+    metadef fil_payload_t: (
+        $filename  -> str,
+        $data      -> bin,
+        $mime      -> str+,
+        $wire_id   -> str,
+        $reply_to  -> a2a_protocol::reply_ref_t+,
+        $pv        -> int,
+        $from_name -> str,
+        $to_name   -> str
+    ).
+    fil_max_version = 12.
+    metadef fil_narrowed_t: ($ok -> bool, $payload -> fil_payload_t+, $err -> version_error_t+).
+    fn try_narrow_fil (raw: any) -> fil_narrowed_t
+    {
+        v = peer_pv raw.
+        if v < min_wire_version
+        { return ($ok -> FALSE, $payload -> NIL, $err -> too_old_error "fil" v fil_max_version). }
+        reply = raw $reply_to.
+        m = raw $mime.
+        if is_str (raw $filename) != TRUE || (raw $data) == NIL || (_typeof (raw $data)) != "BINARY"
+            || (m != NIL && is_str m != TRUE) || is_str (raw $wire_id) != TRUE
+            || is_str (raw $from_name) != TRUE || is_str (raw $to_name) != TRUE
+            || (reply != NIL && (is_str (reply $wire_id) != TRUE
+                || ((reply $sentence) != NIL && is_int (reply $sentence) != TRUE)))
+        { return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "fil" v fil_max_version). }
+        return ($ok -> TRUE, $payload -> (raw safe fil_payload_t), $err -> NIL).
     }
 
     // ========================================================================

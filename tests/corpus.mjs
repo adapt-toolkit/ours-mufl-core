@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Golden-wire corpus gate: replay the registered v12 shape, golden older-dialect
-// payloads (refused) and malformed shapes through the a2a_versions try_narrow_*
+// Wire corpus gate: replay the registered v12 shape, PREBREAK payloads (exact
+// main@484a18a producer field sets, refused), SYNTHETIC stamped-11 bodies
+// (refused by the floor alone) and malformed shapes through the a2a_versions try_narrow_*
 // dispatch and assert the outcome. Fast (single packet, no peer traffic) — run it
 // via tests/run_corpus.sh, or as part of the full suite via tests/run.sh.
 import { resolve } from 'node:path';
@@ -65,7 +66,8 @@ async function main() {
   ok(!T(g('sir.etype.ok')) && g('sir.etype.code') === 'payload_shape_unrecognized', 'sir v12 with an EMPTY $type: shape error-as-data');
   ok(!T(g('sir.ename.ok')) && g('sir.ename.code') === 'payload_shape_unrecognized', 'sir v12 with an EMPTY $name: shape error-as-data');
   ok(!T(g('sir.unstamped.ok')) && g('sir.unstamped.code') === 'peer_version_unsupported' && g('sir.unstamped.peer_v') === '0', 'sir unstamped (no $pv): refused as a too-old dialect');
-  ok(!T(g('sir.v11.ok')) && g('sir.v11.code') === 'peer_version_unsupported', 'GOLDEN v11 sir bundle: refused with peer_version_unsupported');
+  ok(!T(g('sir.v11.ok')) && g('sir.v11.code') === 'peer_version_unsupported', 'PREBREAK v11 sir bundle (main@484a18a producer shape): refused with peer_version_unsupported');
+  ok(!T(g('sir.syn11.ok')) && g('sir.syn11.code') === 'peer_version_unsupported', 'SYNTHETIC principal-shaped sir stamped 11: refused by the floor');
   ok(g('sir.v11.peer_v') === '11' && g('sir.v11.min') === '12' && /too old/.test(g('sir.v11.msg')) && /minimum supported is v12/.test(g('sir.v11.msg')),
     `v11 refusal carries peer_version=11 min_supported=12 and a readable message (${g('sir.v11.msg').slice(0, 100)})`);
   ok(!T(g('sir.v5.ok')) && g('sir.v5.code') === 'peer_version_unsupported', 'old v5 sir bundle (hierarchy slots): refused');
@@ -81,12 +83,13 @@ async function main() {
   ok(!T(g('cin.nn.ok')) && g('cin.nn.code') === 'payload_shape_unrecognized', 'cin v12 without $name: shape error-as-data');
   ok(!T(g('cin.en.ok')) && g('cin.en.code') === 'payload_shape_unrecognized', 'cin v12 with an EMPTY $name: shape error-as-data');
   ok(!T(g('cin.et.ok')) && g('cin.et.code') === 'payload_shape_unrecognized', 'cin v12 with an EMPTY $type: shape error-as-data');
-  ok(!T(g('cin.v11.ok')) && g('cin.v11.code') === 'peer_version_unsupported', 'GOLDEN v11 cin bundle: refused');
+  ok(!T(g('cin.v11.ok')) && g('cin.v11.code') === 'peer_version_unsupported', 'PREBREAK v11 cin bundle (main@484a18a producer shape): refused');
   ok(!T(g('cin.v5.ok')) && g('cin.v5.code') === 'peer_version_unsupported', 'old v5 cin bundle (hierarchy slots): refused');
 
   console.log('=== corpus: application message body (v12 only) ===');
   ok(T(g('msg.v12.ok')) && g('msg.v12.kind') === 'command' && g('msg.v12.from') === 'planner' && g('msg.v12.to') === 'messenger', 'msg v12: kind and both names preserved');
-  ok(!T(g('msg.v11.ok')) && g('msg.v11.code') === 'peer_version_unsupported' && g('msg.v11.peer_v') === '11', 'GOLDEN v11 message body: refused with peer_version_unsupported');
+  ok(!T(g('msg.v11.ok')) && g('msg.v11.code') === 'peer_version_unsupported' && g('msg.v11.peer_v') === '11', 'PREBREAK v11 message body (main@484a18a producer shape, no names): refused with peer_version_unsupported');
+  ok(!T(g('msg.syn11.ok')) && g('msg.syn11.code') === 'peer_version_unsupported', 'SYNTHETIC named message stamped 11: refused by the floor');
   ok(!T(g('msg.v10.ok')) && g('msg.v10.code') === 'peer_version_unsupported', 'v10 message body: refused');
   ok(!T(g('msg.noname.ok')) && g('msg.noname.code') === 'payload_shape_unrecognized', 'msg v12 without names: shape error');
   ok(!T(g('msg.nokind.ok')) && g('msg.nokind.code') === 'payload_shape_unrecognized', 'msg v12 without kind: shape error, never text');

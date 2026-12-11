@@ -312,6 +312,29 @@ application actor loads libraries
         ].
     }
 
+    // ---- pre-break invite blob (C5a, Critic #229/#230) ----
+    // Builds an invite with the EXACT record shape main@484a18a minted
+    // (a2a_messaging.mm mint_eph_invite, lines 1737-1745; invite_eph_t in
+    // a2a_protocol.mm lines 130-138): $d invite id, $c container id, $n single
+    // principal name, $k ephemeral public key, $v crypto scheme, $iv invite
+    // version (invite_current_version = 1 there), $m mode. No inviter state is
+    // written: the cell only checks the redeemer's refusal and unchanged state.
+    trn readonly qa_make_prebreak_invite _
+    {
+        scheme = _crypto_default_scheme_id().
+        kp = _crypto_construct_encryption_keypair scheme.
+        my_ad = address_document::get_my_address_document().
+        return _write (
+            $d -> (_new_id "ours invite"),
+            $c -> (my_ad $identity $container_id),
+            $n -> "PrebreakInviter",
+            $k -> (kp $public_key),
+            $v -> scheme,
+            $iv -> 1,
+            $m -> a2a_protocol::invite_mode_one_time
+        ).
+    }
+
     // ---- cross-version leg-1 senders (PLAN Step 4.1) ----
     // Emit a submit_invite_response whose BOXED payload is the EXACT wire shape
     // of a given core version's sender — the 0.2.0 ($shape "v2": no $name, no
@@ -352,10 +375,15 @@ application actor loads libraries
         {
             payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $name -> name, $type -> "", $pv -> a2a_versions::wire_version, $caps -> [])).
         }
-        // GOLDEN v11: exactly what a core 0.14 (wire 11) redeemer put in the box.
+        // PREBREAK v11: the exact field set of the main@484a18a leg-1 producer
+        // (a2a_messaging.mm add_contact, lines 1863-1873 — hierarchy slots NIL
+        // for a root agent, no $type, no $attempt in the envelope below). The
+        // box is addressed to a CURRENT invite, so this proves inviter-side
+        // refusal of an old redeemer's body; old INVITE blobs are refused
+        // redeemer-side (qa_make_prebreak_invite / test.mjs V0).
         if shape == "v11"
         {
-            payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $name -> name, $type -> "agent", $pv -> 11, $caps -> ["core.notifications"], $command_catalog -> NIL)).
+            payload -> (_write ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> (inv $d), $name -> name, $pv -> 11, $caps -> ["core.notifications"], $command_catalog -> NIL)).
         }
         if shape == "too_old"
         {
@@ -791,6 +819,60 @@ application actor loads libraries
         return transaction::success [
             encrypted_channel::send_encrypted_tx tgt (
                 $name -> a2a_messaging::receive_e2e_file_tx,
+                $targ -> ( $e2e_envelope -> (eenv $e2e_envelope), $emsignature -> (eenv $emsignature) ) ),
+            _return_data ($sent -> TRUE),
+            _save_state NIL
+        ].
+    }
+    // C5a wire-12 boundary (Critic #229 R1): authenticated inbound bodies in
+    // a chosen variant. $surface "file" | "removal" (both e2e) | "receipt"
+    // (encrypted channel). $variant:
+    //   "v12"        current shape (positive control)
+    //   "v11"        exact main@484a18a producer field set (a2a_messaging.mm:
+    //                file finner line 2088, removal rinner line 2287, receipt
+    //                targ lines 1643-1647): $pv 11, no names
+    //   "unstamped"  current fields without $pv
+    //   "nameless"   $pv 12 without names
+    trn qa_send_variant _:($target -> tgt: global_id, $surface -> surface: str, $variant -> variant: str, $from_name -> fname: str, $to_name -> tname: str, $wire_id -> wid: str)
+    {
+        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
+        wv = a2a_versions::wire_version.
+        qdata = _write "qa".
+        body is any = NIL.
+        if surface == "file"
+        {
+            if variant == "v12" { body -> ($filename -> wid + ".txt", $mime -> "text/plain", $data -> qdata, $wire_id -> wid, $reply_to -> NIL, $pv -> wv, $from_name -> fname, $to_name -> tname). }
+            if variant == "v11" { body -> ($filename -> wid + ".txt", $mime -> "text/plain", $data -> qdata, $wire_id -> wid, $reply_to -> NIL, $pv -> 11). }
+            if variant == "unstamped" { body -> ($filename -> wid + ".txt", $mime -> "text/plain", $data -> qdata, $wire_id -> wid, $reply_to -> NIL, $from_name -> fname, $to_name -> tname). }
+            if variant == "nameless" { body -> ($filename -> wid + ".txt", $mime -> "text/plain", $data -> qdata, $wire_id -> wid, $reply_to -> NIL, $pv -> wv). }
+        }
+        if surface == "removal"
+        {
+            if variant == "v12" { body -> ($contact_removal -> TRUE, $reason -> "qa", $pv -> wv, $from_name -> fname, $to_name -> tname). }
+            if variant == "v11" { body -> ($contact_removal -> TRUE, $reason -> "qa", $pv -> 11). }
+            if variant == "unstamped" { body -> ($contact_removal -> TRUE, $reason -> "qa", $from_name -> fname, $to_name -> tname). }
+            if variant == "nameless" { body -> ($contact_removal -> TRUE, $reason -> "qa", $pv -> wv). }
+        }
+        if surface == "receipt"
+        {
+            now = (current_transaction_info::get_transaction_time())?.
+            if variant == "v12" { body -> ($kind -> "delivered", $wire_ids -> [wid], $date -> now, $pv -> wv, $from_name -> fname, $to_name -> tname). }
+            if variant == "v11" { body -> ($kind -> "delivered", $wire_ids -> [wid], $date -> now, $pv -> 11). }
+            if variant == "unstamped" { body -> ($kind -> "delivered", $wire_ids -> [wid], $date -> now, $from_name -> fname, $to_name -> tname). }
+            if variant == "nameless" { body -> ($kind -> "delivered", $wire_ids -> [wid], $date -> now, $pv -> wv). }
+            abort "qa_send_variant: unknown variant " + variant when body == NIL.
+            return encrypted_channel::execute_transaction tgt (fn (_) -> transaction::results::type {
+                return transaction::success [
+                    encrypted_channel::send_encrypted_tx tgt ($name -> "::a2a_messaging::receive_receipt", $targ -> body),
+                    _return_data ($sent -> TRUE) ].
+            }).
+        }
+        abort "qa_send_variant: unknown surface/variant " + surface + "/" + variant when body == NIL.
+        epb = ((((a2a_messaging::peer_ads tgt)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
+        eenv = e2e::encrypt_to tgt (_write body) epb.
+        return transaction::success [
+            encrypted_channel::send_encrypted_tx tgt (
+                $name -> (surface == "file" ?? a2a_messaging::receive_e2e_file_tx ; a2a_messaging::receive_e2e_message_tx),
                 $targ -> ( $e2e_envelope -> (eenv $e2e_envelope), $emsignature -> (eenv $emsignature) ) ),
             _return_data ($sent -> TRUE),
             _save_state NIL

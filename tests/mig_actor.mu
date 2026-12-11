@@ -531,8 +531,7 @@ application actor loads libraries
         return transaction::success [
             encrypted_channel::send_encrypted_tx peer (
                 $name -> a2a_messaging::e2e_migrate_offer_tx,
-                $targ -> ( $ad -> (s $ad), $cert -> (s $cert), $root_profile -> (s $root_profile),
-                           $cp_binding -> (s $cp_binding), $nonce -> ((st?) $local_nonce), $peer_nonce -> NIL,
+                $targ -> ( $ad -> (s $ad), $nonce -> ((st?) $local_nonce), $peer_nonce -> NIL,
                            $pv -> a2a_versions::wire_version, $caps -> (a2a_capabilities::self_cap_ids NIL) ) ),
             (transaction::action::return_data ($kind -> $data, $payload -> ($resent -> TRUE))) ].
     }

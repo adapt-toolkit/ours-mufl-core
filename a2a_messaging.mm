@@ -1624,7 +1624,15 @@ library a2a_messaging loads libraries
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
         local_type = require_exposed identity.
 
-        inv = (_read_or_abort invite_blob) safe a2a_protocol::invite_eph_t.
+        // v12 boundary, classified BEFORE the typed cast and before any state
+        // write: a pre-principal invite (main 484a18a mint_eph_invite shape:
+        // $n single name + $iv invite version, no $l/$t identity name/type) is
+        // refused with a clear message. $v is the crypto scheme, not a protocol
+        // version, so it is not a dialect signal.
+        raw_inv = _read_or_abort invite_blob.
+        abort "INVITE_UNSUPPORTED: this invite predates principal identities (wire 12); ask the inviter for a new invite."
+            when (raw_inv $n) != NIL || (raw_inv $iv) != NIL || (raw_inv $l) == NIL || (raw_inv $t) == NIL.
+        inv = raw_inv safe a2a_protocol::invite_eph_t.
         inviter_cid = inv $c.
         // Identities of one principal already talk directly; an invite between
         // them is refused (this also covers redeeming my own invite).
@@ -2247,11 +2255,15 @@ library a2a_messaging loads libraries
         // Abort-free classification (M1/REG-4): a malformed notice is IGNORED with
         // success rather than aborted — like receipts, this is best-effort control
         // traffic and must never fail a peer's transaction.
-        if (a2a_versions::crm_shape_ok args) != TRUE
+        // v12 boundary: an unstamped, older or nameless notice is ignored before
+        // any state is touched (there is no "remove every row" form).
+        nr_rmv = a2a_versions::try_narrow_rmv args.
+        if (nr_rmv $ok) != TRUE
         {
             return transaction::success [].
         }
-        reason is str = a2a_versions::opt_str (args $reason) "".
+        rmv = (nr_rmv $payload)?.
+        reason is str = a2a_versions::opt_str (rmv $reason) "".
 
         // §5.7 RECEIVE-SIDE DOWNGRADE REFUSAL — the same barrier handle_receive_message
         // applies to legacy app data, and it matters MORE here. This surface deletes
@@ -2274,8 +2286,7 @@ library a2a_messaging loads libraries
         // NOTE there is deliberately no learn_contact_version here: the very next
         // thing this handler does on the success path is purge contact_pv/caps for
         // this sender, so learning the dialect would be written and immediately
-        // deleted. crm_version_of exists for the registry's sake (REG-1/REG-4), not
-        // for a store this surface is about to erase.
+        // deleted.
         existing = contacts sender_id.
         if existing == NIL
         {
@@ -2283,24 +2294,11 @@ library a2a_messaging loads libraries
             // no notify — an unknown sender must not be able to make me emit events.
             return transaction::success [].
         }
-        // v11 named notice: drop only the named row.
-        crm_from = opt_name (args $from_name).
-        crm_to = opt_name (args $to_name).
-        if crm_from != "" && crm_to != ""
-        {
-            return transaction::success (apply_named_removal_actions sender_id crm_to crm_from reason "legacy").
-        }
-        removed_name = existing? $name.
-
-        actions is transaction::action::type[] = apply_peer_removal_actions sender_id.
-        actions (_count actions|) -> _notify_agent (
-            $event -> $contact_removed_by_peer,
-            $name -> removed_name,
-            $container_id -> sender_id,
-            $reason -> reason
-        ).
-        actions (_count actions|) -> _save_state NIL.
-        return transaction::success actions.
+        // Named notice: drop only the named row. Empty names select nothing.
+        crm_from = opt_name (rmv $from_name).
+        crm_to = opt_name (rmv $to_name).
+        if crm_from == "" || crm_to == "" { return transaction::success []. }
+        return transaction::success (apply_named_removal_actions sender_id crm_to crm_from reason "legacy").
     }
 
     trn receive_contact_removal args: any
@@ -2748,14 +2746,23 @@ library a2a_messaging loads libraries
 
         sender_id = current_transaction_info::get_external_envelope_or_abort() $from.
         file_date = (current_transaction_info::get_transaction_time())?.
-        filename = (args $filename) safe str.
-        data = (args $data) safe bin.
+        // v12 boundary: stamped (>= min_wire_version) and named, or a typed
+        // protocol error with no delivery, receipt or version learning.
+        nr_fil = a2a_versions::try_narrow_fil args.
+        if (nr_fil $ok) != TRUE
+        {
+            return transaction::success [
+                _notify_agent ($event -> $protocol_error, $context -> $file,
+                    $message -> (((nr_fil $err)?) $message), $error -> (nr_fil $err)?, $peer_cid -> sender_id)
+            ].
+        }
+        fil = (nr_fil $payload)?.
+        filename = fil $filename.
+        data = fil $data.
         mime is str = "".
-        if (args $mime) != NIL { mime -> (args $mime) safe str. }
-        wire_id is str = "".
-        if (args $wire_id) != NIL { wire_id -> (args $wire_id) safe str. }
-        reply_to is a2a_protocol::reply_ref_t+ = NIL.
-        if (args $reply_to) != NIL { reply_to -> (args $reply_to) safe a2a_protocol::reply_ref_t. }
+        if (fil $mime) != NIL { mime -> (fil $mime)?. }
+        wire_id is str = fil $wire_id.
+        reply_to is a2a_protocol::reply_ref_t+ = fil $reply_to.
 
         // §5.7 RECEIVE-SIDE DOWNGRADE REFUSAL (file analogue): a legacy plaintext file from an
         // epoch-PINNED contact is a downgrade attempt — drop + typed notify, never delivered.
@@ -3006,6 +3013,11 @@ library a2a_messaging loads libraries
         // the inbox. Heals the pair without an app message.
         if (iv $rekey_ping) == TRUE
         {
+            // v12 boundary: an unstamped or older ping is a protocol error (the
+            // invalid-message path still persists the advanced ratchet).
+            pv_ping = a2a_versions::peer_pv iv.
+            if pv_ping < a2a_versions::min_wire_version
+            { return transaction::success (mig_e2e_invalid_message_actions sender_id env_sid do_ic pre_sid (a2a_versions::too_old_error "ping" pv_ping a2a_versions::wire_version)). }
             pacts is transaction::action::type[] = [].
             if (rekey_pending sender_id) != NIL { delete rekey_pending sender_id. }
             if (rekey_served sender_id) != NIL { delete rekey_served sender_id. }
@@ -3023,7 +3035,14 @@ library a2a_messaging loads libraries
         // Delivers NOTHING to the inbox and emits no receipt — it is control traffic.
         if (iv $contact_removal) == TRUE
         {
-            rm_reason is str = a2a_versions::opt_str (iv $reason) "".
+            // v12 boundary: an unstamped, older or nameless notice is a protocol
+            // error (no contact writes); the decode advanced the ratchet, so the
+            // invalid-message path still persists it.
+            nr_rmv = a2a_versions::try_narrow_rmv iv.
+            if (nr_rmv $ok) != TRUE
+            { return transaction::success (mig_e2e_invalid_message_actions sender_id env_sid do_ic pre_sid (nr_rmv $err)?). }
+            rmv = (nr_rmv $payload)?.
+            rm_reason is str = a2a_versions::opt_str (rmv $reason) "".
             rex = contacts sender_id.
             if rex == NIL
             {
@@ -3031,8 +3050,8 @@ library a2a_messaging loads libraries
                 // but the decode above ADVANCED the ratchet — persist it.
                 return transaction::success [ _save_state NIL ].
             }
-            e_from = opt_name (iv $from_name).
-            e_to = opt_name (iv $to_name).
+            e_from = opt_name (rmv $from_name).
+            e_to = opt_name (rmv $to_name).
             if e_from != "" && e_to != ""
             {
                 // C4 review #190: a notice naming an absent row is a contact no-op,
@@ -3048,17 +3067,8 @@ library a2a_messaging loads libraries
                 nacts (_count nacts|) -> _save_state NIL.
                 return transaction::success nacts.
             }
-            rm_name = rex? $name.
-            racts2 is transaction::action::type[] = apply_peer_removal_actions sender_id.
-            racts2 (_count racts2|) -> _notify_agent (
-                $event -> $contact_removed_by_peer,
-                $name -> rm_name,
-                $container_id -> sender_id,
-                $reason -> rm_reason,
-                $route -> $e2e
-            ).
-            racts2 (_count racts2|) -> _save_state NIL.
-            return transaction::success racts2.
+            // Empty names select no row: contact no-op, persist the ratchet.
+            return transaction::success [ _save_state NIL ].
         }
         nr_msg = a2a_versions::try_narrow_msg iv.
         if (nr_msg $ok) != TRUE
@@ -3206,19 +3216,24 @@ library a2a_messaging loads libraries
         }
         // Decrypted inner file body (mirrors send_file's finner _write shape).
         iv = key_storage::read_external ((r $plaintext)?).
-        filename = (iv $filename) safe str.
-        data = (iv $data) safe bin.
+        // v12 boundary: an unstamped, older or unnamed file body is a protocol
+        // error (no delivery, no receipt); the decode advanced the ratchet, so
+        // the invalid-message path persists it.
+        nr_fil = a2a_versions::try_narrow_fil iv.
+        if (nr_fil $ok) != TRUE
+        { return transaction::success (mig_e2e_invalid_message_actions sender_id env_sid do_ic pre_sid (nr_fil $err)?). }
+        fil = (nr_fil $payload)?.
+        filename = fil $filename.
+        data = fil $data.
         mime is str = "".
-        if (iv $mime) != NIL { mime -> (iv $mime) safe str. }
-        wire_id is str = "".
-        if (iv $wire_id) != NIL { wire_id -> (iv $wire_id) safe str. }
-        reply_to is a2a_protocol::reply_ref_t+ = NIL.
-        if (iv $reply_to) != NIL { reply_to -> (iv $reply_to) safe a2a_protocol::reply_ref_t. }
+        if (fil $mime) != NIL { mime -> (fil $mime)?. }
+        wire_id is str = fil $wire_id.
+        reply_to is a2a_protocol::reply_ref_t+ = fil $reply_to.
 
         if (wire_id_valid wire_id) != TRUE
         { return transaction::success (mig_e2e_invalid_wire_actions sender_id env_sid do_ic pre_sid TRUE). }
-        in_from = opt_name (iv $from_name).
-        in_to = opt_name (iv $to_name).
+        in_from = opt_name (fil $from_name).
+        in_to = opt_name (fil $to_name).
 
         // At-least-once redrive dedup for FILES (finding E) — mirrors the message
         // handler: a re-delivered wire_id RE-ACKS (the sender's buffer clears even
@@ -3476,6 +3491,8 @@ library a2a_messaging loads libraries
         sender_id = current_transaction_info::get_external_envelope_or_abort() $from.
         // Only known contacts; an unknown sender is a silent no-op (no state, no leak).
         if (contacts sender_id) == NIL { return transaction::success []. }
+        // v12 boundary: an unstamped or older control body is ignored before any write.
+        if (a2a_versions::peer_pv args) < a2a_versions::min_wire_version { return transaction::success []. }
         // Verify + ingest the refreshed AD (cid-bind + PoP; forgery aborts). Caller writes peer_ads.
         vb = verify_identity_bundle (args as any) sender_id.
         // F187 anti-downgrade (core 0.11): a KNOWN-e2e contact never legitimately refreshes
@@ -3530,6 +3547,8 @@ library a2a_messaging loads libraries
         sender_id = current_transaction_info::get_external_envelope_or_abort() $from.
         // Only known contacts; an unknown sender is a silent no-op (no state, no leak).
         if (contacts sender_id) == NIL { return transaction::success []. }
+        // v12 boundary: an unstamped or older control body is ignored before any write.
+        if (a2a_versions::peer_pv args) < a2a_versions::min_wire_version { return transaction::success []. }
         // Verify the refreshed AD (cid-bind + PoP; forgery aborts) — but VALIDATE BEFORE
         // ANY WRITE (F187 anti-downgrade/poisoning): a known-e2e contact's refresh MUST
         // carry an e2e_bundle. A bundle-less (v1, down-levelled) AD from an authenticated
