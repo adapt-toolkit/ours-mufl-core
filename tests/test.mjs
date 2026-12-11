@@ -6,7 +6,7 @@
 // mk/wire/mutate/ro/binv/mkPacket/sleep/log helpers live in ./test_common.mjs.
 import { resolve } from 'node:path';
 import * as fs from 'node:fs';
-import { createHarness, mk } from './test_common.mjs';
+import { createHarness, hasLinkCommand, mk } from './test_common.mjs';
 
 const BROKER_URL = process.env.BROKER_URL || 'ws://127.0.0.1:9790';
 const UNIT_DIR = resolve('.');
@@ -1106,20 +1106,19 @@ async function main() {
 
     // link-command-without-contact
     CUR = 'C5 link-command-without-contact';
-    const inboxA = () => ro(A, '::actor::list_incoming_messages', undefined).Visualize();
+    const inboxA = () => ro(A, '::actor::list_incoming_messages', undefined).Reduce('inbox');
+    const linkText = '{"command":"ours.link.request","arguments":{"link_id":"L1"}}';
     await mutate(B, '::actor::qa_send_raw_command', { target: A.cid, from_name: 'bot', to_name: 'loner',
-      text: '{"command":"ours.link.request","arguments":{"link_id":"L1"}}', wire_id: 'c5-link-1' });
+      text: linkText, wire_id: 'c5-link-1' });
     await sleep(2500);
-    const ia = inboxA();
-    const at = ia.indexOf('ours.link.request');
-    const linkEntry = at < 0 ? '' : ia.slice(Math.max(0, at - 300), at + 500);
-    ok(linkEntry !== '' && /"link"(?!->)/.test(linkEntry.slice(linkEntry.indexOf('"identity"->"loner"') - 200)) && /"identity"->"loner"/.test(linkEntry) && /"from_name"->"bot"/.test(linkEntry),
-      `link-command-without-contact: an ours.link.request from a known peer reaches the host with $link:true, without a row (${(linkEntry || ia.slice(-400)).replace(/\s+/g, ' ').slice(0, 400)})`);
-    const before = inboxA();
+    const inbox = inboxA();
+    ok(hasLinkCommand(inbox, { wireId: 'c5-link-1', senderCid: B.cid, fromName: 'bot', recipient: 'loner', text: linkText }),
+      'link-command-without-contact: c5-link-1 reaches loner as an ours.link.request from bot with $link:true, without a row');
+    const before = inbox.Visualize();
     await mutate(B, '::actor::qa_send_raw_command', { target: A.cid, from_name: 'bot', to_name: 'loner',
       text: '{"command":"plan.make","arguments":{}}', wire_id: 'c5-link-2' });
     await sleep(2500);
-    ok(inboxA() === before, 'link-command-without-contact: any other command without a row is not delivered');
+    ok(inboxA().Visualize() === before, 'link-command-without-contact: any other command without a row is not delivered');
     const rej = ro(B, '::actor::qa_receipts_log', undefined).Visualize();
     ok(/c5-link-2/.test(rej) && /"code"->"not_a_contact"/.test(rej), 'link-command-without-contact: it is rejected with not_a_contact');
   }

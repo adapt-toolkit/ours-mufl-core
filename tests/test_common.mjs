@@ -16,6 +16,22 @@ import { object_to_adapt_value } from '@adapt-toolkit/sdk/wrapper';
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// A rendered dictionary can omit the value of a true flag. Read every field
+// from the same structured inbox row before accepting a link command.
+export function hasLinkCommand(inbox, { wireId, senderCid, fromName, recipient, text }) {
+  for (let i = 0; ; i++) {
+    const row = inbox.Reduce(i);
+    if (row.IsNil()) return false;
+    if (row.Reduce('wire_id').Equals(wireId)
+      && row.Reduce('sender').Visualize() === senderCid
+      && row.Reduce('from_name').Equals(fromName)
+      && row.Reduce('identity').Equals(recipient)
+      && row.Reduce('message_kind').Equals('command')
+      && row.Reduce('text').Equals(text)
+      && row.Reduce('link').Equals(true)) return true;
+  }
+}
+
 // Pure per-node state record.
 export function mk(name) {
   return { name, pw: null, cid: '', pending: [], rejects: [], events: [], errEvents: [], contactEvents: [],
