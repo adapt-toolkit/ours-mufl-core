@@ -42,9 +42,9 @@ coordination needed.
 The docs on this site track `main`; always check the current `core_version` in
 `version.mm` to confirm which version the docs describe.
 
-## The wire registry and the v12 floor (core 1.0.0)
+## The wire registry and the v13 floor (core 2.0.0)
 
-Principal identities (core 1.0.0) is a clean protocol break. The new protocol talks only
+Agent IDs (core 2.0.0) are a clean protocol break. The new protocol talks only
 to new packages, so
 [`a2a_versions.mm`](https://github.com/adapt-toolkit/ours-mufl-core/blob/main/a2a_versions.mm)
 registers exactly **one** shape per wire surface: the current one. These surfaces are:
@@ -52,17 +52,17 @@ registers exactly **one** shape per wire surface: the current one. These surface
 - `cin`: the leg-3 identity bundle;
 - `msg`: the application message body;
 - `fil`: the file body;
-- `rmv`: the contact-removal notice (both names required; there is no nameless
+- `rmv`: the contact-removal notice (both agent IDs required; there is no unaddressed
   "remove every row" form);
-- `rcp`: receipts (stamped and named, or ignored).
+- `rcp`: receipts (stamped and with both agent IDs, or ignored).
 
 The re-key request, AD re-advertise and re-key ping control bodies apply the same floor:
 an unstamped or older body is ignored (or, after an e2e decode, refused as a protocol error)
 before any write.
 
 ```mufl
-wire_version = 12.
-min_wire_version = 12.
+wire_version = 13.
+min_wire_version = 13.
 
 fn try_narrow_sir (raw: any) -> sir_narrowed_t   // ($ok, $payload, $err)
 ```
@@ -74,14 +74,14 @@ fn try_narrow_sir (raw: any) -> sir_narrowed_t   // ($ok, $payload, $err)
 
 ### `$pv` — the wire dialect id
 
-Every core-originated send stamps `$pv = 12` on its cleartext `$targ`, inside the boxed
-identity bundles and inside encrypted application bodies. Wire 12 (principal identities)
+Every core-originated send stamps `$pv = 13` on its cleartext `$targ`, inside the boxed
+identity bundles and inside encrypted application bodies. Wire 13 (agent IDs)
 means:
-- named contact rows;
-- `$from_name`/`$to_name` on every application payload;
+- contact rows keyed by agent IDs;
+- `$from_agent`/`$to_agent` on every application payload;
 - e2e from the first message.
 
-Dialects 2–11 belong to the removed compatibility era and are refused.
+Dialects 2–12 are refused. Dialect 12 identified agents by name.
 
 Peers' dialects are still learned into `a2a_messaging::contact_pv`, and their advertised
 capability ids into `contact_caps`. Because every contact speaks the floor dialect, a
@@ -105,16 +105,15 @@ failures remain hard aborts.
 When an e2e body is refused after a successful decode, the transaction still saves state.
 The decode advanced the session, and the sender's later messages depend on it.
 
-An invite blob minted by a pre-break package (single `$n` name and an `$iv` invite
-version, no `$l`/`$t` identity name and type) is refused by `add_contact` before any state
-write: `INVITE_UNSUPPORTED: this invite predates principal identities`. The invite's `$v`
+An invite blob minted by an older package (one without the `$a` agent ID and the `$p`
+principal name) is refused by `add_contact` before any state write: `INVITE_UNSUPPORTED: this
+invite was made by an older version of ours; ask the inviter to update and send a new invite.` The invite's `$v`
 is the crypto scheme, not a protocol version, so it is not read as a dialect.
 
 ### State format
 
-`core_format_version` is **2**. Import accepts exactly that stamp. Older blobs (format 1 or
-unstamped, i.e. pre-principal state) are refused rather than upgraded, because there is no
-state migration across the principal break.
+`core_format_version` is **3**. Import accepts exactly that stamp. Older blobs, whose maps are
+keyed by names, are refused rather than upgraded: there is no state migration.
 
 ## Message receipts
 
@@ -123,5 +122,5 @@ Delivery and read confirmations. A recipient emits `receive_receipt` pings (`$ki
 `core.receipts.emit` and the sender accepts receipts.
 
 A sender accepts receipts when it advertises `core.receipts.receive`. If its caps say nothing
-about receipts, a known dialect counts as accepting. Receipts name both identities, and a
+about receipts, a known dialect counts as accepting. Receipts carry both agent IDs, and a
 `"rejected"` receipt reports an inbound-check refusal (`identity_not_found` / `not_a_contact`).

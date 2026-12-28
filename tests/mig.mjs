@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Current-protocol e2e recovery gate (C5b: the migration FSM cells are removed;
 // see impl/evidence/C5b-removed-mig-cells.txt). Retained:
-//  - the format boundary refuses a pre-principal blob;
+//  - the format boundary refuses an older blob;
 //  - the adapt staged-rotation API used by re-key (rotate-once) and the decode
 //    seam's first-contact install and live-session self-heal;
 //  - cross-library atomicity and self-heal fault injection;
@@ -15,6 +15,7 @@ import * as fs from 'node:fs';
 import { adapt_wrapper } from '@adapt-toolkit/sdk/executables';
 import { PacketWrapperConfigurator } from '@adapt-toolkit/sdk/wrappers';
 import { object_to_adapt_value } from '@adapt-toolkit/sdk/wrapper';
+import { toCore } from './agents.mjs';
 
 const BROKER_URL = process.env.BROKER_URL || 'ws://127.0.0.1:9790';
 const UNIT_DIR = resolve('.');
@@ -59,10 +60,10 @@ async function mkNode(seed, name) {
 const mutate = (id, name, targ) => new Promise((res, rej) => {
   const timer = setTimeout(() => rej(new Error(`${id.name}.${name} timed out`)), 20000);
   id.pending.push({ resolve: res, reject: rej, timer });
-  id.pw.add_client_message(object_to_adapt_value({ name, targ }));
+  id.pw.add_client_message(object_to_adapt_value({ name, targ: toCore(name, targ) }));
 });
 const binv = (id, buf) => id.pw.packet.NewBinaryFromBuffer(Buffer.from(buf));
-const ro = (id, name, targ) => id.pw.packet.ExecuteTransaction(object_to_adapt_value({ name, targ }));
+const ro = (id, name, targ) => id.pw.packet.ExecuteTransaction(object_to_adapt_value({ name, targ: toCore(name, targ) }));
 const getBin = (p, k) => { try { return Buffer.from(p.Reduce(k).GetBinary()); } catch { return Buffer.alloc(0); } };
 const hex = (buf) => Buffer.from(buf).toString('hex');
 
@@ -74,11 +75,11 @@ async function main() {
   const A = await mkNode('mig-gate-A', 'A');
   await sleep(800);
 
-  // ---- A3: a v0 (unstamped, pre-principal) blob is refused at the format boundary ----
-  console.log('=== mig: v0 blob import → refused (no pre-principal state migration) ===');
+  // ---- A3: a v0 (unstamped) blob is refused at the format boundary ----
+  console.log('=== mig: v0 blob import → refused (no state migration) ===');
   {
     const err = await mutate(A, '::actor::qa_mig_import_pre_dr', {}).then(() => '', (e) => String(e.message || e));
-    ok(/predates principal identities/.test(err), `v0 blob import is refused with the format-boundary error (${err.split('\n')[0].slice(0, 120)})`);
+    ok(/predates agent ids/.test(err), `v0 blob import is refused with the format-boundary error (${err.split('\n')[0].slice(0, 120)})`);
   }
 
   console.log('=== mig: rotate-once (two peers stage a fresh session, commit, converge) ===');

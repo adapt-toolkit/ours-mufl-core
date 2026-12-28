@@ -20,7 +20,7 @@ BUILD=$(mktemp -d)
 trap 'rm -rf "$BUILD"' EXIT
 mkdir -p "$BUILD/core"
 cp "$CORE_DIR"/*.mm "$CORE_DIR"/config.mufl "$BUILD/core/"
-cp "$HERE/mig_actor.mu" "$HERE/mig.mjs" "$HERE/protocol_container.mm" "$BUILD/"
+cp "$HERE/mig_actor.mu" "$HERE/mig.mjs" "$HERE/protocol_container.mm" "$HERE/agents.mjs" "$BUILD/"
 ln -sfn "$SDK_NM" "$BUILD/node_modules"
 cat > "$BUILD/config.mufl" <<'CFG'
 config script

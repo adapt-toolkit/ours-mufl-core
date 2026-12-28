@@ -21,17 +21,17 @@ sequenceDiagram
     SH->>S: send_message ($identity, $contact, $text, $reply_to?)
     Note over S: resolve_contact ($identity, $contact) - mint fresh $wire_id
     alt peer address document with e2e bundle
-        S->>P: receive_e2e_message (e2e envelope: $text, $wire_id, $reply_to, $from_name, $to_name)
+        S->>P: receive_e2e_message (e2e envelope: $text, $wire_id, $reply_to, $from_agent, $to_agent)
         Note over S: on_message_sent hook (app storage)
         S-->>SH: $sent_to, $wire_id
-        Note over P: known contact - authenticated decode - wire-12 body<br/>inbound check - $to_name exposed and row<br/>(to_name, sender, from_name) exists
+        Note over P: known contact - authenticated decode - wire-13 body<br/>inbound check - $to_agent exposed and row<br/>(to_agent, sender, from_agent) exists
         alt check passes
-            Note over P: on_message_received hook ($identity, $from_name, $from_type)
+            Note over P: on_message_received hook ($identity, $from_agent, $from_type)
             P-->>PH: app-hook actions (store, notify)
-            P->>S: receive_receipt (delivered, both names)
+            P->>S: receive_receipt (delivered, both agent IDs)
         else check fails
             Note over P: commit (ratchet saved), no hook
-            P->>S: receive_receipt (rejected, $code, both names)
+            P->>S: receive_receipt (rejected, $code, both agent IDs)
         end
     else no peer address document
         Note over S: abort "Contact has no address document." - nothing sent

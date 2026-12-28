@@ -9,6 +9,7 @@ import * as fs from 'node:fs';
 import { adapt_wrapper } from '@adapt-toolkit/sdk/executables';
 import { PacketWrapperConfigurator } from '@adapt-toolkit/sdk/wrappers';
 import { object_to_adapt_value } from '@adapt-toolkit/sdk/wrapper';
+import { toCore } from './agents.mjs';
 
 const BROKER_URL = process.env.BROKER_URL || 'ws://127.0.0.1:9790';
 const UNIT_DIR = resolve('.');
@@ -48,10 +49,10 @@ async function mkNode(seed, name) {
 const mutate = (id, name, targ) => new Promise((res, rej) => {
   const timer = setTimeout(() => rej(new Error(`${id.name}.${name} timed out`)), 20000);
   id.pending.push({ resolve: res, reject: rej, timer });
-  id.pw.add_client_message(object_to_adapt_value({ name, targ }));
+  id.pw.add_client_message(object_to_adapt_value({ name, targ: toCore(name, targ) }));
 });
 const binv = (id, buf) => id.pw.packet.NewBinaryFromBuffer(Buffer.from(buf));
-const ro = (id, name, targ) => id.pw.packet.ExecuteTransaction(object_to_adapt_value({ name, targ }));
+const ro = (id, name, targ) => id.pw.packet.ExecuteTransaction(object_to_adapt_value({ name, targ: toCore(name, targ) }));
 const getBin = (p, k) => { try { return Buffer.from(p.Reduce(k).GetBinary()); } catch { return Buffer.alloc(0); } };
 const hex = (buf) => Buffer.from(buf).toString('hex');
 const seq = (() => { let n = 0; return () => n++; })();

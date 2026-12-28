@@ -1,6 +1,6 @@
 // Shared ours versioned-type-registry library.
 //
-// Principal identities (core 1.0, wire 12) is a clean protocol break: the
+// Agent ids (core 2.0, wire 13) is a clean protocol break: the
 // registry accepts exactly ONE shape per wire surface, the current one, and
 // every peer below min_wire_version gets the version error as data. For each
 // registered surface this library declares the payload metadef, the
@@ -20,14 +20,14 @@ library a2a_versions loads library a2a_protocol
 {
     // ---- this build's wire dialect id -------------------------------------
     // Stamped as $pv on every core-originated send (cleartext $targ envelopes,
-    // boxed identity bundles and encrypted application bodies). 12: principal
-    // identities — named contact rows, names on every application payload,
-    // e2e from the first message. Greater than every earlier dialect, so no old
+    // boxed identity bundles and encrypted application bodies). 13: agent ids —
+    // every application payload names both ends by agent id, invites and the
+    // handshake carry the names. Greater than every earlier dialect, so no old
     // payload can read as newer.
-    wire_version = 12.
+    wire_version = 13.
     // The version floor equals the current dialect: older peers are refused
     // with the stable "peer_version_unsupported" error.
-    min_wire_version = 12.
+    min_wire_version = 13.
 
     // ---- safety-net reads (COMPAT-1, the layer UNDER the registry, REG-5) --
     // For display/UX-class optional fields ONLY: defense in depth so a bare
@@ -110,33 +110,48 @@ library a2a_versions loads library a2a_protocol
             peer_version max_supported.
     }
 
+    // The agent named by a handshake payload: a well-formed agent id, non-empty
+    // agent and principal names, a non-empty actor type (any custom string is
+    // kept verbatim) and a bio, which may be "". Abort-free.
+    fn agent_fields_ok (raw: any) -> bool
+    {
+        if is_str (raw $agent_id) != TRUE || is_str (raw $agent_name) != TRUE || is_str (raw $principal_name) != TRUE
+            || is_str (raw $type) != TRUE || is_str (raw $bio) != TRUE { return FALSE. }
+        if ((raw $type) safe str) == "" || a2a_protocol::is_agent_id ((raw $agent_id) safe str) != TRUE { return FALSE. }
+        return a2a_protocol::profile_ok (
+            $agent_name -> (raw $agent_name) safe str,
+            $principal_name -> (raw $principal_name) safe str,
+            $bio -> (raw $bio) safe str
+        ).
+    }
+
     // ========================================================================
     // REGISTRY "sir" — submit_invite_response, leg-1 boxed identity bundle.
-    // v12 (principal identities, core 1.0): the ONLY registered shape. Every
+    // v13 (principal identities, core 1.0): the ONLY registered shape. Every
     // earlier dialect is below min_wire_version and gets the version error.
     // ========================================================================
-    // The redeeming identity's name AND actor type; $ad stays `any` — the AD is
+    // The redeeming agent's id, names, actor type and bio; $ad stays `any` — the AD is
     // verified downstream by verify_identity_bundle on the RAW payload.
     metadef sir_payload_t: (
         $ad           -> any,
         $invite_id    -> global_id,
-        $name         -> str,
+        $agent_id     -> str,
+        $agent_name   -> str,
+        $principal_name -> str,
         $type         -> str,
+        $bio          -> str,
         $pv           -> int,
         $caps         -> str[]+,
         $command_catalog -> str+
     ).
-    sir_max_version = 12.
+    sir_max_version = 13.
 
     fn sir_version_of (raw: any) -> int { return peer_pv raw. }
 
-    // Abort-free field + domain probe: the redeeming identity is a NON-EMPTY
-    // name and a NON-EMPTY actor type (any custom string is kept verbatim).
     fn sir_shape_ok (raw: any) -> bool
     {
         if (raw $ad) == NIL || is_str (raw $invite_id) != TRUE || is_int (raw $pv) != TRUE { return FALSE. }
-        if is_str (raw $name) != TRUE || is_str (raw $type) != TRUE { return FALSE. }
-        if ((raw $name) safe str) == "" || ((raw $type) safe str) == "" { return FALSE. }
+        if agent_fields_ok raw != TRUE { return FALSE. }
         if (raw $command_catalog) != NIL && is_str (raw $command_catalog) != TRUE { return FALSE. }
         return TRUE.
     }
@@ -167,28 +182,30 @@ library a2a_versions loads library a2a_protocol
     }
 
     // ========================================================================
-    // REGISTRY "cin" — complete_invite, leg-3 boxed identity bundle. v12 only:
-    // the inviting identity's $name and $type (checked against the invite blob)
-    // and its catalog.
+    // REGISTRY "cin" — complete_invite, leg-3 boxed identity bundle. v13 only:
+    // the inviting agent's id, names and type (checked against the invite blob),
+    // its bio and its catalog.
     // ========================================================================
     metadef cin_payload_t: (
         $ad           -> any,
         $invite_id    -> global_id,
-        $name         -> str,
+        $agent_id     -> str,
+        $agent_name   -> str,
+        $principal_name -> str,
         $type         -> str,
+        $bio          -> str,
         $pv           -> int,
         $caps         -> str[]+,
         $command_catalog -> str+
     ).
-    cin_max_version = 12.
+    cin_max_version = 13.
 
     fn cin_version_of (raw: any) -> int { return peer_pv raw. }
 
     fn cin_shape_ok (raw: any) -> bool
     {
         if (raw $ad) == NIL || is_str (raw $invite_id) != TRUE || is_int (raw $pv) != TRUE { return FALSE. }
-        if is_str (raw $name) != TRUE || is_str (raw $type) != TRUE { return FALSE. }
-        if ((raw $name) safe str) == "" || ((raw $type) safe str) == "" { return FALSE. }
+        if agent_fields_ok raw != TRUE { return FALSE. }
         if (raw $command_catalog) != NIL && is_str (raw $command_catalog) != TRUE { return FALSE. }
         return TRUE.
     }
@@ -217,13 +234,12 @@ library a2a_versions loads library a2a_protocol
     }
 
     // ========================================================================
-    // Application and control bodies (wire 12). Each surface has one shape;
+    // Application and control bodies (wire 13). Each surface has one shape;
     // a future change adds a new shape here instead of an ad-hoc read.
     // ========================================================================
 
-    // Application message body (the decrypted e2e inner body). v12: typed kind and
-    // both ends named — $from_name (sending identity) and $to_name (receiving
-    // identity). The receiver's inbound check decides delivery; the registry
+    // Application message body (the decrypted e2e inner body). v13: typed kind and
+    // both ends addressed — $from_agent and $to_agent, agent ids. The receiver's inbound check decides delivery; the registry
     // only types them.
     metadef msg_payload_t: (
         $text         -> str,
@@ -231,10 +247,10 @@ library a2a_versions loads library a2a_protocol
         $reply_to     -> a2a_protocol::reply_ref_t+,
         $pv           -> int,
         $message_kind -> a2a_protocol::message_kind_t,
-        $from_name    -> str,
-        $to_name      -> str
+        $from_agent    -> str,
+        $to_agent      -> str
     ).
-    msg_max_version = 12.
+    msg_max_version = 13.
     fn rmsg_version_of (raw: any) -> int { return peer_pv raw. }
 
     metadef msg_narrowed_t: ($ok -> bool, $payload -> msg_payload_t+, $err -> version_error_t+).
@@ -247,7 +263,7 @@ library a2a_versions loads library a2a_protocol
         }
         reply = raw $reply_to.
         if is_str (raw $text) != TRUE || is_str (raw $wire_id) != TRUE
-            || is_str (raw $from_name) != TRUE || is_str (raw $to_name) != TRUE
+            || is_str (raw $from_agent) != TRUE || is_str (raw $to_agent) != TRUE
             || (reply != NIL && (is_str (reply $wire_id) != TRUE
                 || ((reply $sentence) != NIL && is_int (reply $sentence) != TRUE)))
         {
@@ -263,8 +279,8 @@ library a2a_versions loads library a2a_protocol
         return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "msg" v msg_max_version).
     }
 
-    // receive_receipt $targ. v12: the receipt names its sender ($from_name =
-    // the identity that received the message) and target ($to_name = the
+    // receive_receipt $targ. v13: the receipt names its sender ($from_agent =
+    // the identity that received the message) and target ($to_agent = the
     // original sender identity); $kind is "delivered" | "read" | "rejected"
     // (frozen id strings), "rejected" with a $code ("identity_not_found" |
     // "not_a_contact").
@@ -273,14 +289,14 @@ library a2a_versions loads library a2a_protocol
         $wire_ids  -> any,
         $date      -> time+,
         $pv        -> int+,
-        $from_name -> str,
-        $to_name   -> str,
+        $from_agent -> str,
+        $to_agent   -> str,
         $code      -> str+
     ).
     // Abort-free classification (M1): the handler IGNORES (success, no-op) any
     // payload failing this — receipts are best-effort UX, never load-bearing.
-    // v12 boundary: the $pv stamp is required and must be >= min_wire_version,
-    // and both names are required; an unstamped or older receipt is ignored
+    // v13 boundary: the $pv stamp is required and must be >= min_wire_version,
+    // and both agent ids are required; an unstamped or older receipt is ignored
     // before any version learning, hook or retention change.
     // $wire_ids must be a real list (lists ride IMMUTABLE_DICTIONARY at
     // runtime): iterating a scalar would char-walk strings / abort on ints.
@@ -289,23 +305,23 @@ library a2a_versions loads library a2a_protocol
         ids = raw $wire_ids.
         return peer_pv raw >= min_wire_version
             && is_str (raw $kind) && ids != NIL && (_typeof ids) == "IMMUTABLE_DICTIONARY"
-            && is_str (raw $from_name) && is_str (raw $to_name)
+            && is_str (raw $from_agent) && is_str (raw $to_agent)
             && ((raw $code) == NIL || is_str (raw $code)).
     }
 
-    // Contact-removal notice (the e2e $contact_removal inner body). v12: both
-    // names are required and select the one removed row — $from_name (the
-    // remover's identity) and $to_name (the receiver's identity). There is no
-    // nameless "remove every row" form. DELIBERATELY NO TARGET ID: the removed
+    // Contact-removal notice (the e2e $contact_removal inner body). v13: both
+    // agent ids are required and select the one removed row — $from_agent (the
+    // remover's identity) and $to_agent (the receiver's identity). There is no
+    // unaddressed "remove every row" form. DELIBERATELY NO TARGET ID: the removed
     // peer is the authenticated envelope sender, so a contact can only ever
     // remove its own rows. $reason is metadata only, never a gate.
     metadef rmv_payload_t: (
         $reason    -> str+,
         $pv        -> int,
-        $from_name -> str,
-        $to_name   -> str
+        $from_agent -> str,
+        $to_agent   -> str
     ).
-    rmv_max_version = 12.
+    rmv_max_version = 13.
     metadef rmv_narrowed_t: ($ok -> bool, $payload -> rmv_payload_t+, $err -> version_error_t+).
     fn try_narrow_rmv (raw: any) -> rmv_narrowed_t
     {
@@ -313,12 +329,12 @@ library a2a_versions loads library a2a_protocol
         if v < min_wire_version
         { return ($ok -> FALSE, $payload -> NIL, $err -> too_old_error "rmv" v rmv_max_version). }
         r = raw $reason.
-        if (r != NIL && is_str r != TRUE) || is_str (raw $from_name) != TRUE || is_str (raw $to_name) != TRUE
+        if (r != NIL && is_str r != TRUE) || is_str (raw $from_agent) != TRUE || is_str (raw $to_agent) != TRUE
         { return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "rmv" v rmv_max_version). }
         return ($ok -> TRUE, $payload -> (raw safe rmv_payload_t), $err -> NIL).
     }
 
-    // File body (the decrypted e2e file inner body). v12: stamped, both ends named.
+    // File body (the decrypted e2e file inner body). v13: stamped, both ends addressed by agent id.
     metadef fil_payload_t: (
         $filename  -> str,
         $data      -> bin,
@@ -326,10 +342,10 @@ library a2a_versions loads library a2a_protocol
         $wire_id   -> str,
         $reply_to  -> a2a_protocol::reply_ref_t+,
         $pv        -> int,
-        $from_name -> str,
-        $to_name   -> str
+        $from_agent -> str,
+        $to_agent   -> str
     ).
-    fil_max_version = 12.
+    fil_max_version = 13.
     metadef fil_narrowed_t: ($ok -> bool, $payload -> fil_payload_t+, $err -> version_error_t+).
     fn try_narrow_fil (raw: any) -> fil_narrowed_t
     {
@@ -340,7 +356,7 @@ library a2a_versions loads library a2a_protocol
         m = raw $mime.
         if is_str (raw $filename) != TRUE || (raw $data) == NIL || (_typeof (raw $data)) != "BINARY"
             || (m != NIL && is_str m != TRUE) || is_str (raw $wire_id) != TRUE
-            || is_str (raw $from_name) != TRUE || is_str (raw $to_name) != TRUE
+            || is_str (raw $from_agent) != TRUE || is_str (raw $to_agent) != TRUE
             || (reply != NIL && (is_str (reply $wire_id) != TRUE
                 || ((reply $sentence) != NIL && is_int (reply $sentence) != TRUE)))
         { return ($ok -> FALSE, $payload -> NIL, $err -> shape_error "fil" v fil_max_version). }

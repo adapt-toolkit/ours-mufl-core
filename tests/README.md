@@ -69,7 +69,8 @@ scenarios deliberately trigger aborts; `run.sh` forwards only the meaningful
 | T8 | leg-3 gates | unexpected-inviter (sender ≠ pinned cid), cid-bind leg-3, and PoP leg-3 each abort and register nothing. |
 | T9 | export-secrecy | `export_core_state` contains **neither** `pending_invite_keys` **nor** `pending_redemption_keys`; `pending_invites` carries only public `{assigned, eph_pub, scheme}` (INV-4). |
 | T10 | import migration | `export_state`→`import_state` preserves contacts/peer_ads and resets `pending_invites` (plan §4.4). |
-| NI | named identities | `expose_identity`/`remove_identity`; invites require an exposed `$identity` (`NAME_NOT_EXPOSED`); the blob carries `$l`/`$t` and no `$n`/`$iv`; a custom actor type survives both legs verbatim; leg 3 must repeat the blob's identity; `SAME_PRINCIPAL` refusal; exposure is exported. |
+| NI | named identities | `expose_identity`/`remove_identity`; invites require an exposed `$identity` (`IDENTITY_NOT_EXPOSED`); the blob carries `$a`/`$l`/`$p`/`$t` and no `$n`/`$iv`; a custom actor type survives both legs verbatim; leg 3 must repeat the blob's agent ID, names and type; `SAME_PRINCIPAL` refusal; exposure is exported. |
+| AG | agent IDs (core 2.0) | a second invite for the same agent keeps the row and my name for it, refreshes the bio and reports `$existing`; an invite whose agent ID, names or type were altered is refused; one agent ID and one principal name on two principals stay two contacts, and a bare agent ID is then ambiguous; a recreated agent with the same name is a different contact and never gets the deleted one's mail. |
 | RM | removed surfaces | the deleted hierarchy, monitoring, configuration, cluster and introduction transactions are unroutable (`is not valid for this container`), and the export carries none of their state. |
 
 Hard invariants exercised: **INV-5** (no `contacts`/`peer_ads`
@@ -78,7 +79,7 @@ consumes both per-side ephemeral stores; **INV-4** (ephemeral secrets never
 exported).
 
 The **V-series** follows the same pattern.
-V-series (wire-12 boundary): V0 a pre-break invite blob is refused by `add_contact`
+V-series (wire-13 boundary): V0 a pre-break invite blob is refused by `add_contact`
 with no state change; V1–V4 older leg-1 bodies produce the **error-as-data**
 `$protocol_error` notify at the inviter, consume **nothing**, and the same invite
 then redeems with the current dialect; VB old, unstamped and nameless file, removal

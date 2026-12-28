@@ -25,6 +25,9 @@ application actor loads libraries
     version
     uses transactions
 {
+    // The agent id of the drivers' "self" (tests/agents.mjs).
+    self_agent = "06c604b332b386b6cce8355ccf27fffd".
+
     hidden
     {
         fn _return_data (payload: any) = (transaction::action::return_data ($kind -> $data, $payload -> payload)).
@@ -96,10 +99,9 @@ application actor loads libraries
         // upgrade. Import must SUCCEED (the #137 gap: the unguarded
         // $e2e_sessions record-cast raised "SAFE cast to record failed" on this
         // exact shape, failing the whole import — contacts included).
-        a2a_messaging::import_core_state ( $my_name -> "pre-dr", $contacts -> (,), $peer_ads -> (,) ).
+        a2a_messaging::import_core_state ( $contacts -> (,), $peer_ads -> (,) ).
         exp = a2a_messaging::export_core_state NIL.
         return transaction::success [ _return_data (
-            $imported_name  -> (exp $my_name),
             $format_stamped -> ((exp $format_version) != NIL)
         ) ].
     }
@@ -239,9 +241,9 @@ application actor loads libraries
         inner = _write ($text -> "{\"result\":\"typed-redrive\"}", $wire_id -> "typed-redrive-w",
             $reply_to -> reply, $pv -> a2a_versions::wire_version,
             $message_kind -> a2a_protocol::message_kind_command_result,
-            $from_name -> "self", $to_name -> "self").
+            $from_agent -> self_agent, $to_agent -> self_agent).
         delete a2a_messaging::unacked_e2e cid.
-        a2a_messaging::unacked_note cid "m" "typed-redrive-w" inner now (a2a_messaging::names_key "self" "self").
+        a2a_messaging::unacked_note cid "m" "typed-redrive-w" inner now (a2a_messaging::operation_key self_agent self_agent).
         acts is transaction::action::type[] = a2a_messaging::redrive_unacked_actions cid.
         acts (_count acts|) -> _return_data ($actions -> (_count acts|)).
         return transaction::success acts.
