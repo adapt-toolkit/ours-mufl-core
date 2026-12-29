@@ -1996,7 +1996,7 @@ library a2a_messaging loads libraries
         delete pending_redemption_keys attempt.
 
         actions is transaction::action::type[] = [].
-        actions (_count actions|) -> _notify_agent ($event -> $contact_added, $name -> (reg $name), $container_id -> sender_id,
+        actions (_count actions|) -> _notify_agent ($event -> $contact_added, $attempt -> attempt, $name -> (reg $name), $container_id -> sender_id,
                                                     $identity -> ((pend?) $local), $remote_agent -> inviter_identity, $remote_type -> inviter_type,
                                                     $agent_name -> (inviter_profile $agent_name), $principal_name -> (peer_principal_name sender_id), $existing -> (reg $existing),
                                                     $via_public_invite -> ((a2a_protocol::normalize_invite_mode ((pend?) $mode)) == a2a_protocol::invite_mode_public)).

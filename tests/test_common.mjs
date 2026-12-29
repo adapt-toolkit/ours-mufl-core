@@ -64,7 +64,7 @@ export async function createHarness({ brokerUrl, unitDir, logTag = 't' }) {
           const f = (k) => { try { return p.Reduce(k).Visualize(); } catch { return undefined; } };
           id.contactEvents.push({ event: ev, name: f('name'), identity: named(f('identity')),
             remoteName: named(f('remote_agent')), remoteType: f('remote_type'), cid: f('container_id'),
-            agentName: f('agent_name'), principalName: f('principal_name'), existing: /true/i.test(String(f('existing'))) });
+            agentName: f('agent_name'), attempt: f('attempt'), principalName: f('principal_name'), existing: /true/i.test(String(f('existing'))) });
         }
         if (ev === 'protocol_error') {
           const p = d.Reduce('payload');

@@ -892,6 +892,7 @@ async function main() {
       `NI: inviter learns the redeemer's name and custom type verbatim (${JSON.stringify(accA)})`);
     ok(addB && addB.identity === 'messenger' && addB.remoteName === 'planner' && addB.remoteType === 'agent',
       `NI: redeemer learns the inviter's agent id and type from leg 3 (${JSON.stringify(addB)})`);
+    ok(!!addB?.attempt && addB.attempt === ac.Reduce('attempt').Visualize(), 'NI: contact_added names the redemption attempt it completes');
     ok(addB?.agentName === 'Assistant' && addB?.principalName === 'vitaly@macbook' && addB?.existing === false && addB?.name === 'Assistant',
       'NI: the new contact starts with the introduced agent name and carries the principal name');
     ok(/"bio"->"public bio"/.test(lc(B, 'messenger')) && /"bio"->"bio of messenger"/.test(lc(A, 'planner')), 'NI: both sides receive the other agent\'s bio in the handshake');

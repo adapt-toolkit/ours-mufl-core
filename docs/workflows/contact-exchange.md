@@ -36,7 +36,7 @@ sequenceDiagram
 
     Note over R: LEG 3 gates: pending_redemptions[attempt] lookup -<br/>its invite_id matches - expected-inviter cid pin -<br/>box-open with kept eph key - cid-bind + PoP -<br/>agent ID, names and type match the blob
     Note over R: register contact + peer_ads, clear<br/>pending_redemptions[attempt] + pending_redemption_keys[attempt]
-    R-->>RH: notify $contact_added
+    R-->>RH: notify $contact_added ($attempt)
 
     Note over I,R: both sides registered - encrypted_channel carries all further traffic
 ```
