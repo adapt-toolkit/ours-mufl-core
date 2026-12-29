@@ -19,8 +19,11 @@ library version
     //
     // 1.0.0 — principal identities: named contact rows, names on the wire,
     // wire v12 as the only dialect, state format 2.
+    // 2.0.0 — agent ids: contacts, messages, receipts and catalogs are keyed by
+    // agent id instead of name; invites carry agent and principal names; the
+    // handshake carries the bio. Wire v13, state format 3, nothing older.
     hidden {
-        core_version = create_version 1 0 0.
+        core_version = create_version 2 0 0.
     }
 
     fn get_core_version(_) = core_version.

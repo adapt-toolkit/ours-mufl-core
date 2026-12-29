@@ -13,19 +13,21 @@ import * as fs from 'node:fs';
 import { adapt_wrapper } from '@adapt-toolkit/sdk/executables';
 import { PacketWrapperConfigurator } from '@adapt-toolkit/sdk/wrappers';
 import { object_to_adapt_value } from '@adapt-toolkit/sdk/wrapper';
+import { aid, named, toCore } from './agents.mjs';
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // A rendered dictionary can omit the value of a true flag. Read every field
 // from the same structured inbox row before accepting a link command.
 export function hasLinkCommand(inbox, { wireId, senderCid, fromName, recipient, text }) {
+  // fromName and recipient are readable test names.
   for (let i = 0; ; i++) {
     const row = inbox.Reduce(i);
     if (row.IsNil()) return false;
     if (row.Reduce('wire_id').Equals(wireId)
       && row.Reduce('sender').Visualize() === senderCid
-      && row.Reduce('from_name').Equals(fromName)
-      && row.Reduce('identity').Equals(recipient)
+      && row.Reduce('from_agent').Equals(aid(fromName))
+      && row.Reduce('identity').Equals(aid(recipient))
       && row.Reduce('message_kind').Equals('command')
       && row.Reduce('text').Equals(text)
       && row.Reduce('link').Equals(true)) return true;
@@ -55,13 +57,14 @@ export async function createHarness({ brokerUrl, unitDir, logTag = 't' }) {
         if (id.traceEvents) { try { id.eventTrace.push(d.Reduce('payload').Visualize().replace(/\s+/g, ' ').slice(0, 400)); } catch { /* best effort */ } }
         // Capture the full error-as-data payload for $protocol_error events
         // (Additions A/B assertions read code/message/context off it).
-        // Contact registration events name both sides (local identity, remote
-        // identity name and actor type) — captured for the named-identity cells.
+        // Contact registration events carry both agents' ids (shown as test
+        // names), the introduced names and the actor type — captured for the named-identity cells.
         if (ev === 'contact_accepted' || ev === 'contact_added') {
           const p = d.Reduce('payload');
           const f = (k) => { try { return p.Reduce(k).Visualize(); } catch { return undefined; } };
-          id.contactEvents.push({ event: ev, name: f('name'), identity: f('identity'),
-            remoteName: f('remote_name'), remoteType: f('remote_type'), cid: f('container_id') });
+          id.contactEvents.push({ event: ev, name: f('name'), identity: named(f('identity')),
+            remoteName: named(f('remote_agent')), remoteType: f('remote_type'), cid: f('container_id'),
+            agentName: f('agent_name'), attempt: f('attempt'), principalName: f('principal_name'), existing: /true/i.test(String(f('existing'))) });
         }
         if (ev === 'protocol_error') {
           const p = d.Reduce('payload');
@@ -106,10 +109,10 @@ export async function createHarness({ brokerUrl, unitDir, logTag = 't' }) {
     return new Promise((res, rej) => {
       const timer = setTimeout(() => rej(new Error(`${id.name}.${name} timed out`)), 20000);
       id.pending.push({ resolve: res, reject: rej, timer });
-      id.pw.add_client_message(object_to_adapt_value({ name, targ }));
+      id.pw.add_client_message(object_to_adapt_value({ name, targ: toCore(name, targ) }));
     });
   }
-  const ro = (id, name, targ) => id.pw.packet.ExecuteTransaction(object_to_adapt_value({ name, targ }));
+  const ro = (id, name, targ) => id.pw.packet.ExecuteTransaction(object_to_adapt_value({ name, targ: toCore(name, targ) }));
   const binv = (id, buf) => id.pw.packet.NewBinaryFromBuffer(Buffer.from(buf));
   // Every packet exposes one identity ('self', actor type 'agent') so the
   // invite transactions, which act as an exposed identity, have one to use.

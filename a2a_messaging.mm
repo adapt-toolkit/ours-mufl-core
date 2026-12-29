@@ -1,7 +1,7 @@
 // Shared ours messaging library.
 //
-// The contact + message wire path common to every ours client: identity
-// profile (name/bio), invite generation/redemption, contact registry, the
+// The contact + message wire path common to every ours client: exposed
+// agents, invite generation/redemption, contact registry, the
 // encrypted send/receive pair, and the export/import helpers for the shared
 // state. Message STORAGE stays app-side — each consumer injects storage hooks
 // via init (the agent keeps its inbox lifecycle, the messenger its per-contact
@@ -9,7 +9,7 @@
 //
 // Routing: this library's transactions are addressed ::a2a_messaging::<name>;
 // there are no ::actor:: delegating shims. Application data rides only the
-// e2e session (wire 12, principal identities).
+// e2e session (wire 13, agent ids).
 //
 // The contact/identity state is deliberately non-hidden: consumers read it
 // directly (list views, tests).
@@ -56,10 +56,10 @@ library a2a_messaging loads libraries
     // the elected initiator re-establishes a fresh born-DR session, then redrives unacked.
     e2e_rekey_request_tx       = "::a2a_messaging::e2e_rekey_request".
 
-    // Version stamp of the portable export blob. 2: principal identities (core
-    // 1.0) — contact rows, per-row state, no pre-principal fields. A blob with
-    // any other stamp is refused at import; there is no migration from 1.
-    core_format_version = 2.
+    // Version stamp of the portable export blob. 3: agent ids (core 2.0) — every
+    // map that names an agent is keyed by agent id. A blob with any other stamp
+    // is refused at import; there is no migration.
+    core_format_version = 3.
     // core 0.11 (session self-heal): give up re-sending an e2e_rekey_request for the SAME
     // dead session after this many decode failures (strictly per (cid, failed session_id);
     // cleared on the first successful decode from that cid). Low on purpose: one request
@@ -115,20 +115,18 @@ library a2a_messaging loads libraries
 
 
     // ---- shared packet state ---------------------------------------------
-    // The display name peers see for me (set via set_my_name).
-    my_name is str = "".
-    // My profile bio (free-text, self-asserted; carried in role invites).
-    my_bio is str = "".
-    // My LOCAL operating contract. Adopted as the bound agent's persona ONLY with
-    // the user's explicit consent (never silently). NEVER carried in invites.
-    my_persona is str = "".
-    // EXPOSED identities of this principal: identity name -> actor type. An
-    // identity is written here by expose_identity at its first ADAPT operation and
-    // stays until remove_identity. Only exposed names can mint or redeem invites.
+    // EXPOSED identities of this principal: agent id -> actor type. An identity
+    // is written here by expose_identity at its first ADAPT operation and stays
+    // until remove_identity. Only exposed agents can mint or redeem invites.
+    // NAMES ARE NOT PRINCIPAL STATE: the host's identity table owns them and
+    // passes the current profile with each generate_invite / add_contact, so a
+    // rename changes nothing here and sends nothing.
+    // In this library `identity` / $local / $identity always hold one of MY agent
+    // ids and `remote` / $remote a peer's agent id.
     // The actor type is free-form descriptive metadata stored exactly as given —
     // there is no type registry and nothing authorizes off it.
     exposed_identities is (str ->> str) = (,).
-    // Known contacts, keyed by their container id.
+    // Known peer principals, keyed by container id ($name: the principal's name).
     contacts is (global_id ->> a2a_protocol::contact_t) = (,).
     // core 0.5.0: passively learned peer wire dialects + capability ids
     // (SPEC §3/§4). Written on every inbound that carries version evidence
@@ -138,11 +136,11 @@ library a2a_messaging loads libraries
     // guarded on import (pre-0.5 exports import unchanged).
     contact_pv is (global_id ->> int) = (,).
     contact_caps is (global_id ->> str[]) = (,).
-    // Command catalogs, one per name (C5). JSON is validated and serialized by
+    // Command catalogs, one per agent (C5). JSON is validated and serialized by
     // the SDK; core stores and forwards it opaquely under the payload limits.
-    // Own catalogs are keyed by local identity name; a peer's catalogs by
-    // (peer principal, remote name). A peer only ever receives the catalogs of
-    // my names it holds a contact row with.
+    // Own catalogs are keyed by local agent id; a peer's catalogs by
+    // (peer principal, remote agent id). A peer only ever receives the catalogs
+    // of my agents it holds a contact row with.
     metadef contact_catalog_key_t: ($peer -> global_id, $remote -> str).
     self_command_catalog is (str ->> a2a_protocol::command_catalog_json_t) = (,).
     contact_command_catalog is (contact_catalog_key_t ->> a2a_protocol::command_catalog_json_t) = (,).
@@ -169,22 +167,27 @@ library a2a_messaging loads libraries
     // blob: the reuse decision at leg 2 is read from this record, never from
     // anything the redeemer sends, so a redeemer cannot promote a one-time
     // invite to reusable by editing the copy it holds.
-    // $local: the exposed identity that minted the invite (it answers leg 1).
-    metadef pending_invite_t: ($local -> str, $assigned -> str, $eph_pub -> publickey_encrypt, $scheme -> int, $mode -> a2a_protocol::invite_mode_t+, $created -> time+).
+    // $local: the exposed agent that minted the invite (it answers leg 1).
+    // $profile: its names and bio AS THEY WERE at mint. Leg 3 is answered without
+    // the host and must repeat the blob's names, so a rename between creating and
+    // accepting an invite cannot cause a mismatch.
+    metadef pending_invite_t: ($local -> str, $profile -> a2a_protocol::agent_profile_t, $assigned -> str, $eph_pub -> publickey_encrypt, $scheme -> int, $mode -> a2a_protocol::invite_mode_t+, $created -> time+).
     pending_invites is (global_id ->> pending_invite_t) = (,).
-    // CONTACT ROWS (v3 §9.2-9.4, delta D-3.1). One row per identity relation:
-    // (my exposed identity, peer principal cid, remote identity name). `contacts`
-    // above is the PEER-PRINCIPAL record (one per peer cid; its $name is a label
-    // only) and lives exactly as long as at least one row references that peer.
-    // Row display names are unique PER LOCAL IDENTITY. $type is the remote
-    // identity's free-form actor type. $origin is HOW the row entered my book —
+    // CONTACT ROWS (v3 §9.2-9.4, delta D-3.1). One row per agent relation:
+    // (my agent id, peer principal cid, remote agent id). `contacts` above is the
+    // PEER-PRINCIPAL record (one per peer cid, holding the principal's permanent
+    // name) and lives exactly as long as at least one row references that peer.
+    // $name is MINE: it starts as the introduced name and only rename_contact
+    // changes it. Names need NOT be unique. $introduced_as is the agent name from
+    // the first accepted invite and never changes. $bio is from the latest
+    // accepted invite. $type is the remote agent's free-form actor type. $origin is HOW the row entered my book —
     // pure provenance for a later trust layer; nothing in this core reads it.
     // Exported; import requires every row's $local exposed and its peer present.
     metadef name_contact_key_t: ($local -> str, $peer -> global_id, $remote -> str).
-    metadef name_contact_t: ($name -> str, $type -> str, $origin -> a2a_protocol::contact_origin_t).
+    metadef name_contact_t: ($name -> str, $introduced_as -> str, $bio -> str, $type -> str, $origin -> a2a_protocol::contact_origin_t).
     name_contacts is (name_contact_key_t ->> name_contact_t) = (,).
     // Read view of one row (list_contacts / list_contact_origins).
-    metadef contact_row_t: ($identity -> str, $name -> str, $peer -> global_id, $remote -> str, $type -> str, $origin -> a2a_protocol::contact_origin_t).
+    metadef contact_row_t: ($identity -> str, $name -> str, $peer -> global_id, $remote -> str, $principal_name -> str, $introduced_as -> str, $bio -> str, $type -> str, $origin -> a2a_protocol::contact_origin_t).
     // core 3.0: responder-side pending redemptions, keyed by invite id — who I am
     // redeeming, so leg 3 (complete_invite) can name the contact and pin the
     // expected inviter cid. No secrets; transient (not exported — outstanding
@@ -193,13 +196,14 @@ library a2a_messaging loads libraries
     // ADVERTISED by the blob I redeemed, carried here so leg 3 can record symmetric
     // provenance ("I got in through a publicly posted invite"). Advisory metadata
     // only — the responder cannot verify the inviter's claim, and nothing gates on it.
-    // $local: my exposed identity that redeems. $inviter_name/$inviter_type: the
-    // blob's $l/$t, which leg 3 must repeat exactly.
+    // $local: my exposed agent that redeems. $inviter_agent/$inviter_name/
+    // $inviter_principal/$inviter_type: the blob's $a/$l/$p/$t, which leg 3 must
+    // repeat exactly.
     // KEYED BY A PER-REDEMPTION ATTEMPT ID (fresh _new_id in add_contact), not by
     // the invite id: several local identities may redeem the SAME reusable public
     // invite concurrently, and each attempt must keep its own identity, eph key and
     // completion. Leg 1 carries $attempt; the inviter echoes it in leg 3's envelope.
-    metadef pending_redemption_t: ($invite_id -> global_id, $local -> str, $inviter_cid -> global_id, $inviter_name -> str, $inviter_type -> str, $custom_name -> str, $mode -> a2a_protocol::invite_mode_t+).
+    metadef pending_redemption_t: ($invite_id -> global_id, $local -> str, $inviter_cid -> global_id, $inviter_agent -> str, $inviter_name -> str, $inviter_principal -> str, $inviter_type -> str, $custom_name -> str, $mode -> a2a_protocol::invite_mode_t+).
     pending_redemptions is (global_id ->> pending_redemption_t) = (,).
     // ---- core 0.11: e2e session self-heal (restart desync recovery) --------
     // Re-key request rate-limit ledger, keyed by cid. Strictly per (cid, failed
@@ -219,7 +223,7 @@ library a2a_messaging loads libraries
     // $kind: "m" (message, redriven as receive_e2e_message_tx) | "f" (file,
     // redriven as receive_e2e_file_tx) — files silently lost on restart are the
     // owner's primary case too, so BOTH app payload kinds retain (review fix).
-    // $k: names_key of the named operation (sending identity, receiving identity);
+    // $k: operation_key of the named operation (sending agent, receiving agent);
     // only a receipt naming that same operation clears the entry.
     metadef unacked_entry_t: ($kind -> str, $wire_id -> str, $inner -> bin, $date -> time, $k -> str+).
     unacked_e2e is (global_id ->> unacked_entry_t[]) = (,).
@@ -251,7 +255,7 @@ library a2a_messaging loads libraries
     // window. The newest 50 accepted IDs are the intentional protocol guarantee:
     // every send the peer can still retain for redrive remains deduplicated here.
     // IDs older than that count window are outside the redrivable/deduplicated promise.
-    // $k: names_key of the delivered operation; a duplicate is recognised only for
+    // $k: operation_key of the delivered operation; a duplicate is recognised only for
     // the same named operation.
     metadef delivered_entry_t: ($w -> str, $d -> time, $k -> str+).
     delivered_wire is (global_id ->> delivered_entry_t[]) = (,).
@@ -370,12 +374,7 @@ library a2a_messaging loads libraries
     fn _notify_agent (payload: any) = (transaction::action::return_data ($kind -> $notify_agent, $payload -> payload)).
 
     // ---- contact rows: naming, registration, resolution -----------------------
-    fn row_key_eq (a: name_contact_key_t, b: name_contact_key_t) -> bool
-    {
-        return (a $local) == (b $local) && (a $peer) == (b $peer) && (a $remote) == (b $remote).
-    }
-
-    // The exact address of a row: "remote@<peer cid>".
+    // The exact address of a row: "<agent id>@<peer cid>".
     fn row_address (k: name_contact_key_t) -> str { return (k $remote) + "@" + (_str (k $peer)). }
 
     fn row_listing (keys: name_contact_key_t[]) -> str
@@ -389,223 +388,92 @@ library a2a_messaging loads libraries
         return listing.
     }
 
-    // The row of `local` (other than `self_key`) whose display name is `want`, if any.
-    fn row_name_holder (local: str, want: str, self_key: name_contact_key_t+) -> name_contact_key_t+
-    {
-        holder is name_contact_key_t+ = NIL.
-        sc name_contacts -- (k -> r) ?? holder == NIL && (k $local) == local && (r $name) == want
-        {
-            is_self is bool = FALSE.
-            if self_key != NIL { is_self -> row_key_eq k (self_key?). }
-            if is_self != TRUE { holder -> k. }
-        }
-        return holder.
-    }
-
-    // Display names are unique PER LOCAL IDENTITY. `want` when no other row of
-    // `local` holds it, else the lowest free ordinal suffix ("want 1", "want 2",
-    // … — an existing literal "want 1" is skipped, never clobbered). $taken_by is
-    // the row that forced the suffix. The scan is bounded by the row count
-    // (pigeonhole), with a defensive fallback past the last candidate.
-    fn allocate_row_name (local: str, want: str) -> ($name -> str, $taken_by -> name_contact_key_t+)
-    {
-        taken_by = row_name_holder local want NIL.
-        if taken_by == NIL { return ($name -> want, $taken_by -> NIL). }
-        assigned is str = "".
-        n is int = 1.
-        sc name_contacts -- ( -> ) ?? assigned == ""
-        {
-            cand = want + " " + (_str n).
-            if (row_name_holder local cand NIL) == NIL { assigned -> cand. }
-            n -> n + 1.
-        }
-        if assigned == "" { assigned -> want + " " + (_str n). }
-        return ($name -> assigned, $taken_by -> taken_by).
-    }
-
-    // The collision warning every registration that took a suffix emits: both
-    // rows' addresses and the repair tool (the clean name stays with the first
-    // arrival).
-    fn collision_actions (key: name_contact_key_t, want: str, assigned: str, taken_by: name_contact_key_t) -> transaction::action::type[]
-    {
-        return [
-            _notify_agent (
-                $event -> $contact_name_collision,
-                $identity -> (key $local),
-                $desired -> want,
-                $assigned -> assigned,
-                $existing_container_id -> (taken_by $peer),
-                $existing_remote_name -> (taken_by $remote),
-                $container_id -> (key $peer),
-                $remote_name -> (key $remote),
-                $message -> "Contact name \"" + want + "\" of identity \"" + (key $local) + "\" is already held by contact " + (row_address taken_by) + "; the new contact " + (row_address key) + " was registered as \"" + assigned + "\". Rename either with rename_contact."
-            )
-        ].
-    }
-
     // THE one gate every contact registration goes through: every write site
-    // routes here. Idempotent on an existing row (re-registration NEVER renames,
-    // never duplicates, never rewrites provenance; the stored name is returned).
-    // A new row gets `desired` (falling back to the remote name, then the peer
-    // cid) or, on a collision within `local`, the lowest free ordinal suffix —
-    // NEVER a refusal: by the time a collision is visible the remote invite is
-    // already consumed. Creates the peer-principal record (labelled with this
-    // row's name) when it is the peer's first row. The CALLER emits _save_state.
-    fn register_row (local: str, peer: global_id, remote: str, remote_type: str, desired: str, origin: a2a_protocol::contact_origin_t) -> ($name -> str, $actions -> transaction::action::type[])
+    // routes here. A new row gets `desired`, else the introduced agent name;
+    // names need not be unique. On an existing row (another invite for the same
+    // agent) only the bio is refreshed: the name stays, nothing is duplicated and
+    // provenance is never rewritten. Creates the peer-principal record with the
+    // principal's name when this is the peer's first row; that name is then
+    // permanent. The CALLER emits _save_state.
+    fn register_row (local: str, peer: global_id, remote: str, remote_type: str, desired: str, profile: a2a_protocol::agent_profile_t, origin: a2a_protocol::contact_origin_t) -> ($name -> str, $existing -> bool)
     {
-        none is transaction::action::type[] = [].
         key is name_contact_key_t = ($local -> local, $peer -> peer, $remote -> remote).
-        existing = name_contacts key.
-        if existing != NIL { return ($name -> (existing? $name), $actions -> none). }
+        old = name_contacts key.
+        if old != NIL
+        {
+            name_contacts key -> ($name -> (old? $name), $introduced_as -> (old? $introduced_as), $bio -> (profile $bio), $type -> (old? $type), $origin -> (old? $origin)).
+            return ($name -> (old? $name), $existing -> TRUE).
+        }
         want is str = desired.
-        if want == "" { want -> remote. }
-        if want == "" { want -> _str peer. }
-        alloc = allocate_row_name local want.
-        name_contacts key -> ($name -> (alloc $name), $type -> remote_type, $origin -> origin).
-        if (contacts peer) == NIL { contacts peer -> ($name -> (alloc $name), $container_id -> peer). }
-        if (alloc $taken_by) == NIL { return ($name -> (alloc $name), $actions -> none). }
-        return ($name -> (alloc $name), $actions -> collision_actions key want (alloc $name) ((alloc $taken_by)?)).
+        if want == "" { want -> (profile $agent_name). }
+        name_contacts key -> ($name -> want, $introduced_as -> (profile $agent_name), $bio -> (profile $bio), $type -> remote_type, $origin -> origin).
+        if (contacts peer) == NIL { contacts peer -> ($name -> (profile $principal_name), $container_id -> peer). }
+        return ($name -> want, $existing -> FALSE).
     }
 
-    // Container ids compare case-insensitively (a 64-hex CID may be typed in any case).
-    fn cid_text_eq (cid: global_id, text: str) -> bool
+    // The stored name of a peer principal ("" when it has no record).
+    fn peer_principal_name (peer: global_id) -> str
     {
-        return (_str_to_lower (_str cid)) == (_str_to_lower text).
+        p = contacts peer.
+        if p == NIL { return "". }
+        return p? $name.
     }
 
-    // Exactly 64 hex digits (any case) — the CID syntax.
-    hex_digits = "0123456789abcdef".
-    hex64_positions = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63].
-    fn is_hex64 (text: str) -> bool
+    // HOW A CALLER NAMES A CONTACT. The caller says what it gives: $name matches
+    // only contact names, $address only addresses. Exactly one is set. Nothing is
+    // guessed from how the text looks, so a name may look like an agent id or an
+    // address.
+    metadef contact_ref_t: ($name -> str+, $address -> str+).
+
+    // Split an address "<agent id>@<64-hex cid>". NIL unless both parts are
+    // well-formed. The cid may be typed in any case.
+    fn split_address (text: str) -> ($agent -> str, $cid -> str)+
     {
-        if (_strlen text) != 64 { return FALSE. }
-        lower = _str_to_lower text.
-        ok is bool = TRUE.
-        sc hex64_positions -- ( -> k) ?? ok
-        {
-            if (_str_find hex_digits (_str_left (_str_right lower (64 - k)) 1) 0) < 0 { ok -> FALSE. }
-        }
-        return ok.
+        if (_strlen text) != 97 { return NIL. }
+        if (_str_left (_str_right text 65) 1) != "@" { return NIL. }
+        agent = _str_left text 32.
+        cid = _str_to_lower (_str_right text 64).
+        if a2a_protocol::is_agent_id agent != TRUE || a2a_protocol::is_lower_hex cid 64 != TRUE { return NIL. }
+        return ($agent -> agent, $cid -> cid).
     }
 
-    // Split an explicit address "name@<64-hex CID>" (parsed on the LAST '@': a valid
-    // CID part holds no '@', so it is exactly the last 64 characters after a final
-    // '@'). NIL unless the name part is non-empty and the CID part is valid hex.
-    fn split_address (ref: str) -> ($remote -> str, $cid -> str)+
+    // Resolve a contact reference among the rows of ONE of my agents. An $address
+    // is a full address, or an agent id alone when exactly one contact has it (the
+    // same id under two principals is two agents). A $name must match exactly one
+    // row. Several matches abort with their addresses; it never picks one.
+    fn resolve_contact (identity: str, ref: contact_ref_t) -> name_contact_key_t
     {
-        n = _strlen ref.
-        if n < 66 { return NIL. }
-        if (_str_left (_str_right ref 65) 1) != "@" { return NIL. }
-        cid_part = _str_right ref 64.
-        if (is_hex64 cid_part) != TRUE { return NIL. }
-        return ($remote -> (_str_left ref (n - 65)), $cid -> cid_part).
-    }
-
-    // Resolve a contact reference among the rows of ONE local identity (v3 §7.1).
-    // The SYNTAX decides the form, and a recognised form is never reinterpreted:
-    //   1. a valid explicit "remote@<64-hex CID>" selects that address exactly
-    //      (CID any case), else NO_SUCH_CONTACT;
-    //   2. a valid bare 64-hex CID must match exactly one row of that identity,
-    //      else AMBIGUOUS_DESTINATION (several) or NO_SUCH_CONTACT (none);
-    //   3. anything else is a display name (unique per identity).
-    // A display alias therefore can never capture an address or a CID.
-    fn resolve_contact (identity: str, ref: str) -> name_contact_key_t
-    {
-        addr = split_address ref.
-        if addr != NIL
-        {
-            exact is name_contact_key_t+ = NIL.
-            sc name_contacts -- (k -> ) ?? exact == NIL && (k $local) == identity && (k $remote) == ((addr?) $remote) && (cid_text_eq (k $peer) ((addr?) $cid))
-            {
-                exact -> k.
-            }
-            abort "NO_SUCH_CONTACT: identity \"" + identity + "\" has no contact " + ref + "." when exact == NIL.
-            return exact?.
-        }
-        if is_hex64 ref
-        {
-            cid_hits is name_contact_key_t[] = [].
-            sc name_contacts -- (k -> ) ?? (k $local) == identity && (cid_text_eq (k $peer) ref) { cid_hits (_count cid_hits|) -> k. }
-            abort "NO_SUCH_CONTACT: identity \"" + identity + "\" has no contact on " + ref + "." when (_count cid_hits|) == 0.
-            abort "AMBIGUOUS_DESTINATION: \"" + ref + "\" matches " + (_str (_count cid_hits|)) + " contacts of identity \"" + identity + "\": " + (row_listing cid_hits) + ". Address one as name@<CID>." when (_count cid_hits|) > 1.
-            return (cid_hits 0)?.
-        }
+        abort "INVALID_CONTACT_REF: give either a contact name or an address." when ((ref $name) == NIL) == ((ref $address) == NIL).
         hits is name_contact_key_t[] = [].
-        sc name_contacts -- (k -> r) ?? (k $local) == identity && (r $name) == ref { hits (_count hits|) -> k. }
+        shown is str = "".
+        if (ref $address) != NIL
+        {
+            text = (ref $address)?.
+            shown -> text.
+            addr = split_address text.
+            abort "INVALID_ADDRESS: \"" + text + "\" is not an agent address (<agent id>@<principal CID>) or an agent id." when addr == NIL && a2a_protocol::is_agent_id text != TRUE.
+            if addr != NIL
+            {
+                sc name_contacts -- (k -> ) ?? (k $local) == identity && (k $remote) == ((addr?) $agent) && (_str_to_lower (_str (k $peer))) == ((addr?) $cid) { hits (_count hits|) -> k. }
+            }
+            else
+            {
+                sc name_contacts -- (k -> ) ?? (k $local) == identity && (k $remote) == text { hits (_count hits|) -> k. }
+            }
+        }
+        else
+        {
+            want = (ref $name)?.
+            shown -> want.
+            sc name_contacts -- (k -> r) ?? (k $local) == identity && (r $name) == want { hits (_count hits|) -> k. }
+        }
         n = _count hits|.
-        abort "NO_SUCH_CONTACT: identity \"" + identity + "\" has no contact \"" + ref + "\"." when n == 0.
-        abort "AMBIGUOUS_DESTINATION: \"" + ref + "\" matches " + (_str n) + " contacts of identity \"" + identity + "\": " + (row_listing hits) + ". Address one as name@<CID>." when n > 1.
+        abort "NO_SUCH_CONTACT: no contact \"" + shown + "\"." when n == 0.
+        abort "AMBIGUOUS_DESTINATION: \"" + shown + "\" matches " + (_str n) + " contacts: " + (row_listing hits) + ". Use one of these addresses." when n > 1.
         return (hits 0)?.
     }
 
-    // INTERIM peer-level resolution (until C4 gives the send paths an $identity),
-    // same syntax-decided forms as resolve_contact but across all identities: a
-    // valid "remote@<CID>" naming a row, else NO_SUCH_CONTACT; a valid bare CID with
-    // a peer record (any case), else NO_SUCH_CONTACT; otherwise a display name whose
-    // rows all reference ONE peer (rows that differ only by local identity share the
-    // peer and its session, so they are not ambiguous).
-    fn resolve_peer (ref: str) -> global_id
-    {
-        addr = split_address ref.
-        if addr != NIL
-        {
-            apeer is global_id+ = NIL.
-            sc name_contacts -- (k -> ) ?? apeer == NIL && (k $remote) == ((addr?) $remote) && (cid_text_eq (k $peer) ((addr?) $cid)) { apeer -> (k $peer). }
-            abort "NO_SUCH_CONTACT: no contact " + ref + "." when apeer == NIL.
-            return apeer?.
-        }
-        if is_hex64 ref
-        {
-            cid_match is global_id+ = NIL.
-            sc contacts -- (cid -> ) ?? cid_match == NIL && (cid_text_eq cid ref) { cid_match -> cid. }
-            abort "NO_SUCH_CONTACT: no contact on " + ref + "." when cid_match == NIL.
-            return cid_match?.
-        }
-        hits is name_contact_key_t[] = [].
-        peers is global_id[] = [].
-        sc name_contacts -- (k -> r) ?? (r $name) == ref
-        {
-            hits (_count hits|) -> k.
-            seen is bool = FALSE.
-            sc peers -- ( -> pc) ?? pc == (k $peer) { seen -> TRUE. }
-            if seen != TRUE { peers (_count peers|) -> (k $peer). }
-        }
-        abort "NO_SUCH_CONTACT: no contact \"" + ref + "\"." when (_count hits|) == 0.
-        abort "AMBIGUOUS_DESTINATION: \"" + ref + "\" matches contacts on " + (_str (_count peers|)) + " different peers: " + (row_listing hits) + ". Address one as name@<CID>." when (_count peers|) > 1.
-        return (peers 0)?.
-    }
-
     // ---- user transactions --------------------------------------------------
-
-    trn set_my_name _:($name -> name: str)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        my_name -> name.
-        return transaction::success [
-            _return_data ($name -> name),
-            _save_state NIL
-        ].
-    }
-
-    trn set_my_bio _:($bio -> bio: str)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        my_bio -> bio.
-        return transaction::success [
-            _return_data ($bio -> bio),
-            _save_state NIL
-        ].
-    }
-
-    trn set_my_persona _:($persona -> persona: str)
-    {
-        current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        my_persona -> persona.
-        return transaction::success [
-            _return_data ($persona -> persona),
-            _save_state NIL
-        ].
-    }
 
     // ---- shared identity-bundle helpers (invite legs + re-key) ----
     // My identity bundle payload fields: my current AD (always carries the e2e
@@ -669,11 +537,11 @@ library a2a_messaging loads libraries
     {
         return code == "no_session" || code == "session_mismatch" || code == "tampered".
     }
-    // Unambiguous key of a named operation (sending identity, receiving identity):
-    // decimal length prefixes, so no name content can make two pairs collide.
-    fn names_key (from_name: str, to_name: str) -> str
+    // Unambiguous key of an operation (sending agent id, receiving agent id):
+    // decimal length prefixes, so no received text can make two pairs collide.
+    fn operation_key (from_agent: str, to_agent: str) -> str
     {
-        return (_str (_strlen from_name)) + ":" + from_name + ":" + (_str (_strlen to_name)) + ":" + to_name.
+        return (_str (_strlen from_agent)) + ":" + from_agent + ":" + (_str (_strlen to_agent)) + ":" + to_agent.
     }
     // A wire string field, or "" when absent or not a string.
     fn opt_name (v: any) -> str
@@ -1105,8 +973,8 @@ library a2a_messaging loads libraries
     // Build the receipt send (fire-and-forget over the established encrypted
     // channel; receipts always FOLLOW message traffic, so the channel exists).
     // Returns [] when gated off or nothing to confirm — callers append blindly.
-    // $from_name: my identity that received the message; $to_name: its sender.
-    fn receipt_actions (peer: global_id, kind: str, wire_ids: str[], from_name: str, to_name: str) -> transaction::action::type[]
+    // $from_agent: my identity that received the message; $to_agent: its sender.
+    fn receipt_actions (peer: global_id, kind: str, wire_ids: str[], from_agent: str, to_agent: str) -> transaction::action::type[]
     {
         if (_count wire_ids|) == 0 { return []. }
         if receipt_gate peer != TRUE { return []. }
@@ -1118,8 +986,8 @@ library a2a_messaging loads libraries
                     $wire_ids  -> wire_ids,
                     $date      -> (current_transaction_info::get_transaction_time())?,
                     $pv        -> a2a_versions::wire_version,
-                    $from_name -> from_name,
-                    $to_name   -> to_name
+                    $from_agent -> from_agent,
+                    $to_agent   -> to_agent
                 )
             )
         ].
@@ -1140,9 +1008,9 @@ library a2a_messaging loads libraries
     // The REJECTED receipt (C4): protocol feedback for a message the inbound check
     // refused. Not a read-privacy signal, so it ignores my own receipts-emit opinion
     // and is sent whenever the peer can parse receipts. Names the rejected operation
-    // exactly: $from_name = the identity it was addressed to, $to_name = its claimed
+    // exactly: $from_agent = the identity it was addressed to, $to_agent = its claimed
     // sender. No wire id, no receipt.
-    fn rejected_receipt_actions (peer: global_id, wire_id: str, code: str, from_name: str, to_name: str) -> transaction::action::type[]
+    fn rejected_receipt_actions (peer: global_id, wire_id: str, code: str, from_agent: str, to_agent: str) -> transaction::action::type[]
     {
         if wire_id == "" { return []. }
         if receipt_peer_parses peer != TRUE { return []. }
@@ -1154,8 +1022,8 @@ library a2a_messaging loads libraries
                     $wire_ids  -> [wire_id],
                     $date      -> (current_transaction_info::get_transaction_time())?,
                     $pv        -> a2a_versions::wire_version,
-                    $from_name -> from_name,
-                    $to_name   -> to_name,
+                    $from_agent -> from_agent,
+                    $to_agent   -> to_agent,
                     $code      -> code
                 )
             )
@@ -1164,24 +1032,24 @@ library a2a_messaging loads libraries
 
     // THE inbound check (delta D-3.1 item 2), run on every app-data receive path
     // BEFORE any hook: the addressed identity must be exposed, and the row
-    // (to_name, sender principal, from_name) must exist. "" = accept, else the
+    // (to_agent, sender principal, from_agent) must exist. "" = accept, else the
     // rejection code. A payload without names (any pre-v11 sender) fails here.
-    fn inbound_check (sender: global_id, to_name: str, from_name: str) -> str
+    fn inbound_check (sender: global_id, to_agent: str, from_agent: str) -> str
     {
-        if to_name == "" || (exposed_identities to_name) == NIL { return "identity_not_found". }
-        key is name_contact_key_t = ($local -> to_name, $peer -> sender, $remote -> from_name).
-        if from_name == "" || (name_contacts key) == NIL { return "not_a_contact". }
+        if to_agent == "" || (exposed_identities to_agent) == NIL { return "identity_not_found". }
+        key is name_contact_key_t = ($local -> to_agent, $peer -> sender, $remote -> from_agent).
+        if from_agent == "" || (name_contacts key) == NIL { return "not_a_contact". }
         return "".
     }
 
     // The committed rejection: rejected receipt + a notify for my host + _save_state
     // (an e2e decode before this already advanced the ratchet; persisting it keeps the
     // next valid message decryptable). Nothing reaches any app hook.
-    fn inbound_rejected_actions (sender: global_id, wire_id: str, code: str, to_name: str, from_name: str) -> transaction::action::type[]
+    fn inbound_rejected_actions (sender: global_id, wire_id: str, code: str, to_agent: str, from_agent: str) -> transaction::action::type[]
     {
-        acts is transaction::action::type[] = rejected_receipt_actions sender wire_id code to_name from_name.
+        acts is transaction::action::type[] = rejected_receipt_actions sender wire_id code to_agent from_agent.
         acts (_count acts|) -> _notify_agent ($event -> $inbound_rejected, $cid -> sender, $code -> code,
-                                              $wire_id -> wire_id, $identity -> to_name, $from_name -> from_name).
+                                              $wire_id -> wire_id, $identity -> to_agent, $from_agent -> from_agent).
         acts (_count acts|) -> _save_state NIL.
         return acts.
     }
@@ -1225,38 +1093,43 @@ library a2a_messaging loads libraries
     }
 
     // ---- exposed identities --------------------------------------------------
-    // The actor type of an exposed identity, or abort NAME_NOT_EXPOSED. Every
+    // The actor type of an exposed identity, or abort IDENTITY_NOT_EXPOSED. Every
     // invite operation acts as one exposed identity of this principal.
-    fn require_exposed (name: str) -> str
+    fn require_exposed (identity: str) -> str
     {
-        t = exposed_identities name.
-        abort ("NAME_NOT_EXPOSED: identity '" + name + "' is not exposed in this principal.") when t == NIL.
+        t = exposed_identities identity.
+        abort ("IDENTITY_NOT_EXPOSED: agent '" + identity + "' is not exposed in this principal.") when t == NIL.
         return t?.
     }
 
     // Expose an identity (host-fired at its first ADAPT operation). Idempotent for
-    // the same (name, type); a different type for an exposed name aborts, because
-    // an identity's actor type is fixed for its life. Any non-empty type string is
-    // stored exactly as given (custom values included); the SDK owns the full
-    // name/type format rules.
-    trn expose_identity _:($name -> name: str, $type -> type: str)
+    // the same (agent id, type); a different type for an exposed agent aborts,
+    // because an identity's actor type is fixed for its life. Any non-empty type
+    // string is stored exactly as given (custom values included).
+    trn expose_identity _:($identity -> identity: str, $type -> type: str)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        abort "INVALID_NAME: identity name must not be empty." when name == "".
+        abort "INVALID_AGENT_ID: an agent id is 32 lowercase hexadecimal characters." when a2a_protocol::is_agent_id identity != TRUE.
         abort "INVALID_ACTOR_TYPE: actor type must not be empty." when type == "".
-        existing = exposed_identities name.
+        existing = exposed_identities identity.
         if existing != NIL
         {
-            abort ("IDENTITY_TYPE_MISMATCH: identity '" + name + "' is already exposed with another actor type.") when existing? != type.
-            return transaction::success [ _return_data ($name -> name, $type -> type, $created -> FALSE) ].
+            abort ("IDENTITY_TYPE_MISMATCH: agent '" + identity + "' is already exposed with another actor type.") when existing? != type.
+            return transaction::success [ _return_data ($identity -> identity, $type -> type, $created -> FALSE) ].
         }
-        exposed_identities name -> type.
+        exposed_identities identity -> type.
         return transaction::success [
-            _return_data ($name -> name, $type -> type, $created -> TRUE),
+            _return_data ($identity -> identity, $type -> type, $created -> TRUE),
             _save_state NIL
         ].
     }
 
+    // The host-supplied profile of one of my agents, or abort INVALID_PROFILE.
+    fn require_profile (p: a2a_protocol::agent_profile_t) -> a2a_protocol::agent_profile_t
+    {
+        abort "INVALID_PROFILE: the agent and principal names must not be empty, and names and bio must fit their limits." when a2a_protocol::profile_ok p != TRUE.
+        return p.
+    }
 
     trn readonly list_exposed_identities _
     {
@@ -1269,25 +1142,28 @@ library a2a_messaging loads libraries
     // Generates a fresh ephemeral encryption keypair, registers its PUBLIC half
     // (+ owning identity, assigned name, scheme) in pending_invites and its PRIVATE
     // half in the hidden, non-exported pending_invite_keys store, and emits ONLY
-    // {invite_id, principal cid, identity name, identity type, eph_pub, scheme, mode}.
+    // {invite_id, principal cid, agent id, agent name, principal name, type, eph_pub,
+    // scheme, mode}. The bio is kept for leg 3 and never enters the blob.
     // Side effect: registers both stores; the CALLER must emit _save_state.
     // `mode` is recorded in the inviter's OWN pending_invites record (the
     // authoritative copy, read at leg 2) and mirrored into the blob's advisory $m.
-    fn mint_eph_invite (local: str, local_type: str, assigned: str, mode: a2a_protocol::invite_mode_t) -> ($blob -> bin, $invite_id -> global_id)
+    fn mint_eph_invite (local: str, local_type: str, profile: a2a_protocol::agent_profile_t, assigned: str, mode: a2a_protocol::invite_mode_t) -> ($blob -> bin, $invite_id -> global_id)
     {
         scheme = _crypto_default_scheme_id().
         kp = _crypto_construct_encryption_keypair scheme.
         invite_id = _new_id "ours invite".
         now = (current_transaction_info::get_transaction_time())?.
 
-        pending_invites invite_id -> ($local -> local, $assigned -> assigned, $eph_pub -> (kp $public_key), $scheme -> scheme, $mode -> mode, $created -> now).
+        pending_invites invite_id -> ($local -> local, $profile -> profile, $assigned -> assigned, $eph_pub -> (kp $public_key), $scheme -> scheme, $mode -> mode, $created -> now).
         pending_invite_keys invite_id -> (kp $secret_key).
 
         my_ad = address_document::get_my_address_document().
         invite is a2a_protocol::invite_eph_t = (
             $d -> invite_id,
             $c -> (my_ad $identity $container_id),
-            $l -> local,
+            $a -> local,
+            $l -> (profile $agent_name),
+            $p -> (profile $principal_name),
             $t -> local_type,
             $k -> (kp $public_key),
             $v -> scheme,
@@ -1296,17 +1172,18 @@ library a2a_messaging loads libraries
         return ($blob -> (_write invite), $invite_id -> invite_id).
     }
 
-    // $identity: the exposed identity that invites (NAME_NOT_EXPOSED otherwise).
+    // $identity: the exposed agent that invites (IDENTITY_NOT_EXPOSED otherwise).
+    // $profile: its current names and bio, snapshotted with the invite.
     // $name (OPTIONAL): the contact name to assign to the redeemer.
     // $mode (OPTIONAL enum): $public for a perpetual reusable invite you can post
     // openly, or $one_time (the default). Any other present value is rejected at
     // the API boundary because invite_mode_t is a closed enum.
-    trn generate_invite _:($identity -> identity: str, $name -> name: str+, $mode -> mode_ref: a2a_protocol::invite_mode_t+)
+    trn generate_invite _:($identity -> identity: str, $profile -> profile: a2a_protocol::agent_profile_t, $name -> name: str+, $mode -> mode_ref: a2a_protocol::invite_mode_t+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
         local_type = require_exposed identity.
         // Empty string is the "no assigned name" sentinel: leg 2 then registers
-        // the redeemer under its own identity name instead.
+        // the redeemer under its own agent name instead.
         assigned = (name == NIL ?? "" ; name?).
         mode is a2a_protocol::invite_mode_t = (mode_ref == NIL ?? a2a_protocol::invite_mode_one_time ; mode_ref?).
         // A PUBLIC invite with an assigned name is a contradiction worth refusing
@@ -1314,7 +1191,7 @@ library a2a_messaging loads libraries
         // EVERY redeemer. Public invites always register redeemers under the name
         // they announce.
         abort "A public invite cannot pre-assign a contact name — every redeemer would be registered under it. Omit `name` for a public invite." when mode == a2a_protocol::invite_mode_public && assigned != "".
-        minted = mint_eph_invite identity local_type assigned mode.
+        minted = mint_eph_invite identity local_type (require_profile profile) assigned mode.
         return transaction::success [
             _return_data (
                 $invite     -> (minted $blob),
@@ -1359,11 +1236,12 @@ library a2a_messaging loads libraries
     // private half lives in the hidden store this never reads.
     trn readonly list_invites _
     {
-        out is (global_id ->> ($local -> str, $assigned -> str, $mode -> a2a_protocol::invite_mode_t, $created -> time+)) = (,).
+        out is (global_id ->> ($local -> str, $agent_name -> str, $assigned -> str, $mode -> a2a_protocol::invite_mode_t, $created -> time+)) = (,).
         sc pending_invites -- (iid -> rec)
         {
             out iid -> (
                 $local -> (rec $local),
+                $agent_name -> (rec $profile $agent_name),
                 $assigned -> (rec $assigned),
                 $mode -> (a2a_protocol::normalize_invite_mode (rec $mode)),
                 $created -> (rec $created)
@@ -1384,30 +1262,34 @@ library a2a_messaging loads libraries
     // the leg-3 handler for why encrypted_channel cannot carry it). Disclosure order
     // flips vs the old fat invite — the responder discloses first — see
     // EPHEMERAL_INVITE_PLAN.md §2/§6.
-    trn add_contact _:($identity -> identity: str, $invite -> invite_blob: bin, $name -> custom_name: str+)
+    trn add_contact _:($identity -> identity: str, $profile -> profile_in: a2a_protocol::agent_profile_t, $invite -> invite_blob: bin, $name -> custom_name: str+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
         local_type = require_exposed identity.
+        profile = require_profile profile_in.
 
-        // v12 boundary, classified BEFORE the typed cast and before any state
-        // write: a pre-principal invite (main 484a18a mint_eph_invite shape:
-        // $n single name + $iv invite version, no $l/$t identity name/type) is
-        // refused with a clear message. $v is the crypto scheme, not a protocol
-        // version, so it is not a dialect signal.
+        // v13 boundary, classified BEFORE the typed cast and before any state
+        // write: an invite without an agent id and a principal name predates agent
+        // ids and is refused with a clear message. $v is the crypto scheme, not a
+        // protocol version, so it is not a dialect signal.
         raw_inv = _read_or_abort invite_blob.
-        abort "INVITE_UNSUPPORTED: this invite predates principal identities (wire 12); ask the inviter for a new invite."
-            when (raw_inv $n) != NIL || (raw_inv $iv) != NIL || (raw_inv $l) == NIL || (raw_inv $t) == NIL.
+        abort "INVITE_UNSUPPORTED: this invite was made by an older version of ours; ask the inviter to update and send a new invite."
+            when (raw_inv $a) == NIL || (raw_inv $p) == NIL || (raw_inv $l) == NIL || (raw_inv $t) == NIL.
         inv = raw_inv safe a2a_protocol::invite_eph_t.
         inviter_cid = inv $c.
         // Identities of one principal already talk directly; an invite between
         // them is refused (this also covers redeeming my own invite).
         abort "SAME_PRINCIPAL: this invite was minted by an identity of this principal." when inviter_cid == _get_container_id().
         invite_id = inv $d.
+        inviter_agent = inv $a.
         inviter_name = inv $l.
+        inviter_principal = inv $p.
         inviter_type = inv $t.
-        // Core contract at a RECEIVED boundary too: an identity is a non-empty
-        // name and a non-empty actor type (custom strings kept verbatim).
-        abort "INVALID_INVITE: the invite names no identity or no actor type." when inviter_name == "" || inviter_type == "".
+        // Core contract at a RECEIVED boundary too: a well-formed agent id, bounded
+        // non-empty names and a non-empty actor type (custom strings kept verbatim).
+        abort "INVALID_INVITE: the invite names no valid agent, name or actor type."
+            when inviter_type == "" || a2a_protocol::is_agent_id inviter_agent != TRUE
+              || a2a_protocol::profile_ok ($agent_name -> inviter_name, $principal_name -> inviter_principal, $bio -> "") != TRUE.
         eph_pub_inviter = inv $k.
         scheme = inv $v.
 
@@ -1417,14 +1299,17 @@ library a2a_messaging loads libraries
         // leg-1 "who is connecting" metadata; both halves are dropped at leg 3.
         kpr = _crypto_construct_encryption_keypair scheme.
 
-        // My identity bundle (sir_payload_v10_t): the principal's AD plus the
-        // redeeming identity's name and actor type. All inside the box.
+        // My identity bundle (sir_payload_t): the principal's AD plus the redeeming
+        // agent's id, names, actor type and bio. All inside the box.
         b = my_identity_bundle_fields NIL.
         payload = _write (
             $ad -> (b $ad),
             $invite_id -> invite_id,
-            $name -> identity,
+            $agent_id -> identity,
+            $agent_name -> (profile $agent_name),
+            $principal_name -> (profile $principal_name),
             $type -> local_type,
+            $bio -> (profile $bio),
             $pv   -> a2a_versions::wire_version,
             $caps -> (a2a_capabilities::self_cap_ids NIL),
             $command_catalog -> self_command_catalog identity
@@ -1437,7 +1322,7 @@ library a2a_messaging loads libraries
         // Advisory mode from the blob (NIL on a pre-0.13 invite ⇒ one-time).
         redeemed_mode = a2a_protocol::normalize_invite_mode (inv $m).
         attempt = _new_id "ours redemption".
-        pending_redemptions attempt -> ($invite_id -> invite_id, $local -> identity, $inviter_cid -> inviter_cid, $inviter_name -> inviter_name, $inviter_type -> inviter_type, $custom_name -> contact_name, $mode -> redeemed_mode).
+        pending_redemptions attempt -> ($invite_id -> invite_id, $local -> identity, $inviter_cid -> inviter_cid, $inviter_agent -> inviter_agent, $inviter_name -> inviter_name, $inviter_principal -> inviter_principal, $inviter_type -> inviter_type, $custom_name -> contact_name, $mode -> redeemed_mode).
         pending_redemption_keys attempt -> (kpr $secret_key).
 
         // BARE send (NOT send_encrypted_tx): the inviter is not registered, so the
@@ -1460,7 +1345,9 @@ library a2a_messaging loads libraries
                 $attempt -> attempt,
                 $container_id -> inviter_cid,
                 $identity -> identity,
+                $inviter_agent -> inviter_agent,
                 $inviter_name -> inviter_name,
+                $inviter_principal -> inviter_principal,
                 $inviter_type -> inviter_type,
                 // PUBLIC ephemeral key (already on the wire in leg 1) — surfaced so a
                 // caller can correlate the outstanding redemption; carries no secret.
@@ -1475,21 +1362,21 @@ library a2a_messaging loads libraries
     // message gets a fresh stringified wire id — the stable, cross-side handle
     // a reply can reference (the receiver's msg_id is local to its own inbox).
     // $identity: my exposed identity that sends; $contact resolves among ITS rows
-    // (resolve_contact). Both names ride inside the encrypted body.
-    trn send_message _:($identity -> identity: str, $contact -> contact_ref: str, $text -> text: str, $reply_to -> reply_to: a2a_protocol::reply_ref_t+, $message_kind -> requested_kind: a2a_protocol::message_kind_t+)
+    // (resolve_contact). Both agent ids ride inside the encrypted body; no names do.
+    trn send_message _:($identity -> identity: str, $contact -> contact_ref: contact_ref_t, $text -> text: str, $reply_to -> reply_to: a2a_protocol::reply_ref_t+, $message_kind -> requested_kind: a2a_protocol::message_kind_t+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
         require_exposed identity.
         row_key = resolve_contact identity contact_ref.
         target_id = row_key $peer.
-        to_name = row_key $remote.
-        op_key = names_key identity to_name.
+        to_agent = row_key $remote.
+        op_key = operation_key identity to_agent.
         message_kind is a2a_protocol::message_kind_t = a2a_protocol::message_kind_text.
         if requested_kind != NIL { message_kind -> requested_kind?. }
         // An advertised catalog is positive peer evidence for the v10 command
         // producer path. Absence fails closed before any queue entry or SEND.
-        abort "Contact does not advertise command support." when message_kind == a2a_protocol::message_kind_command && (contact_command_catalog ($peer -> target_id, $remote -> to_name)) == NIL.
+        abort "Contact does not advertise command support." when message_kind == a2a_protocol::message_kind_command && (contact_command_catalog ($peer -> target_id, $remote -> to_agent)) == NIL.
         sent_date = (current_transaction_info::get_transaction_time())?.
         wire_id = _str (_new_id "ours message").
 
@@ -1506,7 +1393,7 @@ library a2a_messaging loads libraries
         epb = ((((peer_ads target_id)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
         einner = _write ( $text -> text, $wire_id -> wire_id, $reply_to -> reply_to,
                           $pv -> a2a_versions::wire_version, $message_kind -> message_kind,
-                          $from_name -> identity, $to_name -> to_name ).
+                          $from_agent -> identity, $to_agent -> to_agent ).
         eenv = e2e::encrypt_to target_id einner epb.
         // core 0.11 self-heal: retain until the delivered receipt — the redrive source
         // if the peer restarted and this send lands on a dead session (silent-drop fix).
@@ -1515,7 +1402,7 @@ library a2a_messaging loads libraries
             encrypted_channel::send_encrypted_tx target_id (
                 $name -> receive_e2e_message_tx,
                 $targ -> ( $e2e_envelope -> (eenv $e2e_envelope), $emsignature -> (eenv $emsignature) ) ) ].
-        sc on_message_sent ($target_id -> target_id, $identity -> identity, $to_name -> to_name, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a) { eacts (_count eacts|) -> a. }
+        sc on_message_sent ($target_id -> target_id, $identity -> identity, $to_agent -> to_agent, $text -> text, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to, $message_kind -> message_kind) -- ( -> a) { eacts (_count eacts|) -> a. }
         // §4 observability: source $session_id from the ACTUAL envelope (NOT a re-read of
         // active_session_id — that would make the #1867 "session_id==pin" assertion CIRCULAR;
         // the real envelope id proves the app traversed the migrated session).
@@ -1529,15 +1416,15 @@ library a2a_messaging loads libraries
     // text are always distinct messages. Mirrors send_message exactly: a wire_id from
     // the SAME _new_id namespace (so a reply_to can cross between messages and files),
     // an optional reply_to, and the app-side on_file_sent storage hook.
-    trn send_file _:($identity -> identity: str, $contact -> contact_ref: str, $filename -> filename: str, $mime -> mime: str+, $data -> data: bin, $reply_to -> reply_to: a2a_protocol::reply_ref_t+)
+    trn send_file _:($identity -> identity: str, $contact -> contact_ref: contact_ref_t, $filename -> filename: str, $mime -> mime: str+, $data -> data: bin, $reply_to -> reply_to: a2a_protocol::reply_ref_t+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
         require_exposed identity.
         row_key = resolve_contact identity contact_ref.
         target_id = row_key $peer.
-        to_name = row_key $remote.
-        op_key = names_key identity to_name.
+        to_agent = row_key $remote.
+        op_key = operation_key identity to_agent.
         abort "Contact has no address document." when (peer_ads target_id) == NIL.
         sent_date = (current_transaction_info::get_transaction_time())?.
         wire_id = _str (_new_id "ours file").
@@ -1550,7 +1437,7 @@ library a2a_messaging loads libraries
         { return transaction::success [ _return_data ($sent_to -> target_id, $wire_id -> wire_id, $refused -> TRUE, $code -> $no_e2e_bundle) ]. }
         fepb = ((((peer_ads target_id)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
         finner = _write ( $filename -> filename, $mime -> mime_s, $data -> data, $wire_id -> wire_id, $reply_to -> reply_to, $pv -> a2a_versions::wire_version,
-                          $from_name -> identity, $to_name -> to_name ).
+                          $from_agent -> identity, $to_agent -> to_agent ).
         fenv = e2e::encrypt_to target_id finner fepb.
         // core 0.11 self-heal: files retain for redrive exactly like messages (review
         // fix — a restarted receiver silently losing FILES is the owner's primary case).
@@ -1561,7 +1448,7 @@ library a2a_messaging loads libraries
             encrypted_channel::send_encrypted_tx target_id (
                 $name -> receive_e2e_file_tx,
                 $targ -> ( $e2e_envelope -> (fenv $e2e_envelope), $emsignature -> (fenv $emsignature) ) ) ].
-        sc on_file_sent ($target_id -> target_id, $identity -> identity, $to_name -> to_name, $filename -> filename, $mime -> mime_s, $data -> data, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to) -- ( -> a) { feacts (_count feacts|) -> a. }
+        sc on_file_sent ($target_id -> target_id, $identity -> identity, $to_agent -> to_agent, $filename -> filename, $mime -> mime_s, $data -> data, $date -> sent_date, $wire_id -> wire_id, $reply_to -> reply_to) -- ( -> a) { feacts (_count feacts|) -> a. }
         feacts (_count feacts|) -> _notify_agent ( $event -> $e2e_app_send, $cid -> target_id, $session_id -> ((fenv $e2e_envelope) $session_id), $olm_type -> ((fenv $e2e_envelope) $olm_type), $wire_id -> wire_id, $retained -> (f_res $retained), $evicted -> (f_res $evicted) ).
         feacts (_count feacts|) -> _return_data ($sent_to -> target_id, $wire_id -> wire_id, $route -> $e2e, $retained -> (f_res $retained)).
         feacts (_count feacts|) -> _save_state NIL.
@@ -1643,7 +1530,7 @@ library a2a_messaging loads libraries
     // $contact_removal marker over receive_e2e_message_tx. A peer AD without an e2e
     // bundle gets NOTHING: the caller reports $notified FALSE and the local removal
     // still proceeds (an un-notified removal is honest, a boxed one does not exist).
-    fn contact_removal_notice_actions (target_id: global_id, reason: str, from_name: str, to_name: str) -> transaction::action::type[]
+    fn contact_removal_notice_actions (target_id: global_id, reason: str, from_agent: str, to_agent: str) -> transaction::action::type[]
     {
         if (contact_removal_gate target_id) != TRUE { return []. }
         pad = peer_ads target_id.
@@ -1652,7 +1539,7 @@ library a2a_messaging loads libraries
         epb = (((pad?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
         if epb == NIL { return []. }
         rinner = _write ( $contact_removal -> TRUE, $reason -> reason, $pv -> a2a_versions::wire_version,
-                          $from_name -> from_name, $to_name -> to_name ).
+                          $from_agent -> from_agent, $to_agent -> to_agent ).
         eenv = e2e::encrypt_to target_id rinner epb.
         return [ encrypted_channel::send_encrypted_tx target_id (
                      $name -> receive_e2e_message_tx,
@@ -1678,8 +1565,7 @@ library a2a_messaging loads libraries
     // peer is forgotten too: the removal notice is built FIRST (it needs peer_ads,
     // which the purge deletes), then purge_contact_state (peer record, AD, caps,
     // queues and e2e::forget_peer) and the on_contact_removed hook. Otherwise the
-    // peer record and the E2E session stay for the remaining rows (v3 §9.4) and
-    // the label is moved off the dropped row's name.
+    // peer record and the E2E session stay for the remaining rows (v3 §9.4).
     // The notice names the row (C4), so it is sent for every row removal.
     fn drop_row_actions (key: name_contact_key_t, reason: str) -> ($actions -> transaction::action::type[], $notified -> bool, $peer_forgotten -> bool)
     {
@@ -1697,21 +1583,8 @@ library a2a_messaging loads libraries
             drop_contact_command_catalog_if_unused peer (key $remote).
         }
         left is int = 0.
-        relabel is str = "".
-        sc name_contacts -- (k -> r) ?? (k $peer) == peer
-        {
-            left -> left + 1.
-            if relabel == "" { relabel -> r $name. }
-        }
-        if left > 0
-        {
-            lbl = contacts peer.
-            if lbl != NIL && old != NIL && (lbl? $name) == (old? $name)
-            {
-                contacts peer -> ($name -> relabel, $container_id -> peer).
-            }
-            return ($actions -> acts, $notified -> notified, $peer_forgotten -> FALSE).
-        }
+        sc name_contacts -- (k -> ) ?? (k $peer) == peer { left -> left + 1. }
+        if left > 0 { return ($actions -> acts, $notified -> notified, $peer_forgotten -> FALSE). }
         purge_contact_state peer.
         sc on_contact_removed ($container_id -> peer) -- ( -> a) { acts (_count acts|) -> a. }
         return ($actions -> acts, $notified -> notified, $peer_forgotten -> TRUE).
@@ -1720,33 +1593,23 @@ library a2a_messaging loads libraries
     // Inbound NAMED removal (v11 notice): drop only the row (my identity, sender,
     // their identity). A row that does not exist is a no-op. When it was the
     // sender's last row here, the peer is forgotten locally (no notice back).
-    fn apply_named_removal_actions (sender_id: global_id, to_name: str, from_name: str, reason: str, route: str) -> transaction::action::type[]
+    fn apply_named_removal_actions (sender_id: global_id, to_agent: str, from_agent: str, reason: str, route: str) -> transaction::action::type[]
     {
-        key is name_contact_key_t = ($local -> to_name, $peer -> sender_id, $remote -> from_name).
+        key is name_contact_key_t = ($local -> to_agent, $peer -> sender_id, $remote -> from_agent).
         row = name_contacts key.
         if row == NIL { return []. }
         acts is transaction::action::type[] = [].
         delete name_contacts key.
-        drop_contact_command_catalog_if_unused sender_id from_name.
+        drop_contact_command_catalog_if_unused sender_id from_agent.
         left is int = 0.
-        relabel is str = "".
-        sc name_contacts -- (k -> r) ?? (k $peer) == sender_id
-        {
-            left -> left + 1.
-            if relabel == "" { relabel -> r $name. }
-        }
+        sc name_contacts -- (k -> ) ?? (k $peer) == sender_id { left -> left + 1. }
         forgotten = left == 0.
         if forgotten { sc apply_peer_removal_actions sender_id -- ( -> a) { acts (_count acts|) -> a. } }
-        else
-        {
-            lbl = contacts sender_id.
-            if lbl != NIL && (lbl? $name) == (row? $name) { contacts sender_id -> ($name -> relabel, $container_id -> sender_id). }
-        }
         acts (_count acts|) -> _notify_agent (
             $event -> $contact_removed_by_peer,
             $name -> (row? $name),
-            $identity -> to_name,
-            $remote_name -> from_name,
+            $identity -> to_agent,
+            $remote_agent -> from_agent,
             $container_id -> sender_id,
             $reason -> reason,
             $route -> route,
@@ -1756,7 +1619,7 @@ library a2a_messaging loads libraries
         return acts.
     }
 
-    trn remove_contact _:($identity -> identity: str, $contact -> contact_ref: str)
+    trn remove_contact _:($identity -> identity: str, $contact -> contact_ref: contact_ref_t)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
 
@@ -1775,7 +1638,7 @@ library a2a_messaging loads libraries
             $removed -> (row $name),
             $identity -> identity,
             $container_id -> (key $peer),
-            $remote_name -> (key $remote),
+            $remote_agent -> (key $remote),
             $notified -> (dr $notified),
             $peer_forgotten -> (dr $peer_forgotten),
             $key_material_retained -> ((dr $peer_forgotten) != TRUE)
@@ -1787,18 +1650,18 @@ library a2a_messaging loads libraries
     // Drop an identity's exposure together with the outstanding invites it minted
     // and the redemptions it started (both secret stores included), and every
     // contact row it holds (drop_row_actions: a peer left with no rows is notified
-    // and purged). Idempotent: an unexposed name returns $removed FALSE.
-    trn remove_identity _:($name -> name: str)
+    // and purged). Idempotent: an unexposed agent returns $removed FALSE.
+    trn remove_identity _:($identity -> identity: str)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        if (exposed_identities name) == NIL
+        if (exposed_identities identity) == NIL
         {
-            return transaction::success [ _return_data ($removed -> FALSE, $name -> name) ].
+            return transaction::success [ _return_data ($removed -> FALSE, $identity -> identity) ].
         }
-        delete exposed_identities name.
-        if (self_command_catalog name) != NIL { delete self_command_catalog name. }
+        delete exposed_identities identity.
+        if (self_command_catalog identity) != NIL { delete self_command_catalog identity. }
         dead_invites is global_id[] = [].
-        sc pending_invites -- (iid -> rec) ?? (rec $local) == name { dead_invites (_count dead_invites|) -> iid. }
+        sc pending_invites -- (iid -> rec) ?? (rec $local) == identity { dead_invites (_count dead_invites|) -> iid. }
         sc dead_invites -- ( -> iid)
         {
             delete pending_invites iid.
@@ -1807,14 +1670,14 @@ library a2a_messaging loads libraries
         // Only THIS identity's attempts: another identity redeeming the same
         // public invite keeps its own attempt untouched.
         dead_redemptions is global_id[] = [].
-        sc pending_redemptions -- (aid -> rec) ?? (rec $local) == name { dead_redemptions (_count dead_redemptions|) -> aid. }
+        sc pending_redemptions -- (aid -> rec) ?? (rec $local) == identity { dead_redemptions (_count dead_redemptions|) -> aid. }
         sc dead_redemptions -- ( -> iid)
         {
             delete pending_redemptions iid.
             if (pending_redemption_keys iid) != NIL { delete pending_redemption_keys iid. }
         }
         dead_rows is name_contact_key_t[] = [].
-        sc name_contacts -- (k -> ) ?? (k $local) == name { dead_rows (_count dead_rows|) -> k. }
+        sc name_contacts -- (k -> ) ?? (k $local) == identity { dead_rows (_count dead_rows|) -> k. }
         actions is transaction::action::type[] = [].
         peers_forgotten is int = 0.
         sc dead_rows -- ( -> k)
@@ -1823,38 +1686,35 @@ library a2a_messaging loads libraries
             sc (dr $actions) -- ( -> a) { actions (_count actions|) -> a. }
             if (dr $peer_forgotten) { peers_forgotten -> peers_forgotten + 1. }
         }
-        actions (_count actions|) -> _return_data ($removed -> TRUE, $name -> name,
+        actions (_count actions|) -> _return_data ($removed -> TRUE, $identity -> identity,
                           $invites_revoked -> (_count dead_invites), $redemptions_dropped -> (_count dead_redemptions),
                           $contacts_removed -> (_count dead_rows), $peers_forgotten -> peers_forgotten).
         actions (_count actions|) -> _save_state NIL.
         return transaction::success actions.
     }
 
-    // Rename one contact row in place. The reference resolves like every contact
-    // ref of that identity (display name, name@<CID>, or a bare cid with one row).
-    // Rejects a name another row of the SAME identity holds — this transaction
-    // must never create the ambiguity it exists to repair. Only the row's $name
-    // (and the peer label, when it showed this row's name) is rewritten: peer_ads
-    // and the encrypted channel are cid-keyed, so the session is untouched.
-    trn rename_contact _:($identity -> identity: str, $contact -> contact_ref: str, $name -> new_name: str)
+    // Rename one contact row in place: my own label for it. Only $name is
+    // rewritten; two contacts may share a name (their addresses differ).
+    trn rename_contact _:($identity -> identity: str, $contact -> contact_ref: contact_ref_t, $name -> new_name: str)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
         abort "Contact name cannot be empty." when new_name == "".
 
         key = resolve_contact identity contact_ref.
         row = (name_contacts key)?.
-        holder = row_name_holder identity new_name key.
-        abort "Contact name \"" + new_name + "\" of identity \"" + identity + "\" is already held by contact " + (row_address holder?) + " — pick a different name, or rename that contact first." when holder != NIL.
-
-        name_contacts key -> ($name -> new_name, $type -> (row $type), $origin -> (row $origin)).
-        peer = key $peer.
-        lbl = contacts peer.
-        if lbl != NIL && (lbl? $name) == (row $name) { contacts peer -> ($name -> new_name, $container_id -> peer). }
-        // The operator has settled this contact's name — clear the import-sweep mark.
+        name_contacts key -> ($name -> new_name, $introduced_as -> (row $introduced_as), $bio -> (row $bio), $type -> (row $type), $origin -> (row $origin)).
         return transaction::success [
-            _return_data ($renamed -> (row $name), $name -> new_name, $identity -> identity, $container_id -> peer, $remote_name -> (key $remote)),
+            _return_data ($renamed -> (row $name), $name -> new_name, $identity -> identity, $container_id -> (key $peer), $remote_agent -> (key $remote)),
             _save_state NIL
         ].
+    }
+
+    // Read view of one row.
+    fn contact_row (k: name_contact_key_t, r: name_contact_t) -> contact_row_t
+    {
+        return ($identity -> (k $local), $name -> (r $name), $peer -> (k $peer), $remote -> (k $remote),
+                $principal_name -> (peer_principal_name (k $peer)), $introduced_as -> (r $introduced_as),
+                $bio -> (r $bio), $type -> (r $type), $origin -> (r $origin)).
     }
 
     // The contact rows of one local identity.
@@ -1863,7 +1723,7 @@ library a2a_messaging loads libraries
         rows is contact_row_t[] = [].
         sc name_contacts -- (k -> r) ?? (k $local) == identity
         {
-            rows (_count rows|) -> ($identity -> identity, $name -> (r $name), $peer -> (k $peer), $remote -> (k $remote), $type -> (r $type), $origin -> (r $origin)).
+            rows (_count rows|) -> contact_row k r.
         }
         return rows.
     }
@@ -1876,7 +1736,7 @@ library a2a_messaging loads libraries
         rows is contact_row_t[] = [].
         sc name_contacts -- (k -> r)
         {
-            rows (_count rows|) -> ($identity -> (k $local), $name -> (r $name), $peer -> (k $peer), $remote -> (k $remote), $type -> (r $type), $origin -> (r $origin)).
+            rows (_count rows|) -> contact_row k r.
         }
         return rows.
     }
@@ -1955,10 +1815,9 @@ library a2a_messaging loads libraries
         vb = verify_identity_bundle payload sender_id.
 
         // --- all gates passed: register + single-use consume (INV-5) ---
-        joiner_identity = narrowed $name.
+        joiner_identity = narrowed $agent_id.
         joiner_type = narrowed $type.
-        contact_name is str = (rec?) $assigned.
-        if contact_name == "" { contact_name -> joiner_identity. }
+        joiner_profile is a2a_protocol::agent_profile_t = ($agent_name -> (narrowed $agent_name), $principal_name -> (narrowed $principal_name), $bio -> (narrowed $bio)).
         local_identity = (rec?) $local.
         // The identity this invite belongs to must still be exposed (remove_identity
         // drops its invites, so this only fails on inconsistent state).
@@ -1967,12 +1826,11 @@ library a2a_messaging loads libraries
         invite_mode = a2a_protocol::normalize_invite_mode (rec? $mode).
         // Provenance rides the row (recorded once, at first admission; a
         // re-redemption re-registers the same row and cannot rewrite it).
-        reg = register_row local_identity sender_id joiner_identity joiner_type contact_name (
+        reg = register_row local_identity sender_id joiner_identity joiner_type ((rec?) $assigned) joiner_profile (
             $via -> (invite_mode == a2a_protocol::invite_mode_public ?? a2a_protocol::origin_invite_public ; a2a_protocol::origin_invite_one_time),
             $invite_id -> invite_id,
             $at -> (current_transaction_info::get_transaction_time())?
         ).
-        contact_name -> (reg $name).
         // Passive version learning (SPEC §3): dialect + piggybacked caps.
         learn_contact_version sender_id (narrowed $pv) (a2a_versions::sir_caps narrowed).
         learn_contact_command_catalog sender_id joiner_identity (narrowed $command_catalog).
@@ -2013,13 +1871,17 @@ library a2a_messaging loads libraries
         // being registered after leg 3.
         b = my_identity_bundle_fields NIL.
         kpi = _crypto_construct_encryption_keypair (rec? $scheme).
-        // cin_payload_v10_t: my AD plus the inviting identity's name and type,
-        // which the redeemer checks against the blob it redeemed.
+        // cin_payload_t: my AD plus the inviting agent's id, names and type exactly as
+        // the blob carried them (the redeemer checks), and the bio from that moment.
+        my_profile = (rec?) $profile.
         leg3_payload = _write (
             $ad -> (b $ad),
             $invite_id -> invite_id,
-            $name -> local_identity,
+            $agent_id -> local_identity,
+            $agent_name -> (my_profile $agent_name),
+            $principal_name -> (my_profile $principal_name),
             $type -> local_type,
+            $bio -> (my_profile $bio),
             $pv   -> a2a_versions::wire_version,
             $caps -> (a2a_capabilities::self_cap_ids NIL),
             $command_catalog -> self_command_catalog local_identity
@@ -2040,14 +1902,14 @@ library a2a_messaging loads libraries
                 )
             )
         ].
-        sc (reg $actions) -- ( -> a) { actions (_count actions|) -> a. }
         // $via_public_invite lets the daemon/UI distinguish a stranger who walked in
         // off a publicly posted blob from a peer handed a one-time invite — the same
         // distinction the row's $origin persists for a future trust level.
-        // `contact_name` is whatever register_row settled on, so the notify reports
-        // the name actually stored rather than the one requested.
-        actions (_count actions|) -> _notify_agent ($event -> $contact_accepted, $name -> contact_name, $container_id -> sender_id,
-                                                    $identity -> local_identity, $remote_name -> joiner_identity, $remote_type -> joiner_type,
+        // $name is the stored contact name; $agent_name is the name this handshake
+        // carried, which differs when an existing contact's agent was renamed.
+        actions (_count actions|) -> _notify_agent ($event -> $contact_accepted, $name -> (reg $name), $container_id -> sender_id,
+                                                    $identity -> local_identity, $remote_agent -> joiner_identity, $remote_type -> joiner_type,
+                                                    $agent_name -> (joiner_profile $agent_name), $principal_name -> (peer_principal_name sender_id), $existing -> (reg $existing),
                                                     $via_public_invite -> (invite_mode == a2a_protocol::invite_mode_public)).
         actions (_count actions|) -> _save_state NIL.
         return transaction::success actions.
@@ -2106,25 +1968,27 @@ library a2a_messaging loads libraries
         // D8 cid-bind + PoP self-sig — a forged/inconsistent AD aborts before
         // any write.
         vb = verify_identity_bundle payload sender_id.
-        // The completing identity must be exactly the one the blob named.
-        inviter_identity = narrowed $name.
+        // The completing agent must be exactly the one the blob named: id, both
+        // names and type. An invite altered on its way to me fails here.
+        inviter_identity = narrowed $agent_id.
         inviter_type = narrowed $type.
-        abort "Completion identity does not match the invite." when inviter_identity != (pend?) $inviter_name || inviter_type != (pend?) $inviter_type.
+        inviter_profile is a2a_protocol::agent_profile_t = ($agent_name -> (narrowed $agent_name), $principal_name -> (narrowed $principal_name), $bio -> (narrowed $bio)).
+        if inviter_identity != (pend?) $inviter_agent || inviter_type != (pend?) $inviter_type
+            || (inviter_profile $agent_name) != (pend?) $inviter_name || (inviter_profile $principal_name) != (pend?) $inviter_principal
+        {
+            abort "Completion identity does not match the invite." when TRUE.
+        }
 
         // --- all gates passed: register + clear the pending redemption ---
-        // name: my chosen custom name, else the inviter's invite name, else its cid.
-        contact_name is str = (pend?) $custom_name.
-        if contact_name == "" { contact_name -> (pend?) $inviter_name. }
-        if contact_name == "" { contact_name -> (_str sender_id). }
+        // name: my chosen custom name, else the agent name from the invite.
         // Symmetric provenance (core 0.13): $via is origin_invite_redeemed regardless
         // of the advertised mode — from THIS side the trust-relevant fact is "I chose
         // to redeem them", and the mode is only the inviter's unverifiable claim.
-        reg = register_row ((pend?) $local) sender_id inviter_identity inviter_type contact_name (
+        reg = register_row ((pend?) $local) sender_id inviter_identity inviter_type ((pend?) $custom_name) inviter_profile (
             $via -> a2a_protocol::origin_invite_redeemed,
             $invite_id -> invite_id,
             $at -> (current_transaction_info::get_transaction_time())?
         ).
-        contact_name -> (reg $name).
         learn_contact_version sender_id (narrowed $pv) (a2a_versions::cin_caps narrowed).
         learn_contact_command_catalog sender_id inviter_identity (narrowed $command_catalog).
         peer_ads sender_id -> (vb $ad).
@@ -2132,9 +1996,9 @@ library a2a_messaging loads libraries
         delete pending_redemption_keys attempt.
 
         actions is transaction::action::type[] = [].
-        sc (reg $actions) -- ( -> a) { actions (_count actions|) -> a. }
-        actions (_count actions|) -> _notify_agent ($event -> $contact_added, $name -> contact_name, $container_id -> sender_id,
-                                                    $identity -> ((pend?) $local), $remote_name -> inviter_identity, $remote_type -> inviter_type,
+        actions (_count actions|) -> _notify_agent ($event -> $contact_added, $attempt -> attempt, $name -> (reg $name), $container_id -> sender_id,
+                                                    $identity -> ((pend?) $local), $remote_agent -> inviter_identity, $remote_type -> inviter_type,
+                                                    $agent_name -> (inviter_profile $agent_name), $principal_name -> (peer_principal_name sender_id), $existing -> (reg $existing),
                                                     $via_public_invite -> ((a2a_protocol::normalize_invite_mode ((pend?) $mode)) == a2a_protocol::invite_mode_public)).
         actions (_count actions|) -> _save_state NIL.
         return transaction::success actions.
@@ -2217,7 +2081,7 @@ library a2a_messaging loads libraries
         if (rekey_served sender_id) != NIL { delete rekey_served sender_id. }
         // Record the delivery for the at-least-once redrive dedup (no-op on ""). Rides the
         // same tx as the deposit, so guard and inbox commit or roll back together.
-        delivered_note sender_id wire_id (names_key in_from in_to).
+        delivered_note sender_id wire_id (operation_key in_from in_to).
         if wire_id != ""
         { sc receipt_actions sender_id "delivered" [wire_id] in_to in_from -- ( -> a) { acts (_count acts|) -> a. } }
         acts (_count acts|) -> _notify_agent ($event -> $e2e_app_recv, $cid -> sender_id, $session_id -> env_sid, $ok -> TRUE, $wire_id -> wire_id).
@@ -2325,8 +2189,8 @@ library a2a_messaging loads libraries
                 // but the decode above ADVANCED the ratchet — persist it.
                 return transaction::success [ _save_state NIL ].
             }
-            e_from = opt_name (rmv $from_name).
-            e_to = opt_name (rmv $to_name).
+            e_from = opt_name (rmv $from_agent).
+            e_to = opt_name (rmv $to_agent).
             if e_from != "" && e_to != ""
             {
                 // C4 review #190: a notice naming an absent row is a contact no-op,
@@ -2355,8 +2219,8 @@ library a2a_messaging loads libraries
         if (wire_id_valid wire_id) != TRUE
         { return transaction::success (e2e_invalid_wire_actions sender_id env_sid pre_sid FALSE). }
         // C4: the named operation (read off the decrypted inner body).
-        in_from = opt_name (iv $from_name).
-        in_to = opt_name (iv $to_name).
+        in_from = opt_name (iv $from_agent).
+        in_to = opt_name (iv $to_agent).
 
         // core 0.11 self-heal: at-least-once redrive dedup. An already-delivered wire_id
         // RE-ACKS (so the sender's unacked buffer clears even when the first receipt was
@@ -2365,7 +2229,7 @@ library a2a_messaging loads libraries
         // C4: only a duplicate of the SAME named operation is recognised (and re-acked
         // with the recorded names); a duplicate wire id with other names is treated as
         // a fresh message and goes through the inbound check.
-        if wire_id != "" && (wire_seen sender_id wire_id (names_key in_from in_to))
+        if wire_id != "" && (wire_seen sender_id wire_id (operation_key in_from in_to))
         {
             dacts is transaction::action::type[] = [].
             sc receipt_actions sender_id "delivered" [wire_id] in_to in_from -- ( -> a) { dacts (_count dacts|) -> a. }
@@ -2400,7 +2264,7 @@ library a2a_messaging loads libraries
                 $sender_id   -> sender_id,
                 $sender_name -> "",
                 $identity    -> in_to,
-                $from_name   -> in_from,
+                $from_agent   -> in_from,
                 $from_type   -> "",
                 $text        -> text,
                 $date        -> msg_date,
@@ -2434,7 +2298,7 @@ library a2a_messaging loads libraries
             $sender_id   -> sender_id,
             $sender_name -> (in_row $name),
             $identity    -> in_to,
-            $from_name   -> in_from,
+            $from_agent   -> in_from,
             $from_type   -> (in_row $type),
             $text        -> text,
             $date        -> msg_date,
@@ -2516,15 +2380,15 @@ library a2a_messaging loads libraries
 
         if (wire_id_valid wire_id) != TRUE
         { return transaction::success (e2e_invalid_wire_actions sender_id env_sid pre_sid TRUE). }
-        in_from = opt_name (fil $from_name).
-        in_to = opt_name (fil $to_name).
+        in_from = opt_name (fil $from_agent).
+        in_to = opt_name (fil $to_agent).
 
         // At-least-once redrive dedup for FILES (finding E) — mirrors the message
         // handler: a re-delivered wire_id RE-ACKS (the sender's buffer clears even
         // when the first receipt was lost) but never re-deposits the file. Includes
         // the same convergence as the message path (finding I): budget resets + the
         // session-replace redrive. Without this a file redrive deposited a duplicate.
-        if wire_id != "" && (wire_seen sender_id wire_id (names_key in_from in_to))
+        if wire_id != "" && (wire_seen sender_id wire_id (operation_key in_from in_to))
         {
             fdacts is transaction::action::type[] = [].
             sc receipt_actions sender_id "delivered" [wire_id] in_to in_from -- ( -> a) { fdacts (_count fdacts|) -> a. }
@@ -2552,7 +2416,7 @@ library a2a_messaging loads libraries
             $sender_id   -> sender_id,
             $sender_name -> (in_row $name),
             $identity    -> in_to,
-            $from_name   -> in_from,
+            $from_agent   -> in_from,
             $from_type   -> (in_row $type),
             $filename    -> filename,
             $mime        -> mime,
@@ -2592,10 +2456,10 @@ library a2a_messaging loads libraries
         if a2a_versions::rcp_shape_ok args != TRUE { return transaction::success []. }
         kind = (args $kind) safe str.
         if kind != "delivered" && kind != "read" && kind != "rejected" { return transaction::success []. }
-        // C4 names: $from_name = the peer identity that received my message,
-        // $to_name = my identity that sent it. $code only on "rejected".
-        r_from = a2a_versions::opt_str (args $from_name) "".
-        r_to = a2a_versions::opt_str (args $to_name) "".
+        // C4 names: $from_agent = the peer identity that received my message,
+        // $to_agent = my identity that sent it. $code only on "rejected".
+        r_from = a2a_versions::opt_str (args $from_agent) "".
+        r_to = a2a_versions::opt_str (args $to_agent) "".
         r_code = a2a_versions::opt_str (args $code) "".
 
         // Tolerant per-element wire_id extraction (mistyped entries skipped).
@@ -2620,7 +2484,7 @@ library a2a_messaging loads libraries
             $date      -> rdate,
             $code      -> r_code,
             $identity  -> r_to,
-            $from_name -> r_from
+            $from_agent -> r_from
         ) -- ( -> a)
         {
             actions (_count actions|) -> a.
@@ -2630,7 +2494,7 @@ library a2a_messaging loads libraries
         // and a later redrive would duplicate them.
         // Only the named operation's retention clears (a rejected message will never
         // be delivered, so its retention clears too — but only that operation's).
-        if unacked_clear sender_id ids (names_key r_to r_from)
+        if unacked_clear sender_id ids (operation_key r_to r_from)
         {
             actions (_count actions|) -> _save_state NIL.
         }
@@ -3045,7 +2909,6 @@ library a2a_messaging loads libraries
             durable_public_invite_keys iid -> (pending_invite_keys iid)?.
         }
         return (
-            $my_name         -> my_name,
             $exposed_identities -> exposed_identities,
             $contacts        -> contacts,
             $pending_invites -> pending_invites,
@@ -3054,8 +2917,6 @@ library a2a_messaging loads libraries
             $public_invites -> durable_public_invites,
             $public_invite_keys -> durable_public_invite_keys,
             $peer_ads        -> peer_ads,
-            $my_bio          -> my_bio,
-            $my_persona      -> my_persona,
             $format_version  -> core_format_version,
             $contact_pv      -> contact_pv,
             $contact_caps    -> contact_caps,
@@ -3091,15 +2952,13 @@ library a2a_messaging loads libraries
     fn import_core_state (data: any) -> nil
     {
         // ---- format boundary ------------------------------------------------------
-        // Exactly the current stamp imports. Older blobs (pre-principal, format 1
-        // or unstamped) are refused rather than upgraded: the principal break has
-        // no state migration.
+        // Exactly the current stamp imports. Older blobs are refused rather than
+        // upgraded: the agent id break has no state migration.
         fmt is int = 0.
         if (data $format_version) != NIL { fmt -> (data $format_version) safe int. }
         abort "State blob format_version " + (_str fmt) + " is newer than this code (supports " + (_str core_format_version) + ") — upgrade the software before importing." when fmt > core_format_version.
-        abort "State blob format_version " + (_str fmt) + " predates principal identities (format " + (_str core_format_version) + "); it cannot be imported." when fmt < core_format_version.
+        abort "State blob format_version " + (_str fmt) + " predates agent ids (format " + (_str core_format_version) + "); it cannot be imported." when fmt < core_format_version.
 
-        my_name         -> (data $my_name) safe str.
         contacts        -> (data $contacts) safe (global_id ->> a2a_protocol::contact_t).
         // Invite durability is an additive format-1 extension. Old exports omit one
         // or both public fields and safely recover no invite authority. New exports
@@ -3113,7 +2972,7 @@ library a2a_messaging loads libraries
             exposed_identities -> (data $exposed_identities) safe (str ->> str).
             sc exposed_identities -- (xn -> xt)
             {
-                abort "Imported exposure has an empty identity name or actor type." when xn == "" || xt == "".
+                abort "Imported exposure has a malformed agent id or an empty actor type." when a2a_protocol::is_agent_id xn != TRUE || xt == "".
             }
         }
         restored_public_invites is (global_id ->> pending_invite_t) = (,).
@@ -3140,14 +2999,6 @@ library a2a_messaging loads libraries
         pending_invite_keys -> restored_public_invite_keys.
         peer_ads        -> (data $peer_ads) safe (global_id ->> address_document_types::t_address_document).
 
-        if (data $my_bio) != NIL
-        {
-            my_bio -> (data $my_bio) safe str.
-        }
-        if (data $my_persona) != NIL
-        {
-            my_persona -> (data $my_persona) safe str.
-        }
         // core 0.5.0: learned peer dialects/caps (absent from pre-0.5 exports
         // → defaults stay empty; re-learned passively from inbound traffic).
         if (data $contact_pv) != NIL
@@ -3175,13 +3026,9 @@ library a2a_messaging loads libraries
             rows_in = (data $name_contacts) safe (name_contact_key_t ->> name_contact_t).
             sc rows_in -- (k -> r)
             {
-                abort "Imported contact row has an empty identity, remote name, actor type or display name." when (k $local) == "" || (k $remote) == "" || (r $type) == "" || (r $name) == "".
+                abort "Imported contact row has a malformed agent id, or an empty actor type or name." when a2a_protocol::is_agent_id (k $remote) != TRUE || (r $type) == "" || (r $name) == "" || (r $introduced_as) == "".
                 abort "Imported contact row belongs to an identity that is not exposed." when (exposed_identities (k $local)) == NIL.
                 abort "Imported contact row references a peer with no peer record." when (contacts (k $peer)) == NIL.
-                // Display names are unique per local identity (the registration invariant).
-                same_name is int = 0.
-                sc rows_in -- (k2 -> r2) ?? (k2 $local) == (k $local) && (r2 $name) == (r $name) { same_name -> same_name + 1. }
-                abort "Imported contact rows share the display name \"" + (r $name) + "\" within identity \"" + (k $local) + "\"." when same_name > 1.
             }
             name_contacts -> rows_in.
         }

@@ -33,6 +33,7 @@ uses. For what the three legs of the invite redeem do on the wire, see
    // invite -> contact -> message, asserted RECEIVER-side.
    import { resolve } from 'node:path';
    import * as fs from 'node:fs';
+   import { randomBytes } from 'node:crypto';
    import { adapt_wrapper } from '@adapt-toolkit/sdk/executables';
    import { PacketWrapperConfigurator } from '@adapt-toolkit/sdk/wrappers';
    import { object_to_adapt_value } from '@adapt-toolkit/sdk/wrapper';
@@ -66,7 +67,7 @@ uses. For what the three legs of the invite redeem do on the wire, see
        id.pw.add_client_message(object_to_adapt_value({ name, targ }));
      });
    }
-   const ro = (id, name) => id.pw.packet.ExecuteTransaction(object_to_adapt_value({ name, targ: undefined }));
+   const ro = (id, name, targ) => id.pw.packet.ExecuteTransaction(object_to_adapt_value({ name, targ }));
    const binv = (id, buf) => id.pw.packet.NewBinaryFromBuffer(Buffer.from(buf));
    async function mkPacket(id, seed) {
      const cfg = new PacketWrapperConfigurator();
@@ -88,37 +89,39 @@ uses. For what the three legs of the invite redeem do on the wire, see
      const A = mk('A'); const B = mk('B');
      await mkPacket(A, 'my-app-A-01'); await mkPacket(B, 'my-app-B-02');
      await sleep(1200);
-     await mutate(A, '::a2a_messaging::set_my_name', { name: 'Alice' });
-     await mutate(B, '::a2a_messaging::set_my_name', { name: 'Bob' });
 
      // compiled-in core version is observable at runtime
      console.log('core version:', ro(A, '::actor::get_version').Reduce('core').Visualize());
 
-     // 0. each side exposes the identity that will act (name + actor type)
-     await mutate(A, '::a2a_messaging::expose_identity', { name: 'alice', type: 'human' });
-     await mutate(B, '::a2a_messaging::expose_identity', { name: 'bob', type: 'agent' });
+     // 0. each side exposes the agent that will act (random permanent ID + actor type).
+     //    Names are labels your host keeps and passes with each handshake.
+     const alice = randomBytes(16).toString('hex'); const bob = randomBytes(16).toString('hex');
+     const profileA = { agent_name: 'Alice', principal_name: 'alice@laptop', bio: '' };
+     const profileB = { agent_name: 'Bob', principal_name: 'bob@server', bio: '' };
+     await mutate(A, '::a2a_messaging::expose_identity', { identity: alice, type: 'human' });
+     await mutate(B, '::a2a_messaging::expose_identity', { identity: bob, type: 'agent' });
 
-     // 1. A mints an invite as its identity 'alice'
-     const m = await mutate(A, '::a2a_messaging::generate_invite', { identity: 'alice', name: 'Bob' });
+     // 1. A mints an invite as its agent Alice
+     const m = await mutate(A, '::a2a_messaging::generate_invite', { identity: alice, profile: profileA, name: 'Bob' });
      const invite = Buffer.from(m.Reduce('invite').GetBinary());
      ok(invite.length > 0, 'generate_invite returned an invite blob');
 
      // 2. B redeems it
-     await mutate(B, '::a2a_messaging::add_contact', { identity: 'bob', invite: binv(B, invite), name: 'Alice' });
+     await mutate(B, '::a2a_messaging::add_contact', { identity: bob, profile: profileB, invite: binv(B, invite), name: 'Alice' });
      await sleep(5000);
 
      // 3. RECEIVER-side: both contact books list the other
-     const lcA = ro(A, '::a2a_messaging::list_contacts', { identity: 'alice' }).Visualize();
-     const lcB = ro(B, '::a2a_messaging::list_contacts', { identity: 'bob' }).Visualize();
+     const lcA = ro(A, '::a2a_messaging::list_contacts', { identity: alice }).Visualize();
+     const lcB = ro(B, '::a2a_messaging::list_contacts', { identity: bob }).Visualize();
      ok(new RegExp(B.cid).test(lcA), 'A list_contacts includes B cid');
      ok(new RegExp(A.cid).test(lcB), 'B list_contacts includes A cid');
 
      // 4. message round-trips over the encrypted channel, both directions
-     await mutate(A, '::a2a_messaging::send_message', { contact: B.cid, text: 'hello from Alice' });
+     await mutate(A, '::a2a_messaging::send_message', { identity: alice, contact: { address: `${bob}@${B.cid}` }, text: 'hello from Alice' });
      await sleep(2500);
      ok(/hello from Alice/.test(ro(B, '::actor::list_incoming_messages').Visualize()),
        'B received A message (receiver-side inbox)');
-     await mutate(B, '::a2a_messaging::send_message', { contact: A.cid, text: 'hello from Bob' });
+     await mutate(B, '::a2a_messaging::send_message', { identity: bob, contact: { address: `${alice}@${A.cid}` }, text: 'hello from Bob' });
      await sleep(2500);
      ok(/hello from Bob/.test(ro(A, '::actor::list_incoming_messages').Visualize()),
        'A received B message (receiver-side inbox)');

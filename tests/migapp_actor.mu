@@ -24,6 +24,9 @@ application actor loads libraries
     version
     uses transactions
 {
+    // The agent id of the drivers' "self" (tests/agents.mjs).
+    self_agent = "06c604b332b386b6cce8355ccf27fffd".
+
     hidden
     {
         fn _return_data (payload: any) = (transaction::action::return_data ($kind -> $data, $payload -> payload)).
@@ -104,7 +107,7 @@ application actor loads libraries
         now = (current_transaction_info::get_transaction_time())?.
         ancient = _time_from_seconds_and_nanoseconds_since_epoch 0 0.
         // Seeded as deliveries of the named operation self -> self (both mkNodes expose 'self').
-        nk = a2a_messaging::names_key "self" "self".
+        nk = a2a_messaging::operation_key self_agent self_agent.
         q is a2a_messaging::delivered_entry_t[] = [($w -> expired, $d -> ancient, $k -> nk)].
         sc fresh -- ( -> w) { q (_count q|) -> ($w -> w, $d -> now, $k -> nk). }
         a2a_messaging::delivered_wire cid -> q.
@@ -119,7 +122,7 @@ application actor loads libraries
         epb = ((((a2a_messaging::peer_ads cid)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
         inner = _write ($text -> text, $wire_id -> wid, $reply_to -> NIL,
                         $pv -> a2a_versions::wire_version, $message_kind -> a2a_protocol::message_kind_text,
-                        $from_name -> "self", $to_name -> "self").
+                        $from_agent -> self_agent, $to_agent -> self_agent).
         env = e2e::encrypt_to cid inner epb.
         return transaction::success [
             encrypted_channel::send_encrypted_tx cid ($name -> a2a_messaging::receive_e2e_message_tx,
@@ -130,7 +133,7 @@ application actor loads libraries
     {
         epb = ((((a2a_messaging::peer_ads cid)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
         inner = _write ($filename -> filename, $mime -> "application/octet-stream", $data -> (_write "x"), $wire_id -> wid, $reply_to -> NIL, $pv -> a2a_versions::wire_version,
-                        $from_name -> "self", $to_name -> "self").
+                        $from_agent -> self_agent, $to_agent -> self_agent).
         env = e2e::encrypt_to cid inner epb.
         return transaction::success [
             encrypted_channel::send_encrypted_tx cid ($name -> a2a_messaging::receive_e2e_file_tx,

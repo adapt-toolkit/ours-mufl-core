@@ -39,11 +39,16 @@ application actor loads libraries
     version
     uses transactions
 {
+    // The agent id of the drivers' "self" (tests/agents.mjs), and of the agent the
+    // crafted invites and completions name.
+    self_agent = "06c604b332b386b6cce8355ccf27fffd".
+    fake_agent = "84561dc79ffa757046295d9ba015b60c".
+
     hidden
     {
         // Minimal inbox (the app owns message storage; the core calls the hook).
         metadef msg_t: ($sender -> global_id, $text -> str, $wire_id -> str, $reply_wire -> str, $message_kind -> a2a_protocol::message_kind_t,
-                        $identity -> str+, $from_name -> str+, $from_type -> str+, $sender_name -> str+).
+                        $identity -> str+, $from_agent -> str+, $from_type -> str+, $sender_name -> str+).
         inbox is msg_t[] = [].
 
         // Minimal file store (the app owns file storage; the core calls the hook).
@@ -81,7 +86,7 @@ application actor loads libraries
                 mk is a2a_protocol::message_kind_t = a2a_protocol::message_kind_text.
                 if (arg $message_kind) != NIL { mk -> (arg $message_kind) safe a2a_protocol::message_kind_t. }
                 inbox (_count inbox|) -> ($sender -> sid, $text -> txt, $wire_id -> wid, $reply_wire -> rw, $message_kind -> mk,
-                                          $identity -> ((arg $identity) safe str), $from_name -> ((arg $from_name) safe str),
+                                          $identity -> ((arg $identity) safe str), $from_agent -> ((arg $from_agent) safe str),
                                           $from_type -> ((arg $from_type) safe str), $sender_name -> ((arg $sender_name) safe str),
                                           $link -> ((arg $link) == TRUE)).
                 return [ _notify_agent ($event -> $message_received), _save_state NIL ].
@@ -197,13 +202,13 @@ application actor loads libraries
         {
             dw_old is (global_id ->> str[]) = (,).
             dw_old cid -> old.
-            a2a_messaging::import_core_state ($format_version -> a2a_messaging::core_format_version, $my_name -> "DedupImport", $contacts -> (,), $peer_ads -> (,), $delivered_wire -> dw_old).
+            a2a_messaging::import_core_state ($format_version -> a2a_messaging::core_format_version, $contacts -> (,), $peer_ads -> (,), $delivered_wire -> dw_old).
         }
         else
         {
             dw_new is (global_id ->> a2a_messaging::delivered_entry_t[]) = (,).
             dw_new cid -> current.
-            a2a_messaging::import_core_state ($format_version -> a2a_messaging::core_format_version, $my_name -> "DedupImport", $contacts -> (,), $peer_ads -> (,), $delivered_wire -> dw_new).
+            a2a_messaging::import_core_state ($format_version -> a2a_messaging::core_format_version, $contacts -> (,), $peer_ads -> (,), $delivered_wire -> dw_new).
         }
         return transaction::success [ _return_data ($imported -> (_count wids|)), _save_state NIL ].
     }
@@ -281,7 +286,7 @@ application actor loads libraries
         // full AD type here needlessly deepens meta-stage type reduction (AD-v2
         // embeds t_e2e_bundle) — the per-unit fuel budget is scarce (corpus split).
         foreign = _read_or_abort fad.
-        payload = _write ($ad -> foreign, $invite_id -> (inv $d), $name -> "Forger", $type -> "agent", $pv -> a2a_versions::wire_version, $caps -> []).
+        payload = _write ($ad -> foreign, $invite_id -> (inv $d), $agent_id -> fake_agent, $agent_name -> "Forger", $principal_name -> "forger@host", $type -> "agent", $bio -> "", $pv -> a2a_versions::wire_version, $caps -> []).
         data = _crypto_encrypt_message (kpr $secret_key) (inv $k) payload.
         return transaction::success [
             transaction::action::send (inv $c) ($name -> "::a2a_messaging::submit_invite_response", $targ -> ($invite_id -> (inv $d), $attempt -> (_new_id "qa attempt"), $epk -> (kpr $public_key), $v -> (inv $v), $data -> data)),
@@ -294,7 +299,7 @@ application actor loads libraries
         kpr = _crypto_construct_encryption_keypair (inv $v).
         my_ad = address_document::get_my_address_document().
         forged = ($version -> (my_ad $version), $identity -> (my_ad $identity), $authorizations -> (,)).   // untyped: embedded as $ad -> any, verified downstream (fuel budget)
-        payload = _write ($ad -> forged, $invite_id -> (inv $d), $name -> "Forger", $type -> "agent", $pv -> a2a_versions::wire_version, $caps -> []).
+        payload = _write ($ad -> forged, $invite_id -> (inv $d), $agent_id -> fake_agent, $agent_name -> "Forger", $principal_name -> "forger@host", $type -> "agent", $bio -> "", $pv -> a2a_versions::wire_version, $caps -> []).
         data = _crypto_encrypt_message (kpr $secret_key) (inv $k) payload.
         return transaction::success [
             transaction::action::send (inv $c) ($name -> "::a2a_messaging::submit_invite_response", $targ -> ($invite_id -> (inv $d), $attempt -> (_new_id "qa attempt"), $epk -> (kpr $public_key), $v -> (inv $v), $data -> data)),
@@ -323,6 +328,35 @@ application actor loads libraries
             $iv -> 1,
             $m -> a2a_protocol::invite_mode_one_time
         ).
+    }
+
+    // The exact wire-12 invite (core 1.0): identity name and type, no agent id and
+    // no principal name.
+    trn readonly qa_make_wire12_invite _
+    {
+        scheme = _crypto_default_scheme_id().
+        kp = _crypto_construct_encryption_keypair scheme.
+        my_ad = address_document::get_my_address_document().
+        return _write (
+            $d -> (_new_id "ours invite"),
+            $c -> (my_ad $identity $container_id),
+            $l -> "planner",
+            $t -> "agent",
+            $k -> (kp $public_key),
+            $v -> scheme,
+            $m -> a2a_protocol::invite_mode_one_time
+        ).
+    }
+
+    // Rewrite the introduced names or agent id of a REAL invite, as a third party
+    // passing it on could. NIL keeps a field.
+    trn readonly qa_alter_invite _:($invite -> blob: bin, $a -> a: str+, $l -> l: str+, $p -> p: str+)
+    {
+        inv = (_read_or_abort blob) safe a2a_protocol::invite_eph_t.
+        if a != NIL { inv $a -> a?. }
+        if l != NIL { inv $l -> l?. }
+        if p != NIL { inv $p -> p?. }
+        return _write inv.
     }
 
     // ---- cross-version leg-1 senders (PLAN Step 4.1) ----
@@ -355,15 +389,15 @@ application actor loads libraries
             payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $name -> name, $pv -> 5, $caps -> ["core.notifications"])).
         }
         // Current shape with an EMPTY actor type (the non-empty boundary).
-        // Valid current shape; the ENVELOPE omits $attempt ("v10_no_attempt") or
-        // carries a malformed one ("v10_bad_attempt").
-        if shape == "v10_no_attempt" || shape == "v10_bad_attempt"
+        // Valid current shape; the ENVELOPE omits $attempt ("v13_no_attempt") or
+        // carries a malformed one ("v13_bad_attempt").
+        if shape == "v13_no_attempt" || shape == "v13_bad_attempt"
         {
-            payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $name -> name, $type -> "agent", $pv -> a2a_versions::wire_version, $caps -> [])).
+            payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $agent_id -> fake_agent, $agent_name -> name, $principal_name -> "old@host", $type -> "agent", $bio -> "", $pv -> a2a_versions::wire_version, $caps -> [])).
         }
-        if shape == "v10_empty_type"
+        if shape == "v13_empty_type"
         {
-            payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $name -> name, $type -> "", $pv -> a2a_versions::wire_version, $caps -> [])).
+            payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $agent_id -> fake_agent, $agent_name -> name, $principal_name -> "old@host", $type -> "", $bio -> "", $pv -> a2a_versions::wire_version, $caps -> [])).
         }
         // PREBREAK v11: the exact field set of the main@484a18a leg-1 producer
         // (a2a_messaging.mm add_contact, lines 1863-1873 — hierarchy slots NIL
@@ -375,6 +409,11 @@ application actor loads libraries
         {
             payload -> (_write ($ad -> my_ad, $cert -> NIL, $root_profile -> NIL, $cp_binding -> NIL, $invite_id -> (inv $d), $name -> name, $pv -> 11, $caps -> ["core.notifications"], $command_catalog -> NIL)).
         }
+        // The exact wire-12 leg-1 body (core 1.0): one identity name, no agent id.
+        if shape == "v12"
+        {
+            payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $name -> name, $type -> "agent", $pv -> 12, $caps -> [], $command_catalog -> NIL)).
+        }
         if shape == "too_old"
         {
             payload -> (_write ($ad -> my_ad, $invite_id -> (inv $d), $pv -> 1)).
@@ -382,7 +421,7 @@ application actor loads libraries
         abort "qa_send_versioned_leg1: unknown shape " + shape when payload == NIL.
 
         data = _crypto_encrypt_message (kpr $secret_key) (inv $k) payload?.
-        if shape == "v10_bad_attempt"
+        if shape == "v13_bad_attempt"
         {
             return transaction::success [
                 transaction::action::send (inv $c) (
@@ -461,7 +500,7 @@ application actor loads libraries
     trn qa_set_command_catalog _:($catalog -> catalog: str+, $identity -> identity: str+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        a2a_messaging::set_self_command_catalog (identity == NIL ?? "self" ; identity?) catalog.
+        a2a_messaging::set_self_command_catalog (identity == NIL ?? self_agent ; identity?) catalog.
         return transaction::success [ _return_data ($set -> TRUE), _save_state NIL ].
     }
 
@@ -490,14 +529,14 @@ application actor loads libraries
     trn qa_set_contact_command_catalog _:($cid -> cid: global_id, $catalog -> catalog: str+, $remote -> remote: str+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        a2a_messaging::learn_contact_command_catalog cid (remote == NIL ?? "self" ; remote?) catalog.
+        a2a_messaging::learn_contact_command_catalog cid (remote == NIL ?? self_agent ; remote?) catalog.
         return transaction::success [ _return_data ($set -> TRUE), _save_state NIL ].
     }
 
     trn readonly qa_get_command_catalogs _:($cid -> cid: global_id, $identity -> identity: str+, $remote -> remote: str+)
     {
-        return ($self -> (a2a_messaging::get_self_command_catalog (identity == NIL ?? "self" ; identity?)),
-                $contact -> (a2a_messaging::get_contact_command_catalog cid (remote == NIL ?? "self" ; remote?))).
+        return ($self -> (a2a_messaging::get_self_command_catalog (identity == NIL ?? self_agent ; identity?)),
+                $contact -> (a2a_messaging::get_contact_command_catalog cid (remote == NIL ?? self_agent ; remote?))).
     }
 
     // Typed test-only mint seam: compilation and transaction argument validation
@@ -506,7 +545,7 @@ application actor loads libraries
     trn qa_mint_mode_invite _:($mode -> mode: a2a_protocol::invite_mode_t)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        minted = a2a_messaging::mint_eph_invite "self" (a2a_messaging::require_exposed "self") "" mode.
+        minted = a2a_messaging::mint_eph_invite self_agent (a2a_messaging::require_exposed self_agent) ($agent_name -> "self", $principal_name -> "tester@host", $bio -> "") "" mode.
         return transaction::success [
             _return_data ($invite -> (minted $blob), $invite_id -> (minted $invite_id)),
             _save_state NIL
@@ -596,7 +635,6 @@ application actor loads libraries
         exposure xn -> xt.
         a2a_messaging::import_core_state (
             $format_version -> a2a_messaging::core_format_version,
-            $my_name -> "ExposureImported",
             $exposed_identities -> exposure,
             $contacts -> (,),
             $peer_ads -> (,)
@@ -609,38 +647,37 @@ application actor loads libraries
     trn qa_import_legacy_core _:($fmt -> fmt: int+)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        blob is any = ($my_name -> "LegacyImported", $contacts -> (,), $peer_ads -> (,)).
-        if fmt != NIL { blob -> ($format_version -> fmt?, $my_name -> "LegacyImported", $contacts -> (,), $peer_ads -> (,)). }
+        blob is any = ($contacts -> (,), $peer_ads -> (,)).
+        if fmt != NIL { blob -> ($format_version -> fmt?, $contacts -> (,), $peer_ads -> (,)). }
         a2a_messaging::import_core_state blob.
         return transaction::success [ _return_data ($imported -> TRUE), _save_state NIL ].
     }
 
     // Import a minimal blob holding one contact row for `local` on `peer` (a peer
     // record is included). `expose` controls whether `local` is in the imported
-    // exposure; `remote`/`type` set the row's remote name and actor type; `dup`
-    // adds a second row of the same identity with the same display name — drives
-    // the import-boundary row checks.
+    // exposure; `remote`/`type` set the row's remote agent id and actor type; `dup`
+    // adds a second row of the same agent with the same contact name — drives the
+    // import-boundary row checks.
     trn qa_import_row _:($local -> local: str, $peer -> peer: global_id, $expose -> expose: bool, $remote -> remote: str, $type -> rtype: str, $dup -> dup: bool)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
         now = (current_transaction_info::get_transaction_time())?.
         exposure is (str ->> str) = (,).
-        exposure "keeper" -> "agent".
+        exposure self_agent -> "agent".
         if expose { exposure local -> "agent". }
         rows is (a2a_messaging::name_contact_key_t ->> a2a_messaging::name_contact_t) = (,).
         rk is a2a_messaging::name_contact_key_t = ($local -> local, $peer -> peer, $remote -> remote).
-        rows rk -> ($name -> "Far", $type -> rtype, $origin -> ($via -> "invite_one_time", $invite_id -> NIL, $at -> now)).
-        // $dup: a second row of the same identity (another remote) reusing the display name.
+        rows rk -> ($name -> "Far", $introduced_as -> "Far", $bio -> "", $type -> rtype, $origin -> ($via -> "invite_one_time", $invite_id -> NIL, $at -> now)).
+        // $dup: a second row of the same identity (another remote agent) with the same contact name.
         if dup
         {
-            rk2 is a2a_messaging::name_contact_key_t = ($local -> local, $peer -> peer, $remote -> remote + "-2").
-            rows rk2 -> ($name -> "Far", $type -> rtype, $origin -> ($via -> "invite_one_time", $invite_id -> NIL, $at -> now)).
+            rk2 is a2a_messaging::name_contact_key_t = ($local -> local, $peer -> peer, $remote -> fake_agent).
+            rows rk2 -> ($name -> "Far", $introduced_as -> "Far", $bio -> "", $type -> rtype, $origin -> ($via -> "invite_one_time", $invite_id -> NIL, $at -> now)).
         }
         peers is (global_id ->> a2a_protocol::contact_t) = (,).
-        peers peer -> ($name -> "Far", $container_id -> peer).
+        peers peer -> ($name -> "far@host", $container_id -> peer).
         a2a_messaging::import_core_state (
             $format_version -> a2a_messaging::core_format_version,
-            $my_name -> "RowImported",
             $exposed_identities -> exposure,
             $contacts -> peers,
             $peer_ads -> (,),
@@ -693,11 +730,11 @@ application actor loads libraries
     }
     // C4: send a message with CHOSEN names (or none) over e2e. Drives the inbound
     // check cells (identity_not_found / not_a_contact / nameless).
-    trn qa_send_raw_msg _:($target -> tgt: global_id, $from_name -> fname: str, $to_name -> tname: str, $text -> text: str, $wire_id -> wid: str, $named -> named: bool)
+    trn qa_send_raw_msg _:($target -> tgt: global_id, $from_agent -> fname: str, $to_agent -> tname: str, $text -> text: str, $wire_id -> wid: str, $named -> named: bool)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
         body is any = ($text -> text, $wire_id -> wid, $reply_to -> NIL, $pv -> a2a_versions::wire_version,
-                       $message_kind -> a2a_protocol::message_kind_text, $from_name -> fname, $to_name -> tname).
+                       $message_kind -> a2a_protocol::message_kind_text, $from_agent -> fname, $to_agent -> tname).
         if named != TRUE { body -> ($text -> text, $wire_id -> wid, $reply_to -> NIL, $pv -> 10, $message_kind -> a2a_protocol::message_kind_text). }
         epb = ((((a2a_messaging::peer_ads tgt)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
         eenv = e2e::encrypt_to tgt (_write body) epb.
@@ -711,10 +748,10 @@ application actor loads libraries
     }
     // C4 review #190: an authenticated e2e removal notice with chosen names
     // (a notice naming a row the receiver does not hold).
-    trn qa_send_raw_e2e_removal _:($target -> tgt: global_id, $from_name -> fname: str, $to_name -> tname: str)
+    trn qa_send_raw_e2e_removal _:($target -> tgt: global_id, $from_agent -> fname: str, $to_agent -> tname: str)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
-        body is any = ($contact_removal -> TRUE, $reason -> "qa", $pv -> a2a_versions::wire_version, $from_name -> fname, $to_name -> tname).
+        body is any = ($contact_removal -> TRUE, $reason -> "qa", $pv -> a2a_versions::wire_version, $from_agent -> fname, $to_agent -> tname).
         epb = ((((a2a_messaging::peer_ads tgt)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
         eenv = e2e::encrypt_to tgt (_write body) epb.
         return transaction::success [
@@ -726,11 +763,11 @@ application actor loads libraries
         ].
     }
     // C4 review #191: an e2e file with chosen names and wire id (dedup cells).
-    trn qa_send_raw_e2e_file _:($target -> tgt: global_id, $from_name -> fname: str, $to_name -> tname: str, $filename -> fn_: str, $wire_id -> wid: str)
+    trn qa_send_raw_e2e_file _:($target -> tgt: global_id, $from_agent -> fname: str, $to_agent -> tname: str, $filename -> fn_: str, $wire_id -> wid: str)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
         body is any = ($filename -> fn_, $mime -> "text/plain", $data -> (_write "qa"), $wire_id -> wid, $reply_to -> NIL,
-                       $pv -> a2a_versions::wire_version, $from_name -> fname, $to_name -> tname).
+                       $pv -> a2a_versions::wire_version, $from_agent -> fname, $to_agent -> tname).
         epb = ((((a2a_messaging::peer_ads tgt)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
         eenv = e2e::encrypt_to tgt (_write body) epb.
         return transaction::success [
@@ -741,16 +778,17 @@ application actor loads libraries
             _save_state NIL
         ].
     }
-    // C5a wire-12 boundary (Critic #229 R1): authenticated inbound bodies in
+    // C5a wire boundary (Critic #229 R1): authenticated inbound bodies in
     // a chosen variant. $surface "file" | "removal" (both e2e) | "receipt"
     // (encrypted channel). $variant:
-    //   "v12"        current shape (positive control)
+    //   "v13"        current shape (positive control)
     //   "v11"        exact main@484a18a producer field set (a2a_messaging.mm:
     //                file finner line 2088, removal rinner line 2287, receipt
     //                targ lines 1643-1647): $pv 11, no names
+    //   "v12"        core 1.0 fields: $pv 12, both ends by NAME
     //   "unstamped"  current fields without $pv
-    //   "nameless"   $pv 12 without names
-    trn qa_send_variant _:($target -> tgt: global_id, $surface -> surface: str, $variant -> variant: str, $from_name -> fname: str, $to_name -> tname: str, $wire_id -> wid: str)
+    //   "unaddressed" $pv 13 without agent ids
+    trn qa_send_variant _:($target -> tgt: global_id, $surface -> surface: str, $variant -> variant: str, $from_agent -> fname: str, $to_agent -> tname: str, $wire_id -> wid: str)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
         wv = a2a_versions::wire_version.
@@ -758,25 +796,28 @@ application actor loads libraries
         body is any = NIL.
         if surface == "file"
         {
-            if variant == "v12" { body -> ($filename -> wid + ".txt", $mime -> "text/plain", $data -> qdata, $wire_id -> wid, $reply_to -> NIL, $pv -> wv, $from_name -> fname, $to_name -> tname). }
+            if variant == "v13" { body -> ($filename -> wid + ".txt", $mime -> "text/plain", $data -> qdata, $wire_id -> wid, $reply_to -> NIL, $pv -> wv, $from_agent -> fname, $to_agent -> tname). }
             if variant == "v11" { body -> ($filename -> wid + ".txt", $mime -> "text/plain", $data -> qdata, $wire_id -> wid, $reply_to -> NIL, $pv -> 11). }
-            if variant == "unstamped" { body -> ($filename -> wid + ".txt", $mime -> "text/plain", $data -> qdata, $wire_id -> wid, $reply_to -> NIL, $from_name -> fname, $to_name -> tname). }
-            if variant == "nameless" { body -> ($filename -> wid + ".txt", $mime -> "text/plain", $data -> qdata, $wire_id -> wid, $reply_to -> NIL, $pv -> wv). }
+            if variant == "v12" { body -> ($filename -> wid + ".txt", $mime -> "text/plain", $data -> qdata, $wire_id -> wid, $reply_to -> NIL, $pv -> 12, $from_name -> "messenger", $to_name -> "planner"). }
+            if variant == "unstamped" { body -> ($filename -> wid + ".txt", $mime -> "text/plain", $data -> qdata, $wire_id -> wid, $reply_to -> NIL, $from_agent -> fname, $to_agent -> tname). }
+            if variant == "unaddressed" { body -> ($filename -> wid + ".txt", $mime -> "text/plain", $data -> qdata, $wire_id -> wid, $reply_to -> NIL, $pv -> wv). }
         }
         if surface == "removal"
         {
-            if variant == "v12" { body -> ($contact_removal -> TRUE, $reason -> "qa", $pv -> wv, $from_name -> fname, $to_name -> tname). }
+            if variant == "v13" { body -> ($contact_removal -> TRUE, $reason -> "qa", $pv -> wv, $from_agent -> fname, $to_agent -> tname). }
             if variant == "v11" { body -> ($contact_removal -> TRUE, $reason -> "qa", $pv -> 11). }
-            if variant == "unstamped" { body -> ($contact_removal -> TRUE, $reason -> "qa", $from_name -> fname, $to_name -> tname). }
-            if variant == "nameless" { body -> ($contact_removal -> TRUE, $reason -> "qa", $pv -> wv). }
+            if variant == "v12" { body -> ($contact_removal -> TRUE, $reason -> "qa", $pv -> 12, $from_name -> "messenger", $to_name -> "planner"). }
+            if variant == "unstamped" { body -> ($contact_removal -> TRUE, $reason -> "qa", $from_agent -> fname, $to_agent -> tname). }
+            if variant == "unaddressed" { body -> ($contact_removal -> TRUE, $reason -> "qa", $pv -> wv). }
         }
         if surface == "receipt"
         {
             now = (current_transaction_info::get_transaction_time())?.
-            if variant == "v12" { body -> ($kind -> "delivered", $wire_ids -> [wid], $date -> now, $pv -> wv, $from_name -> fname, $to_name -> tname). }
+            if variant == "v13" { body -> ($kind -> "delivered", $wire_ids -> [wid], $date -> now, $pv -> wv, $from_agent -> fname, $to_agent -> tname). }
             if variant == "v11" { body -> ($kind -> "delivered", $wire_ids -> [wid], $date -> now, $pv -> 11). }
-            if variant == "unstamped" { body -> ($kind -> "delivered", $wire_ids -> [wid], $date -> now, $from_name -> fname, $to_name -> tname). }
-            if variant == "nameless" { body -> ($kind -> "delivered", $wire_ids -> [wid], $date -> now, $pv -> wv). }
+            if variant == "v12" { body -> ($kind -> "delivered", $wire_ids -> [wid], $date -> now, $pv -> 12, $from_name -> "messenger", $to_name -> "planner"). }
+            if variant == "unstamped" { body -> ($kind -> "delivered", $wire_ids -> [wid], $date -> now, $from_agent -> fname, $to_agent -> tname). }
+            if variant == "unaddressed" { body -> ($kind -> "delivered", $wire_ids -> [wid], $date -> now, $pv -> wv). }
             abort "qa_send_variant: unknown variant " + variant when body == NIL.
             return encrypted_channel::execute_transaction tgt (fn (_) -> transaction::results::type {
                 return transaction::success [
@@ -797,11 +838,11 @@ application actor loads libraries
     }
     // C5: a command with chosen names and body, sent over the real e2e message
     // path WITHOUT the sender-side catalog/row gate (link-dispatch cells).
-    trn qa_send_raw_command _:($target -> tgt: global_id, $from_name -> fname: str, $to_name -> tname: str, $text -> txt: str, $wire_id -> wid: str)
+    trn qa_send_raw_command _:($target -> tgt: global_id, $from_agent -> fname: str, $to_agent -> tname: str, $text -> txt: str, $wire_id -> wid: str)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
         body = ($text -> txt, $wire_id -> wid, $reply_to -> NIL, $pv -> a2a_versions::wire_version,
-                $message_kind -> a2a_protocol::message_kind_command, $from_name -> fname, $to_name -> tname).
+                $message_kind -> a2a_protocol::message_kind_command, $from_agent -> fname, $to_agent -> tname).
         epb = ((((a2a_messaging::peer_ads tgt)?) as any) $identity $e2e_bundle) safe address_document_types::t_e2e_bundle.
         eenv = e2e::encrypt_to tgt (_write body) epb.
         return transaction::success [
@@ -813,7 +854,7 @@ application actor loads libraries
         ].
     }
     // C4: a receipt with chosen names (correlation cells).
-    trn qa_send_named_receipt _:($target -> tgt: global_id, $kind -> kind: str, $wire_ids -> wids: str[], $from_name -> fname: str, $to_name -> tname: str, $code -> code: str)
+    trn qa_send_named_receipt _:($target -> tgt: global_id, $kind -> kind: str, $wire_ids -> wids: str[], $from_agent -> fname: str, $to_agent -> tname: str, $code -> code: str)
     {
         current_transaction_info::validate_origin_or_abort (transaction::envelope::origin::user,).
         return encrypted_channel::execute_transaction tgt (fn (_) -> transaction::results::type {
@@ -821,7 +862,7 @@ application actor loads libraries
                 encrypted_channel::send_encrypted_tx tgt (
                     $name -> "::a2a_messaging::receive_receipt",
                     $targ -> ($kind -> kind, $wire_ids -> wids, $pv -> a2a_versions::wire_version,
-                              $from_name -> fname, $to_name -> tname, $code -> code)
+                              $from_agent -> fname, $to_agent -> tname, $code -> code)
                 ),
                 _return_data ($sent -> TRUE)
             ].
@@ -859,7 +900,7 @@ application actor loads libraries
         scheme = _crypto_default_scheme_id().
         kp = _crypto_construct_encryption_keypair scheme.
         iid = _new_id "fake invite".
-        inv is a2a_protocol::invite_eph_t = ($d -> iid, $c -> icid, $l -> "Fake", $t -> "agent", $k -> (kp $public_key), $v -> scheme).
+        inv is a2a_protocol::invite_eph_t = ($d -> iid, $c -> icid, $a -> fake_agent, $l -> "Fake", $p -> "fake@host", $t -> "agent", $k -> (kp $public_key), $v -> scheme).
         return transaction::success [ _return_data ($blob -> (_write inv), $invite_id -> iid) ].
     }
     // Crafted leg-3 as a BARE BOXED send to the responder's kept eph pubkey.
@@ -869,12 +910,12 @@ application actor loads libraries
     //     | "empty" (current shape with an EMPTY identity name).
     // A fake invite naming an arbitrary identity/type (empty values included), to
     // drive the redeemer's received-blob validation.
-    trn qa_mint_custom_invite _:($inviter_cid -> icid: global_id, $l -> l: str, $t -> t: str)
+    trn qa_mint_custom_invite _:($inviter_cid -> icid: global_id, $a -> a: str, $l -> l: str, $p -> p: str, $t -> t: str)
     {
         scheme = _crypto_default_scheme_id().
         kp = _crypto_construct_encryption_keypair scheme.
         iid = _new_id "fake invite".
-        inv is a2a_protocol::invite_eph_t = ($d -> iid, $c -> icid, $l -> l, $t -> t, $k -> (kp $public_key), $v -> scheme).
+        inv is a2a_protocol::invite_eph_t = ($d -> iid, $c -> icid, $a -> a, $l -> l, $p -> p, $t -> t, $k -> (kp $public_key), $v -> scheme).
         return transaction::success [ _return_data ($blob -> (_write inv), $invite_id -> iid) ].
     }
     // $attempt: the redeemer's per-redemption attempt id (echoed exactly as a real
@@ -889,11 +930,11 @@ application actor loads libraries
         if mode == "forged"  { ad -> ($version -> (my_ad $version), $identity -> (my_ad $identity), $authorizations -> (,)). }
         // Current (v12) shape so the AD gates (cid-bind / PoP) are what is tested,
         // not the version floor. Names the fake invite's identity exactly.
-        payload is bin = _write ($ad -> ad, $invite_id -> iid, $name -> "Fake", $type -> "agent",
+        payload is bin = _write ($ad -> ad, $invite_id -> iid, $agent_id -> fake_agent, $agent_name -> "Fake", $principal_name -> "fake@host", $type -> "agent", $bio -> "",
                                  $pv -> a2a_versions::wire_version, $caps -> []).
         if mode == "match" || mode == "mismatch" || mode == "empty"
         {
-            payload -> (_write ($ad -> ad, $invite_id -> iid, $name -> (mode == "match" ?? "Fake" ; (mode == "empty" ?? "" ; "NotFake")), $type -> "agent",
+            payload -> (_write ($ad -> ad, $invite_id -> iid, $agent_id -> fake_agent, $agent_name -> (mode == "match" ?? "Fake" ; (mode == "empty" ?? "" ; "NotFake")), $principal_name -> "fake@host", $type -> "agent", $bio -> "",
                                 $pv -> a2a_versions::wire_version, $caps -> [])).
         }
         data = _crypto_encrypt_message (kpi $secret_key) rpk payload.
